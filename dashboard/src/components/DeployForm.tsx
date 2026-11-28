@@ -34,6 +34,7 @@ import ResourceLimitInput from './ResourceLimitInput';
 import { useToast } from './ToastContext';
 
 type DeployStep = 'details' | 'validate' | 'settings';
+type CapabilityChoice = 'grant' | 'strip' | 'skip';
 
 interface DeployFormProps {
   onDeploy: () => void;
@@ -128,6 +129,21 @@ function messagesByService(findings: CompatibilityFinding[]) {
   return [...groups].map(([service, lines]) => ({ service, lines }));
 }
 
+function formatCapabilityReason(capabilityId: string, rawLines: string[]): string {
+  if (capabilityId === 'raw-ports') {
+    return rawLines.some((l) => l.includes('additional'))
+      ? 'Publishes additional HOST:CONTAINER ports directly on the host.'
+      : 'Publishes HOST:CONTAINER port directly on the host.';
+  }
+  if (capabilityId === 'docker-observe') {
+    return "Mounts the Docker socket (routed via LiteBin's read-only proxy).";
+  }
+  if (capabilityId === 'host-network') {
+    return 'Runs directly on the host network without isolation.';
+  }
+  return rawLines.map((l) => l.replace(/\s*—\s*requires the [\w-]+ capability\.?$/i, '')).join('; ');
+}
+
 const sectionStyles = {
   unsupported: { label: 'Unsupported', color: 'text-red-400', line: 'border-red-500/25 text-red-300/90' },
   supported: { label: 'Supported', color: 'text-emerald-400', line: 'border-emerald-500/25 text-emerald-300/80' },
@@ -137,31 +153,28 @@ const sectionStyles = {
 
 function ServiceFindingCard({ card }: { card: ServiceFindings }) {
   return (
-    <div className="rounded-md border border-slate-700/50 bg-slate-900/40 px-3 py-2.5">
-      <div className="text-xs font-semibold text-slate-200 mb-2">{card.service ?? 'Project-wide'}</div>
-      <div className="space-y-2.5">
-        {(Object.keys(sectionStyles) as Array<keyof FindingSections>).map((key) => {
-          const lines = card.sections[key];
-          if (lines.length === 0) return null;
-          const style = sectionStyles[key];
-          return (
-            <div key={key}>
-              <div className={`text-[11px] font-medium ${style.color}`}>
-                {style.label}
-                <span className="ml-1 opacity-60 font-normal">({lines.length})</span>
-              </div>
-              <ul className="mt-1 space-y-1">
-                {lines.map((line, index) => (
-                  // biome-ignore lint/suspicious/noArrayIndexKey: static report lines, never reordered
-                  <li key={index} className={`text-[11px] leading-relaxed pl-2 border-l ${style.line}`}>
-                    {line}
-                  </li>
-                ))}
-              </ul>
+    <div className="space-y-2.5">
+      {(Object.keys(sectionStyles) as Array<keyof FindingSections>).map((key) => {
+        const lines = card.sections[key];
+        if (lines.length === 0) return null;
+        const style = sectionStyles[key];
+        return (
+          <div key={key}>
+            <div className={`text-[11px] font-medium ${style.color}`}>
+              {style.label}
+              <span className="ml-1 opacity-60 font-normal">({lines.length})</span>
             </div>
-          );
-        })}
-      </div>
+            <ul className="mt-1 space-y-1">
+              {lines.map((line, index) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: static report lines, never reordered
+                <li key={index} className={`text-[11px] leading-relaxed pl-2 border-l ${style.line}`}>
+                  {line}
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -186,9 +199,8 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
   // Validate step state
   const [validateResult, setValidateResult] = useState<ValidateComposeResponse | null>(null);
   const [validating, setValidating] = useState(false);
-  const [approvedCapabilityIds, setApprovedCapabilityIds] = useState<string[]>([]);
-  const [deferCapabilities, setDeferCapabilities] = useState(false);
-  const [stripHostPorts, setStripHostPorts] = useState(false);
+  const [capabilityChoices, setCapabilityChoices] = useState<Record<string, CapabilityChoice>>({});
+  const [activeFindingTab, setActiveFindingTab] = useState(0);
 
   // Settings step fields — pre-populated with defaults
   const [autoStop, setAutoStop] = useState(true);
@@ -246,15 +258,16 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
 
   const missingCaps = validateResult?.missing_capabilities ?? [];
   const hasUnsupported = (findingGroups?.unsupported.length ?? 0) > 0;
-  const stripAvailable = missingCaps.includes('raw-ports');
-  const allMissingApproved =
-    missingCaps.length === 0 ||
-    missingCaps.every((id) => approvedCapabilityIds.includes(id) || (stripHostPorts && id === 'raw-ports'));
+  const approvedCapabilityIds = missingCaps.filter((id) => capabilityChoices[id] === 'grant');
+  const stripHostPorts = capabilityChoices['raw-ports'] === 'strip';
+  const deferredCapabilityIds = missingCaps.filter((id) => capabilityChoices[id] === 'skip');
+  const allCapabilitiesDecided = missingCaps.every((id) => capabilityChoices[id] !== undefined);
   const canProceedFromValidate =
-    !!validateResult && validateResult.report.ok && !hasUnsupported && (allMissingApproved || deferCapabilities);
-  const deferredCapabilityIds = deferCapabilities
-    ? missingCaps.filter((id) => !approvedCapabilityIds.includes(id) && !(stripHostPorts && id === 'raw-ports'))
-    : [];
+    !!validateResult && validateResult.report.ok && !hasUnsupported && allCapabilitiesDecided;
+  const serviceCards = useMemo(
+    () => (validateResult ? findingsByService(validateResult.report.findings) : []),
+    [validateResult],
+  );
 
   const runValidate = async () => {
     setError(null);
@@ -265,10 +278,15 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
         is_background: isBackground,
       });
       setValidateResult(result);
-      // Keep approvals that are still missing; drop ones no longer required
-      setApprovedCapabilityIds((prev) => prev.filter((id) => result.missing_capabilities.includes(id)));
-      setDeferCapabilities(false);
-      setStripHostPorts(false);
+      // Keep choices that are still missing; drop ones no longer required
+      setCapabilityChoices((prev) => {
+        const next: Record<string, CapabilityChoice> = {};
+        for (const id of result.missing_capabilities) {
+          if (prev[id]) next[id] = prev[id];
+        }
+        return next;
+      });
+      setActiveFindingTab(0);
       setStep('validate');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Compose validation failed');
@@ -287,8 +305,8 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
     await runValidate();
   };
 
-  const toggleApprovedCapability = (id: string) => {
-    setApprovedCapabilityIds((prev) => (prev.includes(id) ? prev.filter((c) => c !== id) : [...prev, id]));
+  const setCapabilityChoice = (id: string, choice: CapabilityChoice) => {
+    setCapabilityChoices((prev) => ({ ...prev, [id]: choice }));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -441,7 +459,7 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
                 onClick={() => {
                   setDeployMode((v) => (v === DeployType.Image ? DeployType.Compose : DeployType.Image));
                   setValidateResult(null);
-                  setApprovedCapabilityIds([]);
+                  setCapabilityChoices({});
                   setError(null);
                 }}
                 className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors cursor-pointer ${
@@ -686,112 +704,163 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
               </div>
             )}
 
-            <div className="space-y-2">
+            <div className="space-y-3">
               {missingCaps.length > 0 && !hasUnsupported && (
-                <div className="px-3 py-3 rounded-md bg-amber-500/10 border border-amber-500/20 space-y-3">
-                  <div className="flex items-center gap-2 text-amber-400">
-                    <Shield size={14} />
-                    <span className="text-xs font-medium">Capabilities requested</span>
+                <div className="px-3 py-2.5 rounded-md bg-amber-500/10 border border-amber-500/20 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-amber-400">
+                      <Shield size={14} />
+                      <span className="text-xs font-medium">Capabilities requested</span>
+                    </div>
+                    <span className="text-[11px] text-amber-300/70">Pick an action for each</span>
                   </div>
-                  <p className="text-[11px] text-amber-300/80">
-                    Approve each capability below — they are granted on deploy. Or deploy without granting: the project
-                    is created, and starting stays blocked until you grant them (Settings → Capabilities).
-                  </p>
                   <div className="space-y-2">
                     {missingCaps.map((id) => {
                       const info = catalogForId(validateResult.catalog, id);
-                      const checked = approvedCapabilityIds.includes(id);
+                      const choice = capabilityChoices[id];
                       const reasonBuckets = messagesByService(
                         findingGroups.permissionRequired.filter((f) => f.capability === id),
                       );
+                      const options: Array<{ value: CapabilityChoice; label: string; title: string }> =
+                        id === 'raw-ports'
+                          ? [
+                              { value: 'grant', label: 'Grant', title: 'Publish HOST:CONTAINER ports on host' },
+                              {
+                                value: 'strip',
+                                label: 'Strip ports',
+                                title: 'Remove host port; reach inside stack or via a route/alias',
+                              },
+                              { value: 'skip', label: 'Skip (stage)', title: 'Stage now, grant later in Settings' },
+                            ]
+                          : [
+                              { value: 'grant', label: 'Grant', title: 'Grant capability on deploy' },
+                              { value: 'skip', label: 'Skip (stage)', title: 'Stage now, grant later in Settings' },
+                            ];
                       return (
-                        <label
+                        <div
                           key={id}
-                          className="flex items-start gap-2.5 cursor-pointer rounded-md bg-slate-900/40 border border-amber-500/15 px-2.5 py-2"
+                          className="rounded-md bg-slate-900/40 border border-amber-500/15 px-2.5 py-2 space-y-2"
                         >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleApprovedCapability(id)}
-                            className="mt-0.5 rounded border-slate-600 bg-slate-800 text-violet-500 focus:ring-violet-500/40"
-                          />
-                          <div className="min-w-0">
-                            <div className="text-xs text-slate-200 font-medium">{info?.label ?? id}</div>
-                            {info?.description && (
-                              <p className="text-[11px] text-slate-400 mt-0.5">{info.description}</p>
-                            )}
-                            {reasonBuckets.length > 0 && (
-                              <div className="mt-1.5 space-y-1.5">
-                                {reasonBuckets.map((bucket) => (
-                                  <div key={bucket.service ?? 'project'}>
-                                    {bucket.service && (
-                                      <div className="text-[10px] font-medium text-amber-200/80">{bucket.service}</div>
-                                    )}
-                                    <ul className="space-y-0.5">
-                                      {bucket.lines.map((r, i) => (
-                                        // biome-ignore lint/suspicious/noArrayIndexKey: static warning lines, never reordered
-                                        <li key={i} className="text-[10px] text-amber-300/70">
-                                          {r}
-                                        </li>
-                                      ))}
-                                    </ul>
-                                  </div>
-                                ))}
+                          <div className="flex items-start justify-between gap-3 flex-wrap">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs text-slate-200 font-medium">{info?.label ?? id}</span>
+                                {info?.risk && (
+                                  <span
+                                    title={info.risk}
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/15 text-[10px] text-amber-300"
+                                  >
+                                    <AlertTriangle size={9} />
+                                    {info.risk.split('—')[0].trim()}
+                                  </span>
+                                )}
                               </div>
-                            )}
-                            {info?.risk && (
-                              <p className="text-[10px] text-amber-400/80 mt-1 flex items-center gap-1">
-                                <AlertTriangle size={10} />
-                                <span>Risk: {info.risk}</span>
-                              </p>
-                            )}
+                              {reasonBuckets.length > 0 && (
+                                <div className="mt-1 space-y-1">
+                                  {reasonBuckets.map((bucket) => (
+                                    <div key={bucket.service ?? 'project'} className="space-y-0.5">
+                                      {bucket.service && (
+                                        <div className="text-[11px] text-amber-200/90">
+                                          Service:{' '}
+                                          <span className="font-mono font-medium text-amber-100">{bucket.service}</span>
+                                        </div>
+                                      )}
+                                      <div className="text-[11px] text-slate-400">
+                                        {formatCapabilityReason(id, bucket.lines)}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                            <fieldset
+                              aria-label={info?.label ?? id}
+                              className="inline-flex rounded-md bg-slate-800/80 border border-slate-700/60 p-0.5 shrink-0"
+                            >
+                              {options.map((opt) => {
+                                const active = choice === opt.value;
+                                return (
+                                  <label
+                                    key={opt.value}
+                                    title={opt.title}
+                                    className={`px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                                      active
+                                        ? opt.value === 'skip'
+                                          ? 'bg-amber-500/25 text-amber-200'
+                                          : 'bg-violet-600 text-white'
+                                        : 'text-slate-400 hover:text-slate-200'
+                                    }`}
+                                  >
+                                    <input
+                                      type="radio"
+                                      name={`cap-${id}`}
+                                      value={opt.value}
+                                      checked={active}
+                                      onChange={() => setCapabilityChoice(id, opt.value)}
+                                      className="sr-only"
+                                    />
+                                    {opt.label}
+                                  </label>
+                                );
+                              })}
+                            </fieldset>
                           </div>
-                        </label>
+                          {choice === 'skip' && (
+                            <p className="text-[10px] text-amber-300/80">
+                              Stages without starting — grant in Settings → Capabilities to start.
+                            </p>
+                          )}
+                          {choice === 'strip' && (
+                            <p className="text-[10px] text-slate-400">
+                              Host port will be removed — only reachable inside the stack unless you add a route/alias.
+                            </p>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
-                  {stripAvailable && (
-                    <label className="flex items-start gap-2.5 cursor-pointer rounded-md bg-slate-900/40 border border-slate-700/40 px-2.5 py-2">
-                      <input
-                        type="checkbox"
-                        checked={stripHostPorts}
-                        onChange={() => {
-                          const next = !stripHostPorts;
-                          setStripHostPorts(next);
-                          if (next) setApprovedCapabilityIds((prev) => prev.filter((id) => id !== 'raw-ports'));
-                        }}
-                        className="mt-0.5 rounded border-slate-600 bg-slate-800 text-violet-500 focus:ring-violet-500/40"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-xs text-slate-200 font-medium">Remove host ports instead</div>
-                        <p className="text-[11px] text-slate-400 mt-0.5">
-                          Rewrites HOST:CONTAINER mappings to container-only — services stay reachable within the stack,
-                          no raw-ports capability needed.
-                        </p>
-                      </div>
-                    </label>
-                  )}
-                  <label className="flex items-start gap-2.5 cursor-pointer rounded-md bg-slate-900/40 border border-slate-700/40 px-2.5 py-2">
-                    <input
-                      type="checkbox"
-                      checked={deferCapabilities}
-                      onChange={() => setDeferCapabilities(!deferCapabilities)}
-                      className="mt-0.5 rounded border-slate-600 bg-slate-800 text-violet-500 focus:ring-violet-500/40"
-                    />
-                    <div className="min-w-0">
-                      <div className="text-xs text-slate-200 font-medium">Deploy without granting</div>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        The project will be created but cannot start until the unapproved capabilities are granted
-                        (Settings → Capabilities).
-                      </p>
-                    </div>
-                  </label>
                 </div>
               )}
 
-              {findingsByService(validateResult.report.findings).map((card) => (
-                <ServiceFindingCard key={card.service ?? 'project'} card={card} />
-              ))}
+              {serviceCards.length > 0 && (
+                <div className="rounded-md border border-slate-700/50 bg-slate-900/40 overflow-hidden">
+                  <div
+                    role="tablist"
+                    className="flex items-center flex-wrap gap-1 bg-slate-900/70 border-b border-slate-700/50 px-2 pt-1.5"
+                  >
+                    {serviceCards.map((card, idx) => {
+                      const active = (serviceCards[activeFindingTab] ? activeFindingTab : 0) === idx;
+                      const isProjectWide = card.service === null;
+                      const hasCardUnsupported = card.sections.unsupported.length > 0;
+                      return (
+                        <button
+                          key={card.service ?? 'project'}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setActiveFindingTab(idx)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium whitespace-nowrap rounded-t-md border transition-colors cursor-pointer -mb-px ${
+                            active
+                              ? isProjectWide
+                                ? 'bg-slate-800/90 text-violet-300 border-slate-700/60 border-b-slate-800/90'
+                                : 'bg-slate-800/90 text-slate-100 border-slate-700/60 border-b-slate-800/90'
+                              : isProjectWide
+                                ? 'text-violet-400/80 hover:text-violet-300 border-transparent'
+                                : 'text-slate-400 hover:text-slate-200 border-transparent'
+                          }`}
+                        >
+                          {isProjectWide && <Server size={11} className="opacity-80" />}
+                          <span>{card.service ?? 'Project-wide'}</span>
+                          {hasCardUnsupported && <span className="w-1.5 h-1.5 rounded-full bg-red-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div role="tabpanel" className="p-3 bg-slate-800/40">
+                    <ServiceFindingCard card={serviceCards[activeFindingTab] ?? serviceCards[0]} />
+                  </div>
+                </div>
+              )}
             </div>
 
             {error && (
@@ -1058,7 +1127,13 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
                 className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md text-sm font-medium bg-violet-600 text-white hover:bg-violet-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 {loading ? <Loader2 size={14} className="animate-spin" /> : <Rocket size={14} />}
-                {loading ? 'Deploying...' : 'Deploy'}
+                {loading
+                  ? deferredCapabilityIds.length > 0
+                    ? 'Staging...'
+                    : 'Deploying...'
+                  : deferredCapabilityIds.length > 0
+                    ? 'Stage'
+                    : 'Deploy'}
               </button>
             </div>
           </form>

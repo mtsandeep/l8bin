@@ -28,7 +28,7 @@ export default function StatsGrid({ stats, isRunning, setupStatus }: ProjectStat
           {isPending ? 'Awaiting first deploy' : 'Awaiting runtime configuration'}
         </p>
         <p className="text-[10px] text-slate-500 mt-1">
-          {isPending ? 'Deploy via CLI or GitHub Action' : 'Configure .env, then resume deployment from the CLI'}
+          {isPending ? 'Deploy via CLI or GitHub Action' : 'Configure .env or Capabilities, then click Start'}
         </p>
       </div>
     );

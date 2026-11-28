@@ -1,0 +1,16 @@
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "80"
+    labels:
+      litebin.public: "true"
+  cache:
+    image: redis:alpine
+    ports:
+      - "16379:6379"
+  observer:
+    image: alpine:3.20
+    command: ["sh", "-c", "sleep infinity"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro

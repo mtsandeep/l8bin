@@ -20,27 +20,38 @@ export default function DeployProgressModal({
 }: DeployProgressModalProps) {
   const [deployLines, setDeployLines] = useState<string[]>([]);
   const hadLogs = useRef(false);
-  const [status, setStatus] = useState<ProjectStatus>(ProjectStatus.Deploying);
+  const [status, setStatus] = useState<ProjectStatus>(
+    deferredCapabilities.length > 0 ? ProjectStatus.Unconfigured : ProjectStatus.Deploying,
+  );
   const [elapsed, setElapsed] = useState(0);
   const [showTimeoutMsg, setShowTimeoutMsg] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
+  const isDeferred =
+    deferredCapabilities.length > 0 && (status === ProjectStatus.Unconfigured || status === ProjectStatus.Pending);
+  const isSuccess =
+    status === ProjectStatus.Running || (isBackground && status === ProjectStatus.Completed) || isDeferred;
+  const isError = status === ProjectStatus.Error;
+  const isDone = isSuccess || isError;
+
   // Track elapsed time
   useEffect(() => {
+    if (isDone) return;
     const start = Date.now();
     const timer = setInterval(() => {
       setElapsed(Math.floor((Date.now() - start) / 1000));
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [isDone]);
 
   // Show timeout message after 30 seconds
   useEffect(() => {
-    if (elapsed >= 30) setShowTimeoutMsg(true);
-  }, [elapsed]);
+    if (elapsed >= 30 && !isDone) setShowTimeoutMsg(true);
+  }, [elapsed, isDone]);
 
   // Poll deploy logs
   useEffect(() => {
+    if (isDeferred) return;
     let cancelled = false;
     const load = async () => {
       try {
@@ -52,15 +63,20 @@ export default function DeployProgressModal({
       } catch {}
     };
     load();
+    if (isDone)
+      return () => {
+        cancelled = true;
+      };
     const interval = setInterval(load, 2000);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [projectId]);
+  }, [projectId, isDeferred, isDone]);
 
   // Poll project status
   useEffect(() => {
+    if (isDone) return;
     let cancelled = false;
     const check = async () => {
       try {
@@ -71,12 +87,13 @@ export default function DeployProgressModal({
         }
       } catch {}
     };
+    check();
     const interval = setInterval(check, 3000);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [projectId]);
+  }, [projectId, isDone]);
 
   // Auto-scroll
   useEffect(() => {
@@ -84,13 +101,6 @@ export default function DeployProgressModal({
       bottomRef.current.scrollIntoView({ behavior: 'smooth' });
     }
   }, []);
-
-  const isDeferred =
-    deferredCapabilities.length > 0 && (status === ProjectStatus.Unconfigured || status === ProjectStatus.Pending);
-  const isSuccess =
-    status === ProjectStatus.Running || (isBackground && status === ProjectStatus.Completed) || isDeferred;
-  const isError = status === ProjectStatus.Error;
-  const isDone = isSuccess || isError;
 
   const formatTime = (secs: number) => {
     const m = Math.floor(secs / 60);
@@ -114,7 +124,7 @@ export default function DeployProgressModal({
               <Loader2 size={16} className="text-amber-400 animate-spin" />
             )}
             <h2 className="text-sm font-semibold text-slate-100">
-              {isDone ? (isError ? 'Deploy failed' : 'Deployed') : 'Deploying'}
+              {isDone ? (isError ? 'Deploy failed' : isDeferred ? 'Staged' : 'Deployed') : 'Deploying'}
             </h2>
             <span className="text-xs text-slate-500 font-mono">{projectId}</span>
           </div>
@@ -137,7 +147,15 @@ export default function DeployProgressModal({
 
         {/* Log content */}
         <div className="flex-1 overflow-y-auto p-4 font-mono text-xs leading-5 relative">
-          {deployLines.length === 0 && !hadLogs.current ? (
+          {isDeferred && deployLines.length === 0 ? (
+            <div className="py-6 text-center space-y-1.5 text-slate-400 font-sans">
+              <p className="text-xs text-slate-200 font-medium">Deployment staged — no containers started yet.</p>
+              <p className="text-[11px] text-slate-400">
+                Skipped capabilities:{' '}
+                <span className="font-mono text-amber-300">{deferredCapabilities.join(', ')}</span>
+              </p>
+            </div>
+          ) : deployLines.length === 0 && !hadLogs.current ? (
             <div className="flex items-center justify-center py-10">
               <div className="w-5 h-5 border-2 border-slate-700 border-t-amber-500 rounded-full animate-spin" />
             </div>

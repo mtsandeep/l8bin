@@ -1,0 +1,5 @@
+services:
+  worker:
+    image: alpine:3.20
+    command: ["sh", "-c", "sleep infinity"]
+    network_mode: host

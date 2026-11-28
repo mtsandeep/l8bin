@@ -1,0 +1,11 @@
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "80"
+    labels:
+      litebin.public: "true"
+  cache:
+    image: redis:alpine
+    ports:
+      - "16379:6379"

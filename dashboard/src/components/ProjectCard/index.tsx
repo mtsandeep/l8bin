@@ -243,6 +243,7 @@ export default function ProjectCard({
   const effectiveStatus = stats?.status || project.status;
   const isRunning = effectiveStatus === ProjectStatus.Running;
   const isStopped = effectiveStatus === ProjectStatus.Stopped;
+  const isStaged = effectiveStatus === ProjectStatus.Unconfigured && project.is_staged;
   const isStopping = effectiveStatus === ProjectStatus.Stopping;
   const isDegraded = effectiveStatus === ProjectStatus.Degraded;
   // A remote project whose node is currently offline is frozen: no live data is
@@ -670,27 +671,29 @@ export default function ProjectCard({
             </button>
             {showActions && (
               <div className="absolute right-0 bottom-full mb-1 w-60 bg-slate-800 border border-slate-700/60 rounded-lg shadow-xl py-1 z-50">
-                {!isAwaitingSetup && (
+                {(!isAwaitingSetup || isStaged) && (
                   <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowActions(false);
-                        if (isMultiService) {
-                          setServiceSelectAction('redeploy');
-                          setShowServiceSelectModal(true);
-                        } else {
-                          setShowRedeployModal(true);
-                        }
-                      }}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700/50 transition-colors cursor-pointer"
-                    >
-                      <RotateCcw size={13} className="text-sky-400" />
-                      <div className="text-left">
-                        <div>Redeploy</div>
-                        <div className="text-[10px] text-slate-500">Pull latest image &amp; restart</div>
-                      </div>
-                    </button>
+                    {!isAwaitingSetup && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowActions(false);
+                          if (isMultiService) {
+                            setServiceSelectAction('redeploy');
+                            setShowServiceSelectModal(true);
+                          } else {
+                            setShowRedeployModal(true);
+                          }
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700/50 transition-colors cursor-pointer"
+                      >
+                        <RotateCcw size={13} className="text-sky-400" />
+                        <div className="text-left">
+                          <div>Redeploy</div>
+                          <div className="text-[10px] text-slate-500">Pull latest image &amp; restart</div>
+                        </div>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -705,30 +708,32 @@ export default function ProjectCard({
                         <div className="text-[10px] text-slate-500">Runtime variables (write-only values)</div>
                       </div>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowActions(false);
-                        if (isMultiService) {
-                          setServiceSelectAction('recreate');
-                          setShowServiceSelectModal(true);
-                        } else {
-                          handleAction('recreate', () =>
-                            recreateProject(project.id).then((warnings) => {
-                              onRefresh();
-                              return warnings;
-                            }),
-                          );
-                        }
-                      }}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700/50 transition-colors cursor-pointer"
-                    >
-                      <RefreshCw size={13} className="text-emerald-400" />
-                      <div className="text-left">
-                        <div>Recreate</div>
-                        <div className="text-[10px] text-slate-500">Restart with updated env/config</div>
-                      </div>
-                    </button>
+                    {!isAwaitingSetup && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowActions(false);
+                          if (isMultiService) {
+                            setServiceSelectAction('recreate');
+                            setShowServiceSelectModal(true);
+                          } else {
+                            handleAction('recreate', () =>
+                              recreateProject(project.id).then((warnings) => {
+                                onRefresh();
+                                return warnings;
+                              }),
+                            );
+                          }
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700/50 transition-colors cursor-pointer"
+                      >
+                        <RefreshCw size={13} className="text-emerald-400" />
+                        <div className="text-left">
+                          <div>Recreate</div>
+                          <div className="text-[10px] text-slate-500">Restart with updated env/config</div>
+                        </div>
+                      </button>
+                    )}
                     <div className="mx-2 my-1 border-t border-slate-700/50" />
                   </>
                 )}
@@ -773,7 +778,7 @@ export default function ProjectCard({
               </div>
             )}
           </div>
-          {isStopped && (
+          {(isStopped || isStaged) && (
             <button
               type="button"
               onClick={() => handleAction('start', () => startProject(project.id))}

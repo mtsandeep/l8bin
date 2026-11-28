@@ -380,7 +380,11 @@ export default function TransferPanel() {
           title={`Importing ${outcome.id}`}
           projectId={outcome.id}
           domain={domain}
-          successStatuses={startAfter ? [ProjectStatus.Running, ProjectStatus.Degraded] : [ProjectStatus.Stopped]}
+          successStatuses={
+            startAfter
+              ? [ProjectStatus.Running, ProjectStatus.Degraded, ProjectStatus.Unconfigured]
+              : [ProjectStatus.Stopped, ProjectStatus.Unconfigured]
+          }
           warnings={outcome.warnings}
           onClose={(done) => {
             if (!done) {

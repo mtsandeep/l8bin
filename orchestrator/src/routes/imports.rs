@@ -357,6 +357,10 @@ pub async fn import_bundle(
     let Some(alloc) = alloc else {
         return err(StatusCode::CONFLICT, "id kept colliding — retry the import".into());
     };
+    let extra_caps: Vec<&str> = m.capabilities.iter().map(|s| s.as_str()).filter(|c| *c != "raw-ports").collect();
+    if !extra_caps.is_empty() {
+        warnings.push(format!("capabilities included: {}", extra_caps.join(", ")));
+    }
     if m.project.allow_raw_ports {
         warnings.push("raw ports enabled — this project binds host ports on its node".into());
     }
@@ -639,11 +643,35 @@ async fn run_import(state: &AppState, job: &ImportJob) -> anyhow::Result<()> {
 
     bundle::iterate_entries(&job.bundle_path, &tmp, on_entry).await?;
 
+    let missing_caps = crate::capabilities::missing_for_start(&state.db, &job.new_id).await.unwrap_or_default();
+    if !missing_caps.is_empty() {
+        status::transition(&state.db, &job.new_id, ProjectStatus::Unconfigured, &ProjectUpdateFields::default(), None)
+            .await?;
+        let names: Vec<&str> = missing_caps.iter().map(|m| m.info.id.as_str()).collect();
+        logs(
+            state,
+            &job.new_id,
+            &format!("import staged — grant {} in Settings → Capabilities, then start the project", names.join(", ")),
+        );
+        return Ok(());
+    }
+
     status::transition(&state.db, &job.new_id, ProjectStatus::Stopped, &ProjectUpdateFields::default(), None).await?;
     if job.start_after {
         logs(state, &job.new_id, "starting");
         match start_project(axum::extract::State(state.clone()), axum::extract::Path(job.new_id.to_string())).await {
             Ok(_) => logs(state, &job.new_id, "started"),
+            Err((StatusCode::FORBIDDEN, message)) => {
+                status::transition(
+                    &state.db,
+                    &job.new_id,
+                    ProjectStatus::Unconfigured,
+                    &ProjectUpdateFields::default(),
+                    None,
+                )
+                .await?;
+                logs(state, &job.new_id, &message);
+            }
             Err((code, message)) => anyhow::bail!("start failed ({code}): {message}"),
         }
     }
