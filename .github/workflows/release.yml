@@ -7,8 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release (e.g. v0.1.0)'
-        required: true
+        description: 'Tag to release (leave blank for a dry-run build without publishing)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -38,8 +39,14 @@ jobs:
         run: cargo test --workspace --locked
 
   build-linux:
+    name: build-linux (${{ matrix.bin }}, ${{ matrix.arch }})
     needs: check
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: [l8b, litebin-orchestrator, litebin-agent]
+        arch: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
 
@@ -48,55 +55,36 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.bin }}-${{ matrix.arch }}-linux
 
       - name: Install cross-compile toolchain
+        if: matrix.arch == 'aarch64'
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
 
-      - name: Add targets
+      - name: Add aarch64 target
+        if: matrix.arch == 'aarch64'
         run: rustup target add aarch64-unknown-linux-gnu
 
-      - name: Build CLI (linux x86_64)
-        run: cargo build --release --locked -p l8b --target x86_64-unknown-linux-gnu
+      - name: Build ${{ matrix.bin }} (${{ matrix.arch }})
+        run: cargo build --release --locked -p ${{ matrix.bin }} --bin ${{ matrix.bin }} --target ${{ matrix.arch }}-unknown-linux-gnu
 
-      - name: Build CLI (linux aarch64)
-        run: cargo build --release --locked -p l8b --target aarch64-unknown-linux-gnu
-
-      - name: Build Orchestrator (linux x86_64)
-        run: cargo build --release --locked -p litebin-orchestrator --target x86_64-unknown-linux-gnu
-
-      - name: Build Orchestrator (linux aarch64)
-        run: cargo build --release --locked -p litebin-orchestrator --target aarch64-unknown-linux-gnu
-
-      - name: Build Agent (linux x86_64)
-        run: cargo build --release --locked --bin litebin-agent --target x86_64-unknown-linux-gnu
-
-      - name: Build Agent (linux aarch64)
-        run: cargo build --release --locked --bin litebin-agent --target aarch64-unknown-linux-gnu
-
-      - name: Generate docs
+      - name: Stage artifact
         run: |
-          # Dump OpenAPI spec
-          ./target/x86_64-unknown-linux-gnu/release/litebin-orchestrator --dump-openapi > openapi.json
+          mkdir -p staging
+          cp target/${{ matrix.arch }}-unknown-linux-gnu/release/${{ matrix.bin }} staging/${{ matrix.bin }}-${{ matrix.arch }}-linux
 
-          # Generate CLI docs
-          ./target/x86_64-unknown-linux-gnu/release/l8b --generate-markdown > cli-reference.md
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.bin }}-${{ matrix.arch }}
+          path: staging/*
 
-          # Assemble llms-full.txt from llms.txt + docs
-          {
-            cat docs/llms.txt
-            echo ""
-            echo "## OpenAPI Reference"
-            echo ""
-            echo "Auto-generated from source code via utoipa."
-            echo ""
-            echo '```json'
-            cat openapi.json
-            echo '```'
-            echo ""
-            echo "## CLI Reference"
-            echo ""
-            cat cli-reference.md
-          } > llms-full.txt
+  build-dashboard:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -116,36 +104,16 @@ jobs:
           cp -r dist "$PKG/"
           cp nginx.conf "$PKG/"
           cp Dockerfile.runtime "$PKG/Dockerfile"
-          tar -czf "${{ github.workspace }}/l8b-dashboard.tar.gz" -C "$PKG" dist nginx.conf Dockerfile
-          (cd "$PKG" && zip -r "${{ github.workspace }}/l8b-dashboard.zip" dist nginx.conf Dockerfile)
+          mkdir -p "${{ github.workspace }}/staging"
+          tar -czf "${{ github.workspace }}/staging/l8b-dashboard.tar.gz" -C "$PKG" dist nginx.conf Dockerfile
+          (cd "$PKG" && zip -r "${{ github.workspace }}/staging/l8b-dashboard.zip" dist nginx.conf Dockerfile)
           rm -rf "$PKG"
 
-      - name: Stage artifacts
-        run: |
-          mkdir -p staging
-          cp target/x86_64-unknown-linux-gnu/release/l8b staging/l8b-x86_64-linux
-          cp target/aarch64-unknown-linux-gnu/release/l8b staging/l8b-aarch64-linux
-          cp target/x86_64-unknown-linux-gnu/release/litebin-orchestrator staging/litebin-orchestrator-x86_64-linux
-          cp target/aarch64-unknown-linux-gnu/release/litebin-orchestrator staging/litebin-orchestrator-aarch64-linux
-          cp target/x86_64-unknown-linux-gnu/release/litebin-agent staging/litebin-agent-x86_64-linux
-          cp target/aarch64-unknown-linux-gnu/release/litebin-agent staging/litebin-agent-aarch64-linux
-          cp l8b-dashboard.tar.gz staging/
-          cp l8b-dashboard.zip staging/
-
-      - name: Upload artifacts
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linux
+          name: dashboard
           path: staging/*
-
-      - name: Upload docs
-        uses: actions/upload-artifact@v4
-        with:
-          name: docs
-          path: |
-            openapi.json
-            cli-reference.md
-            llms-full.txt
 
   build-macos:
     needs: check
@@ -207,15 +175,57 @@ jobs:
           path: staging/*
 
   release:
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-dashboard, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download all artifacts
+      - name: Download linux artifacts
         uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          pattern: linux-*
+          merge-multiple: true
+          path: artifacts/linux
+
+      - name: Download dashboard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dashboard
+          path: artifacts/dashboard
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos
+          path: artifacts/macos
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: artifacts/windows
+
+      - name: Generate docs
+        run: |
+          mkdir -p artifacts/docs
+          chmod +x artifacts/linux/litebin-orchestrator-x86_64-linux artifacts/linux/l8b-x86_64-linux
+          ./artifacts/linux/litebin-orchestrator-x86_64-linux --dump-openapi > artifacts/docs/openapi.json
+          ./artifacts/linux/l8b-x86_64-linux --generate-markdown > artifacts/docs/cli-reference.md
+          {
+            cat docs/llms.txt
+            echo ""
+            echo "## OpenAPI Reference"
+            echo ""
+            echo "Auto-generated from source code via utoipa."
+            echo ""
+            echo '```json'
+            cat artifacts/docs/openapi.json
+            echo '```'
+            echo ""
+            echo "## CLI Reference"
+            echo ""
+            cat artifacts/docs/cli-reference.md
+          } > artifacts/docs/llms-full.txt
 
       - name: Generate checksums
         working-directory: artifacts
@@ -229,11 +239,12 @@ jobs:
           sha256sum linux/litebin-orchestrator-aarch64-linux >> checksums.txt
           sha256sum linux/litebin-agent-x86_64-linux >> checksums.txt
           sha256sum linux/litebin-agent-aarch64-linux >> checksums.txt
-          sha256sum linux/l8b-dashboard.tar.gz >> checksums.txt
-          sha256sum linux/l8b-dashboard.zip >> checksums.txt
+          sha256sum dashboard/l8b-dashboard.tar.gz >> checksums.txt
+          sha256sum dashboard/l8b-dashboard.zip >> checksums.txt
 
       - name: Extract this version's changelog section
         id: changelog
+        if: github.event_name == 'push' || inputs.tag != ''
         env:
           DISPATCH_TAG: ${{ inputs.tag }}
         run: |
@@ -270,8 +281,10 @@ jobs:
           head -5 release_body.md
 
       - name: Create GitHub Release
+        if: github.event_name == 'push' || inputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.changelog.outputs.tag }}
           # Pre-release tags (v1.2.3-beta.1, -rc.1, …) must never become
           # `releases/latest` — that is what keeps stable installs on stable.
           # Resolved tag (not ref_name) so workflow_dispatch stays correct.
@@ -286,8 +299,8 @@ jobs:
             artifacts/linux/litebin-orchestrator-aarch64-linux
             artifacts/linux/litebin-agent-x86_64-linux
             artifacts/linux/litebin-agent-aarch64-linux
-            artifacts/linux/l8b-dashboard.tar.gz
-            artifacts/linux/l8b-dashboard.zip
+            artifacts/dashboard/l8b-dashboard.tar.gz
+            artifacts/dashboard/l8b-dashboard.zip
             artifacts/checksums.txt
             artifacts/docs/openapi.json
             artifacts/docs/cli-reference.md
