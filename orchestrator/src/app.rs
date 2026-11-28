@@ -133,7 +133,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/projects/{id}/volumes/{name}", delete(crate::routes::volumes::delete_volume))
         .route("/projects/{id}/volumes", delete(crate::routes::volumes::delete_all_volumes))
         .route("/nodes", post(crate::routes::nodes::create_node))
-        .route("/nodes/{id}", delete(crate::routes::nodes::delete_node))
+        .route("/nodes/{id}", patch(crate::routes::nodes::update_node).delete(crate::routes::nodes::delete_node))
         .route("/nodes/{id}/connect", post(crate::routes::nodes::connect_node))
         .route("/nodes/{id}/images/prune", post(crate::routes::nodes::prune_node_images))
         .route("/settings", get(crate::routes::global_settings::get_settings))

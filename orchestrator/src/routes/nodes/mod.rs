@@ -27,6 +27,15 @@ pub struct CreateNodeRequest {
     pub public_ip: Option<String>,
 }
 
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct UpdateNodeRequest {
+    pub name: Option<String>,
+    pub host: Option<String>,
+    pub agent_port: Option<i64>,
+    pub region: Option<String>,
+    pub public_ip: Option<String>,
+}
+
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ErrorResponse {
     pub error: String,
@@ -161,6 +170,133 @@ pub async fn create_node(State(state): State<AppState>, Json(req): Json<CreateNo
     response["agent_secret"] = serde_json::Value::String(agent_secret);
 
     (StatusCode::CREATED, Json(response)).into_response()
+}
+
+#[utoipa::path(
+    patch,
+    path = "/nodes/{id}",
+    request_body = UpdateNodeRequest,
+    description = "Update a node's display name, host/IP, agent port, region, or public IP.",
+    params(
+        ("id" = String, Path, description = "Node ID"),
+    ),
+    responses(
+        (status = 200, description = "Node updated", body = Node),
+        (status = 400, description = "Bad request"),
+        (status = 404, description = "Node not found"),
+        (status = 500, description = "Internal server error"),
+    ),
+    tag = "nodes",
+    security(("session_auth" = [])),
+)]
+pub async fn update_node(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateNodeRequest>,
+) -> impl IntoResponse {
+    let existing = match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(n)) => n,
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(ErrorResponse { error: format!("node '{id}' not found") }))
+                .into_response();
+        }
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: format!("database error: {e}") }))
+                .into_response();
+        }
+    };
+
+    if id == "local" && (req.host.is_some() || req.agent_port.is_some()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse { error: "cannot change host or agent port on the local node".to_string() }),
+        )
+            .into_response();
+    }
+
+    let name = match req.name {
+        Some(n) => {
+            let trimmed = n.trim().to_string();
+            if trimmed.is_empty() {
+                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: "name cannot be empty".to_string() }))
+                    .into_response();
+            }
+            trimmed
+        }
+        None => existing.name.clone(),
+    };
+
+    let host = match req.host {
+        Some(h) => {
+            let trimmed = h.trim().to_string();
+            if trimmed.is_empty() {
+                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: "host cannot be empty".to_string() }))
+                    .into_response();
+            }
+            trimmed
+        }
+        None => existing.host.clone(),
+    };
+
+    let agent_port = match req.agent_port {
+        Some(p) if !(1..=65535).contains(&p) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse { error: "agent_port must be between 1 and 65535".to_string() }),
+            )
+                .into_response();
+        }
+        Some(p) => p,
+        None => existing.agent_port,
+    };
+
+    let region = match req.region {
+        Some(r) => {
+            let trimmed = r.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        }
+        None => existing.region.clone(),
+    };
+
+    let public_ip = match req.public_ip {
+        Some(ip) => {
+            let trimmed = ip.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        }
+        None => existing.public_ip.clone(),
+    };
+
+    let address_changed = host != existing.host || agent_port != existing.agent_port;
+    let fail_count = if address_changed { 0 } else { existing.fail_count };
+    let now = chrono::Utc::now().timestamp();
+
+    if let Err(e) = sqlx::query(
+        "UPDATE nodes SET name = ?, host = ?, agent_port = ?, region = ?, public_ip = ?, fail_count = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(&host)
+    .bind(agent_port)
+    .bind(&region)
+    .bind(&public_ip)
+    .bind(fail_count)
+    .bind(now)
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: format!("database error: {e}") }))
+            .into_response();
+    }
+
+    match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?").bind(&id).fetch_one(&state.db).await {
+        Ok(node) => (StatusCode::OK, Json(node)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: format!("database error: {e}") }))
+            .into_response(),
+    }
 }
 
 #[utoipa::path(

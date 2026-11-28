@@ -1155,6 +1155,14 @@ export interface AddNodePayload {
   public_ip?: string;
 }
 
+export interface UpdateNodePayload {
+  name?: string;
+  host?: string;
+  agent_port?: number;
+  region?: string;
+  public_ip?: string;
+}
+
 export async function fetchNodes(): Promise<Node[]> {
   const res = await fetch(`${API_BASE}/nodes`, { credentials: 'include' });
   if (!res.ok) throw new Error('Failed to fetch nodes');
@@ -1171,6 +1179,20 @@ export async function addNode(payload: AddNodePayload): Promise<Node> {
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || 'Failed to add agent');
+  }
+  return res.json();
+}
+
+export async function updateNode(nodeId: string, payload: UpdateNodePayload): Promise<Node> {
+  const res = await fetch(`${API_BASE}/nodes/${nodeId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to update node');
   }
   return res.json();
 }

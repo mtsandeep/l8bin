@@ -84,6 +84,7 @@ use utoipa::OpenApi;
         // Nodes
         crate::routes::nodes::list_nodes,
         crate::routes::nodes::create_node,
+        crate::routes::nodes::update_node,
         crate::routes::nodes::connect_node,
         crate::routes::nodes::delete_node,
         crate::routes::nodes::node_image_stats,

@@ -4,11 +4,13 @@ import {
   Clock,
   Copy,
   Loader,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Server,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
@@ -28,6 +30,7 @@ import {
   type Project,
   pruneNodeImages,
   timeAgo,
+  updateNode,
 } from '../api';
 import { useIntervalWhileVisible } from '../hooks/useIntervalWhileVisible';
 
@@ -533,6 +536,167 @@ function PruneModal({
 
 // ── Nodes Page ─────────────────────────────────────────────────────────────────
 
+function EditNodeModal({ node, onClose, onSaved }: { node: Node; onClose: () => void; onSaved: () => void }) {
+  const isLocal = node.id === 'local';
+  const [name, setName] = useState(node.name);
+  const [host, setHost] = useState(node.host);
+  const [port, setPort] = useState(String(node.agent_port || 5083));
+  const [region, setRegion] = useState(node.region ?? '');
+  const [publicIp, setPublicIp] = useState(node.public_ip ?? '');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError('Name cannot be empty');
+      return;
+    }
+    if (!isLocal && !host.trim()) {
+      setError('Host / IP cannot be empty');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await updateNode(
+        node.id,
+        isLocal
+          ? {
+              name: name.trim(),
+              region: region.trim(),
+              public_ip: publicIp.trim(),
+            }
+          : {
+              name: name.trim(),
+              host: host.trim(),
+              agent_port: parseInt(port, 10) || 5083,
+              region: region.trim(),
+            },
+      );
+      onSaved();
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update node');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="bg-slate-900 border border-slate-700/60 rounded-xl w-full max-w-md shadow-2xl">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+          <div className="flex items-center gap-2">
+            <Pencil size={15} className="text-violet-400" />
+            <h2 className="text-sm font-semibold text-slate-100">Edit {isLocal ? 'Local Node' : 'Agent'}</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <X size={15} />
+          </button>
+        </div>
+        <form onSubmit={handleSave} className="p-5 space-y-3.5">
+          <div>
+            <label htmlFor="edit-node-name" className="block text-xs text-slate-400 mb-1">
+              Name
+            </label>
+            <input
+              id="edit-node-name"
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg bg-slate-800/70 border border-slate-700/60 text-sm text-slate-100 focus:outline-none focus:border-violet-500/60"
+            />
+          </div>
+          {!isLocal ? (
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="col-span-2">
+                <label htmlFor="edit-node-host" className="block text-xs text-slate-400 mb-1">
+                  Host / IP
+                </label>
+                <input
+                  id="edit-node-host"
+                  type="text"
+                  value={host}
+                  onChange={(e) => setHost(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-800/70 border border-slate-700/60 text-sm text-slate-100 font-mono focus:outline-none focus:border-violet-500/60"
+                />
+              </div>
+              <div>
+                <label htmlFor="edit-node-port" className="block text-xs text-slate-400 mb-1">
+                  Port
+                </label>
+                <input
+                  id="edit-node-port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={port}
+                  onChange={(e) => setPort(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-800/70 border border-slate-700/60 text-sm text-slate-100 font-mono focus:outline-none focus:border-violet-500/60"
+                />
+              </div>
+            </div>
+          ) : (
+            <div>
+              <label htmlFor="edit-node-public-ip" className="block text-xs text-slate-400 mb-1">
+                Public IP
+              </label>
+              <input
+                id="edit-node-public-ip"
+                type="text"
+                value={publicIp}
+                onChange={(e) => setPublicIp(e.target.value)}
+                placeholder="Auto-detected"
+                className="w-full px-3 py-2 rounded-lg bg-slate-800/70 border border-slate-700/60 text-sm text-slate-100 font-mono focus:outline-none focus:border-violet-500/60"
+              />
+            </div>
+          )}
+          <div>
+            <label htmlFor="edit-node-region" className="block text-xs text-slate-400 mb-1">
+              Region <span className="text-slate-600">(optional)</span>
+            </label>
+            <input
+              id="edit-node-region"
+              type="text"
+              value={region}
+              onChange={(e) => setRegion(e.target.value)}
+              placeholder="e.g. us-east"
+              className="w-full px-3 py-2 rounded-lg bg-slate-800/70 border border-slate-700/60 text-sm text-slate-100 focus:outline-none focus:border-violet-500/60"
+            />
+          </div>
+          {error && (
+            <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-xs text-rose-400">
+              {error}
+            </div>
+          )}
+          <div className="flex gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex-1 py-2 rounded-lg text-xs font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-medium bg-violet-600 text-white hover:bg-violet-500 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {saving && <Loader size={12} className="animate-spin" />}
+              Save
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 interface NodesPageProps {
   onBack: () => void;
 }
@@ -544,6 +708,7 @@ export default function NodesPage({ onBack }: NodesPageProps) {
   const [imageStats, setImageStats] = useState<NodeImageStats[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
+  const [editingNode, setEditingNode] = useState<Node | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [connecting, setConnecting] = useState<string | null>(null);
   const [pruning, setPruning] = useState<string | null>(null);
@@ -776,6 +941,14 @@ export default function NodesPage({ onBack }: NodesPageProps) {
                               : 'Connect'}
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => setEditingNode(node)}
+                        className="p-1.5 rounded text-slate-600 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
+                        title="Edit node"
+                      >
+                        <Pencil size={14} />
+                      </button>
                       {node.id !== 'local' && (
                         <button
                           type="button"
@@ -802,7 +975,7 @@ export default function NodesPage({ onBack }: NodesPageProps) {
                     <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
                       <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Address</span>
                       <span className="text-xs text-slate-400 font-mono truncate">
-                        {node.id === 'local' ? node.host : `${node.host}:${node.agent_port}`}
+                        {node.id === 'local' ? node.public_ip || node.host : `${node.host}:${node.agent_port}`}
                       </span>
                     </div>
                     <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
@@ -970,6 +1143,8 @@ export default function NodesPage({ onBack }: NodesPageProps) {
           </div>
         </div>
       )}
+
+      {editingNode && <EditNodeModal node={editingNode} onClose={() => setEditingNode(null)} onSaved={load} />}
 
       {pruneModal && (
         <PruneModal

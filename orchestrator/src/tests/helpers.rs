@@ -182,7 +182,7 @@ pub fn build_router(state: AppState) -> Router {
     let admin_routes = Router::new()
         .route("/projects/{id}", delete(routes::manage::handlers::delete_project))
         .route("/nodes", post(routes::nodes::create_node))
-        .route("/nodes/{id}", delete(routes::nodes::delete_node))
+        .route("/nodes/{id}", axum::routing::patch(routes::nodes::update_node).delete(routes::nodes::delete_node))
         .route("/nodes/{id}/connect", post(routes::nodes::connect_node))
         .route("/settings", get(routes::global_settings::get_settings))
         .route("/settings/cleanup-dns", post(routes::global_settings::cleanup_dns))
