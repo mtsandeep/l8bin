@@ -247,7 +247,7 @@ function AddAgentWizard({ onClose, onAdded }: AddAgentWizardProps) {
                 </div>
                 <div className="col-span-2">
                   <label htmlFor="agent-region" className="block text-xs text-slate-400 mb-1">
-                    Region <span className="text-slate-600">(optional)</span>
+                    Region / Label <span className="text-slate-600">(optional)</span>
                   </label>
                   <input
                     id="agent-region"
@@ -658,7 +658,7 @@ function EditNodeModal({ node, onClose, onSaved }: { node: Node; onClose: () => 
           )}
           <div>
             <label htmlFor="edit-node-region" className="block text-xs text-slate-400 mb-1">
-              Region <span className="text-slate-600">(optional)</span>
+              Region / Label <span className="text-slate-600">(optional)</span>
             </label>
             <input
               id="edit-node-region"

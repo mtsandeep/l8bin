@@ -261,7 +261,7 @@ export default function ProjectCard({
         : null;
   const isAwaitingSetup = setupStatus !== null;
   return (
-    <div className="relative bg-slate-800/50 border border-slate-700/50 rounded-lg p-5 hover:border-slate-600/50 transition-colors">
+    <div className="relative bg-slate-800/50 border border-slate-700/50 rounded-lg p-4 hover:border-slate-600/50 transition-colors">
       {/* Header */}
       <div className="mb-4">
         <div className="min-w-0">
@@ -465,18 +465,19 @@ export default function ProjectCard({
       {/* Node */}
       <div className="mb-4 px-3 py-2 bg-slate-900/50 rounded-md flex items-center gap-2 min-w-0">
         <span className="text-[10px] uppercase tracking-wider text-slate-500 shrink-0">Node</span>
-        {project.node_id ? (
-          (() => {
-            const node = nodes.find((n) => n.id === project.node_id);
-            return (
-              <span className="text-xs font-mono text-slate-400 truncate">
-                {node ? `${node.name} (${node.id})` : project.node_id}
-              </span>
-            );
-          })()
-        ) : (
-          <span className="text-xs font-mono text-slate-400">—</span>
-        )}
+        {(() => {
+          const targetId = project.node_id || 'local';
+          const node = nodes.find((n) => n.id === targetId);
+          if (!node) {
+            return <span className="text-xs font-mono text-slate-400 truncate">{targetId}</span>;
+          }
+          const addr = node.id === 'local' ? node.public_ip || 'local' : node.host;
+          return (
+            <span className="text-xs font-mono text-slate-400 truncate" title={node.id}>
+              {node.name} ({addr})
+            </span>
+          );
+        })()}
       </div>
 
       {/* Sleep + App + Services + Settings popovers */}

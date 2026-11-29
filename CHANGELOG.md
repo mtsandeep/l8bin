@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 - **Demo bar** — wraps full banner text on mobile instead of truncating, hides the reset clock time on shared demos (countdown timer is session-only), and adds `Minimize demo bar` / `Expand demo bar` tooltips.
 - **Resource limit controls and defaults** — replaced the memory/CPU sliders with side-by-side stepper inputs (`256 MB` / `0.5 vCPU` steps) and a `Max` (unlimited) checkbox; initial setup now defaults to `1024 MB` / `1.0 vCPU` (or `256 MB` / `0.5 vCPU` on `< 1 GB` RAM hosts)
 - **Compose capability & validation UX** — improved the capabilities and compatibility findings layout on the Compose validation screen.
+- **Dashboard UX polish** — uniform project card stats height and padding, node IP display with local fallback, and automatic log scroll on initial load and updates.
 
 ### Fixed
 - **Multi-service resource limits & redeploy persistence** — editing memory/CPU on a project card now applies to all services in the stack, dashboard overrides persist across compose redeploys while `compose.yaml` values still apply initially, and compose deploys from the dashboard save their chosen resource limits.

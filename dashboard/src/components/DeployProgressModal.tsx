@@ -96,11 +96,12 @@ export default function DeployProgressModal({
   }, [projectId, isDone]);
 
   // Auto-scroll
+  const lastDeployLine = deployLines[deployLines.length - 1];
   useEffect(() => {
-    if (bottomRef.current) {
+    if (bottomRef.current && (deployLines.length > 0 || lastDeployLine !== undefined)) {
       bottomRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, []);
+  }, [deployLines.length, lastDeployLine]);
 
   const formatTime = (secs: number) => {
     const m = Math.floor(secs / 60);

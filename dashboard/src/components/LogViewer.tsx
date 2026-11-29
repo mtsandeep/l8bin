@@ -144,11 +144,12 @@ export default function LogViewer({ projectId, services = [], status, onClose }:
   const currentLines = isMultiService || isDeployTab ? (tabStates[activeTab]?.lines ?? []) : lines;
   const currentLoading = isMultiService || isDeployTab ? (tabStates[activeTab]?.loading ?? false) : loading;
 
+  const lastLine = currentLines[currentLines.length - 1];
   useEffect(() => {
-    if (autoScroll && bottomRef.current) {
+    if (autoScroll && bottomRef.current && (currentLines.length > 0 || lastLine !== undefined)) {
       bottomRef.current.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [autoScroll]);
+  }, [autoScroll, currentLines.length, lastLine]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-8">

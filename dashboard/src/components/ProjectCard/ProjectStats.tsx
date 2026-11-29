@@ -23,7 +23,7 @@ export default function StatsGrid({ stats, isRunning, setupStatus }: ProjectStat
   if (setupStatus) {
     const isPending = setupStatus === ProjectStatus.Pending;
     return (
-      <div className="mb-4 px-3 py-4 bg-indigo-500/5 border border-indigo-500/15 rounded-md text-center">
+      <div className="mb-4 px-3 h-[68px] flex flex-col items-center justify-center bg-indigo-500/5 border border-indigo-500/15 rounded-md text-center">
         <p className="text-xs text-indigo-300">
           {isPending ? 'Awaiting first deploy' : 'Awaiting runtime configuration'}
         </p>
@@ -40,7 +40,7 @@ export default function StatsGrid({ stats, isRunning, setupStatus }: ProjectStat
 
   return (
     <div className="grid grid-cols-3 gap-3 mb-4">
-      <div className="bg-slate-900/50 rounded-md px-3 py-2">
+      <div className="bg-slate-900/50 rounded-md px-3 py-2 h-[68px] flex flex-col justify-center">
         <div className="flex items-center gap-1.5 text-slate-500 mb-1">
           <Cpu size={12} />
           <span className="text-[10px] uppercase tracking-wider">CPU</span>
@@ -48,7 +48,7 @@ export default function StatsGrid({ stats, isRunning, setupStatus }: ProjectStat
         <p className="text-sm font-medium text-slate-200">{!isRunning ? '—' : `${totalCpu.toFixed(1)}%`}</p>
       </div>
       <div
-        className="bg-slate-900/50 rounded-md px-3 py-2"
+        className="bg-slate-900/50 rounded-md px-3 py-2 h-[68px] flex flex-col justify-center"
         title={totalLimit > 0 ? `${formatBytes(totalMem)}/${formatBytes(totalLimit)}` : undefined}
       >
         <div className="flex items-center gap-1.5 text-slate-500 mb-1">
@@ -56,19 +56,19 @@ export default function StatsGrid({ stats, isRunning, setupStatus }: ProjectStat
           <span className="text-[10px] uppercase tracking-wider">Memory</span>
         </div>
         <p className="text-sm font-medium text-slate-200">{totalMem > 0 ? `${formatBytes(totalMem)}` : '—'}</p>
-        {totalLimit > 0 && (
-          <div className="mt-1.5 h-1 bg-slate-700 rounded-full overflow-hidden">
+        <div className={`mt-1.5 h-1 bg-slate-700 rounded-full overflow-hidden ${totalLimit > 0 ? '' : 'opacity-0'}`}>
+          {totalLimit > 0 && (
             <div
               className="h-full bg-violet-500 rounded-full transition-all"
               style={{
                 width: `${Math.min(parseFloat(memoryPercent), 100)}%`,
               }}
             />
-          </div>
-        )}
+          )}
+        </div>
       </div>
       <div
-        className="bg-slate-900/50 rounded-md px-3 py-2"
+        className="bg-slate-900/50 rounded-md px-3 py-2 h-[68px] flex flex-col justify-center"
         title={`image: ${Math.max(totalDisk - totalData - totalEphemeral, 0).toFixed(2)} GB | data: ${totalData.toFixed(2)} GB${totalEphemeral > 0 ? ` | ephemeral: ${totalEphemeral.toFixed(2)} GB (not carried by transfers)` : ''}`}
       >
         <div className="flex items-center gap-1.5 text-slate-500 mb-1">
