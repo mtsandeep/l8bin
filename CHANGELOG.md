@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.33] - 2026-11-29
+
 ### Added
 - **Self-update from Dashboard and CLI (`l8b update`)** — added stable-channel update checks (`GET /updates`), staged self-updates and container restarts for master (`POST /updates/master`, `POST /updates/master/restart`, `GET /updates/master/logs`) and agents (`POST /nodes/{id}/update`, `POST /nodes/{id}/restart`, `GET /nodes/{id}/update/logs`), `l8b update` (`--check`, `--server`, `--agent`, `--all-agents`, `--restart`, `--restart-only`), and update status in `l8b version` / `l8b status`.
 - **Dashboard self-updater** — added an in-app updater in **Settings → About** with live progress and logs, optional deferred container restart (**Restart now / Restart later**), and pending-restart / in-progress status banners.
