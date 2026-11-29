@@ -854,6 +854,8 @@ mod wake_guard_tests {
                 )
                 .unwrap(),
             ),
+            volume_usage_cache: Arc::new(dashmap::DashMap::new()),
+            volume_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 

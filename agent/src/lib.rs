@@ -48,6 +48,10 @@ pub struct AgentState {
     /// Chunked direct-upload token store + staging. Used by the loopback upload
     /// server (status/chunk/commit) and the mTLS mint endpoint.
     pub upload_store: Arc<UploadStore>,
+    /// Cached volume `du` byte sizes `(bytes, sampled_at)` keyed by requested volume name.
+    pub volume_usage_cache: Arc<DashMap<String, (u64, std::time::Instant)>>,
+    /// Guards background volume `du` refresh so at most one runs at a time.
+    pub volume_du_refreshing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
@@ -165,6 +169,7 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/volumes/export", post(routes::volumes::export_volume))
         .route("/volumes/remove", post(routes::volumes::remove_volume))
         .route("/volumes/usage", get(routes::volumes::volume_usage))
+        .route("/volumes/batch-usage", post(routes::volumes::batch_volume_usage))
         .route(
             "/volumes/import",
             post(routes::volumes::import_volume).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024 * 1024)),

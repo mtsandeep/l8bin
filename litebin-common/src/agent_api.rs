@@ -47,6 +47,7 @@ pub const VOLUME_EXPORT_PATH: &str = "/volumes/export";
 pub const VOLUME_IMPORT_PATH: &str = "/volumes/import";
 pub const VOLUME_REMOVE_PATH: &str = "/volumes/remove";
 pub const VOLUME_USAGE_PATH: &str = "/volumes/usage";
+pub const VOLUME_BATCH_USAGE_PATH: &str = "/volumes/batch-usage";
 pub const ANONYMOUS_VOLUMES_PATH: &str = "/containers/anonymous-volumes";
 pub const CADDY_SYNC_PATH: &str = "/caddy/sync";
 pub const PROJECT_META_PATH: &str = "/internal/project-meta";
@@ -258,6 +259,16 @@ pub struct BatchStatsRequest {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct BatchVolumeUsageRequest {
+    pub volumes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BatchVolumeUsageResponse {
+    pub sizes: std::collections::HashMap<String, u64>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct ContainerStatsResponse {
     pub container_id: String,
     pub state: String,
@@ -267,6 +278,8 @@ pub struct ContainerStatsResponse {
     pub disk_gb: f64,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub cpu_limit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub rw_bytes: Option<u64>,
 }
 
 // ── Scan & import (/containers/scan|import|compose-file) ──────────────────────

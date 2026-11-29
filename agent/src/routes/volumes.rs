@@ -127,9 +127,61 @@ pub async fn volume_usage(
     }
     let mount = resolve_mount(&state, &req.name);
     match state.docker.volume_usage_bytes(&mount).await {
-        Ok(bytes) => (StatusCode::OK, Json(serde_json::json!({ "bytes": bytes }))).into_response(),
+        Ok(bytes) => {
+            state.volume_usage_cache.insert(req.name, (bytes, std::time::Instant::now()));
+            (StatusCode::OK, Json(serde_json::json!({ "bytes": bytes }))).into_response()
+        }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("usage failed: {e}")),
     }
+}
+
+/// POST /volumes/batch-usage — return cached `du` sizes immediately and refresh stale/missing in background.
+pub async fn batch_volume_usage(
+    State(state): State<AgentState>,
+    Json(req): Json<litebin_common::agent_api::BatchVolumeUsageRequest>,
+) -> impl IntoResponse {
+    const TTL_SECS: u64 = 600;
+    let mut sizes = std::collections::HashMap::with_capacity(req.volumes.len());
+    let mut to_refresh = Vec::new();
+
+    for name in req.volumes {
+        if name.starts_with('/') || name.split('/').any(|c| c == "..") {
+            continue;
+        }
+        if let Some(entry) = state.volume_usage_cache.get(&name) {
+            sizes.insert(name.clone(), entry.0);
+            if entry.1.elapsed().as_secs() >= TTL_SECS {
+                to_refresh.push(name);
+            }
+        } else {
+            to_refresh.push(name);
+        }
+    }
+
+    if !to_refresh.is_empty()
+        && state
+            .volume_du_refreshing
+            .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .is_ok()
+    {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            for name in to_refresh {
+                let mount = resolve_mount(&bg_state, &name);
+                let bytes = match bg_state.docker.volume_usage_bytes(&mount).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(volume = %mount, error = %e, "agent: volume_usage_bytes failed");
+                        0
+                    }
+                };
+                bg_state.volume_usage_cache.insert(name, (bytes, std::time::Instant::now()));
+            }
+            bg_state.volume_du_refreshing.store(false, std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    (StatusCode::OK, Json(litebin_common::agent_api::BatchVolumeUsageResponse { sizes })).into_response()
 }
 
 /// Body chunks are infallible for the import consumer — a client disconnect

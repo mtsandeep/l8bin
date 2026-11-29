@@ -539,6 +539,18 @@ impl AgentClient {
         self.post_json(litebin_common::agent_api::CONTAINER_STATS_PATH, req, timeout).await
     }
 
+    /// POST /volumes/batch-usage — cached volume `du` sizes in one call.
+    pub async fn batch_volume_usage_within(
+        &self,
+        volumes: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<std::collections::HashMap<String, u64>, AgentClientError> {
+        let req = litebin_common::agent_api::BatchVolumeUsageRequest { volumes: volumes.to_vec() };
+        let resp: litebin_common::agent_api::BatchVolumeUsageResponse =
+            self.post_json(litebin_common::agent_api::VOLUME_BATCH_USAGE_PATH, &req, timeout).await?;
+        Ok(resp.sizes)
+    }
+
     /// GET /containers/scan — foreign container groups present on the node.
     pub async fn scan(&self) -> Result<Vec<litebin_common::scan::ScanGroup>, AgentClientError> {
         self.get_json(self.url(litebin_common::agent_api::CONTAINER_SCAN_PATH), DEFAULT_AGENT_TIMEOUT).await

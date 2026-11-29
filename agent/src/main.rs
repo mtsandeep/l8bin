@@ -115,6 +115,8 @@ async fn main() -> Result<()> {
         proxy_client: litebin_common::net::client_builder().build().unwrap_or_default(),
         multi_svc_health_check: Arc::new(DashMap::new()),
         upload_store: upload_store.clone(),
+        volume_usage_cache: Arc::new(DashMap::new()),
+        volume_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     // Push persisted Caddy config on startup (so routes exist immediately)

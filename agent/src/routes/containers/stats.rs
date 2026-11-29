@@ -112,6 +112,7 @@ pub async fn batch_container_stats(
                         memory_limit: 0,
                         disk_gb: disk.size_root_fs as f64 / (1024.0 * 1024.0 * 1024.0),
                         cpu_limit: disk.cpu_limit,
+                        rw_bytes: Some(disk.size_rw),
                     };
                 }
 
@@ -140,6 +141,7 @@ pub async fn batch_container_stats(
                     memory_limit: stats.memory_limit,
                     disk_gb: disk.size_root_fs as f64 / (1024.0 * 1024.0 * 1024.0),
                     cpu_limit: disk.cpu_limit,
+                    rw_bytes: Some(disk.size_rw),
                 }
             })
         })
@@ -155,6 +157,7 @@ pub async fn batch_container_stats(
             memory_limit: 0,
             disk_gb: 0.0,
             cpu_limit: None,
+            rw_bytes: None,
         }));
     }
 

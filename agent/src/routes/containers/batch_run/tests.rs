@@ -71,6 +71,8 @@ async fn live_state() -> anyhow::Result<AgentState> {
             std::env::temp_dir().join(format!("l8b-test-upload-{}", std::process::id())),
             litebin_common::upload::DEFAULT_CHUNK_SIZE,
         )?),
+        volume_usage_cache: Arc::new(DashMap::new()),
+        volume_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     })
 }
 

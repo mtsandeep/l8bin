@@ -4,20 +4,23 @@ use super::UsageEntry;
 use super::types::{LiveStats, ServiceInfo, ServiceVolumeInfo, StatsResponse};
 
 const USAGE_TTL_SECS: u64 = 600;
-/// Max local `du` probes per `/projects/stats` poll on low-RAM (< 1 GB) hosts.
-const LOW_RAM_DU_BUDGET: usize = 2;
-/// Max local `du` probes per `/projects/stats` poll on >= 1 GB RAM hosts.
-const DEFAULT_DU_BUDGET: usize = 8;
+/// Spread cold/expired `du` refreshes across ~10 polls.
+const DU_SPREAD_POLLS: usize = 10;
+/// Hard per-poll `du` cap on low-RAM (< 1 GB) hosts.
+const LOW_RAM_DU_MAX: usize = 3;
+/// Hard per-poll `du` cap on >= 1 GB RAM hosts.
+const DEFAULT_DU_MAX: usize = 12;
 
-/// Per-poll local `du` probe budget based on host total RAM (< 1 GB vs >= 1 GB).
-pub(super) fn local_du_budget_per_poll() -> usize {
-    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| {
+/// Per-poll local `du` probe budget scaled by project count and capped by host RAM (< 1 GB vs >= 1 GB).
+pub(super) fn local_du_budget_per_poll(project_count: usize) -> usize {
+    static MAX_BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max_budget = *MAX_BUDGET.get_or_init(|| {
         let mut sys = sysinfo::System::new();
         sys.refresh_memory();
         let total_mem_mb = sys.total_memory() / (1024 * 1024);
-        if total_mem_mb > 0 && total_mem_mb < 1024 { LOW_RAM_DU_BUDGET } else { DEFAULT_DU_BUDGET }
-    })
+        if total_mem_mb > 0 && total_mem_mb < 1024 { LOW_RAM_DU_MAX } else { DEFAULT_DU_MAX }
+    });
+    project_count.div_ceil(DU_SPREAD_POLLS).clamp(1, max_budget)
 }
 
 /// Given a map of container_id -> live stats,
