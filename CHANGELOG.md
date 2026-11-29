@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.32] - 2026-11-29
+
 ### Added
 - **Shared demo visitor details** — shared-mode demo traffic now captures browser, OS, device, bot flag, referrer, landing path, and per-page hits per IP, matching session-mode visitor details in the Demo instances modal.
 - **Edit nodes & local IP display** — added `PATCH /nodes/{id}` and an Edit action on the Nodes page to update an agent's name, host/IP, port, or region (and the local node's name, public IP, or region); the local node card now displays its public IP instead of `localhost`.
