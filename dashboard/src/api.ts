@@ -682,6 +682,14 @@ export interface DemoSharedIp {
   hits: number;
   first_seen: number;
   last_seen: number;
+  user_agent?: string | null;
+  browser?: string | null;
+  os?: string | null;
+  device?: string | null;
+  bot?: boolean | null;
+  referer?: string | null;
+  landing?: string | null;
+  pages?: { path: string; hits: number }[] | null;
 }
 
 export interface DemoSharedTraffic {

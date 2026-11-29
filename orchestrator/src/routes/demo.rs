@@ -427,7 +427,18 @@ pub async fn list_sessions(State(state): State<AppState>, Path(project_id): Path
             "unique_ips": ips.len(),
             "total_hits": total_hits,
             "ips": ips.into_iter().map(|(ip, h)| json!({
-                "ip": ip, "hits": h.hits, "first_seen": h.first_seen, "last_seen": h.last_seen,
+                "ip": ip,
+                "hits": h.hits,
+                "first_seen": h.first_seen,
+                "last_seen": h.last_seen,
+                "user_agent": h.user_agent,
+                "browser": h.browser,
+                "os": h.os,
+                "device": h.device,
+                "bot": h.bot,
+                "referer": (!h.referer.is_empty()).then_some(h.referer),
+                "landing": h.landing,
+                "pages": h.pages,
             })).collect::<Vec<_>>(),
         });
     }

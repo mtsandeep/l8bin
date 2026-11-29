@@ -148,7 +148,9 @@ pub async fn handle_wake(
             }
             return Some(page(PENDING_TITLE, PENDING_MSG, None, true, true));
         }
-        demo::telemetry::record_shared(&project.id, &client_ip(headers));
+        let ua = headers.get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+        let referer = headers.get(axum::http::header::REFERER).and_then(|v| v.to_str().ok()).unwrap_or("");
+        demo::telemetry::record_shared(&project.id, &client_ip(headers), ua, referer, uri.path());
         return Some(
             inject_bar(proxy_session(state, &shared_id, method, uri, headers, body.clone()).await, &config).await,
         );

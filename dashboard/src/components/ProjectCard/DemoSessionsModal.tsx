@@ -41,6 +41,7 @@ export default function DemoSessionsModal({
   const [busy, setBusy] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string[]>([]);
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailIp, setDetailIp] = useState<string | null>(null);
   const [trafficOpen, setTrafficOpen] = useState(false);
   const { showToast } = useToast();
 
@@ -61,6 +62,7 @@ export default function DemoSessionsModal({
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (detailId) setDetailId(null);
+      else if (detailIp) setDetailIp(null);
       else onClose();
     };
     window.addEventListener('keydown', onEsc);
@@ -68,7 +70,7 @@ export default function DemoSessionsModal({
       clearInterval(timer);
       window.removeEventListener('keydown', onEsc);
     };
-  }, [load, onClose, detailId]);
+  }, [load, onClose, detailId, detailIp]);
 
   const act = (key: string, fn: () => Promise<unknown>, done: string) => {
     setBusy(key);
@@ -98,6 +100,7 @@ export default function DemoSessionsModal({
 
   const active = (sessions ?? []).filter((s) => s.status === 'active' && !removing.includes(s.id)).length;
   const detail = detailId ? (sessions ?? []).find((s) => s.id === detailId) : null;
+  const sharedDetail = detailIp ? (traffic?.ips ?? []).find((t) => t.ip === detailIp) : null;
 
   const BusyIcon = () => <Loader2 size={12} className="animate-spin text-slate-400" />;
 
@@ -213,8 +216,18 @@ export default function DemoSessionsModal({
                   )}
                   {traffic.ips.map((t) => (
                     <div key={t.ip} className="flex items-center justify-between gap-3 text-xs">
-                      <span className="font-mono text-slate-400 truncate" title={t.ip}>
-                        {t.ip}
+                      <span className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setDetailIp(t.ip)}
+                          title="Visitor details"
+                          className="text-slate-500 hover:text-slate-300 cursor-pointer shrink-0"
+                        >
+                          <Info size={12} />
+                        </button>
+                        <span className="font-mono text-slate-400 truncate" title={t.ip}>
+                          {t.ip}
+                        </span>
                       </span>
                       <span className="text-slate-500 shrink-0">
                         {t.hits} hit{t.hits === 1 ? '' : 's'} · seen {duration(t.last_seen)} ago
@@ -314,7 +327,52 @@ export default function DemoSessionsModal({
           ))}
         </div>
       </div>
-      {detail && <SessionDetailModal session={detail} onClose={() => setDetailId(null)} />}
+      {detail && (
+        <VisitorDetailModal
+          title="Visitor session"
+          subtitle={detail.instance_project_id}
+          visitor={{
+            ip: detail.ip,
+            user_agent: detail.user_agent,
+            browser: detail.browser,
+            os: detail.os,
+            device: detail.device,
+            bot: detail.bot,
+            referer: detail.referer,
+            landing: detail.landing,
+            hits: detail.hits,
+            first_seen: detail.created_at,
+            last_seen: detail.last_seen_at,
+            fourthStatLabel: 'Session',
+            fourthStatValue: detail.status === 'active' ? `${minsLeft(detail.expires_at)}m left` : detail.status,
+            pages: detail.pages,
+          }}
+          onClose={() => setDetailId(null)}
+        />
+      )}
+      {sharedDetail && (
+        <VisitorDetailModal
+          title="Shared visitor"
+          subtitle={sharedDetail.ip}
+          visitor={{
+            ip: sharedDetail.ip,
+            user_agent: sharedDetail.user_agent ?? null,
+            browser: sharedDetail.browser ?? null,
+            os: sharedDetail.os ?? null,
+            device: sharedDetail.device ?? null,
+            bot: sharedDetail.bot ?? null,
+            referer: sharedDetail.referer ?? null,
+            landing: sharedDetail.landing ?? null,
+            hits: sharedDetail.hits,
+            first_seen: sharedDetail.first_seen,
+            last_seen: sharedDetail.last_seen,
+            fourthStatLabel: 'Mode',
+            fourthStatValue: 'shared',
+            pages: sharedDetail.pages ?? null,
+          }}
+          onClose={() => setDetailIp(null)}
+        />
+      )}
     </div>
   );
 }
@@ -346,10 +404,36 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
+interface VisitorDetailData {
+  ip: string | null;
+  user_agent: string | null;
+  browser: string | null;
+  os: string | null;
+  device: string | null;
+  bot: boolean | null;
+  referer: string | null;
+  landing: string | null;
+  hits: number | null;
+  first_seen: number;
+  last_seen: number;
+  fourthStatLabel: string;
+  fourthStatValue: string;
+  pages: { path: string; hits: number }[] | null;
+}
+
 /** Stacked on top of the sessions modal — visitor, activity and pages for
- *  one session, with room the compact list can't spare. Data comes from the
- *  parent's 5s poll, so the view stays live. */
-function SessionDetailModal({ session: s, onClose }: { session: DemoSession; onClose: () => void }) {
+ *  one session or shared IP, with room the compact list can't spare. */
+function VisitorDetailModal({
+  title,
+  subtitle,
+  visitor: s,
+  onClose,
+}: {
+  title: string;
+  subtitle: string;
+  visitor: VisitorDetailData;
+  onClose: () => void;
+}) {
   const hasDetails = s.ip !== null || s.user_agent !== null || s.hits !== null;
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: full-screen backdrop — click outside dismisses
@@ -363,7 +447,7 @@ function SessionDetailModal({ session: s, onClose }: { session: DemoSession; onC
       <div className="w-full max-w-md bg-slate-800 border border-slate-700/70 rounded-lg shadow-2xl">
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700/50">
           <h3 className="text-sm font-medium text-slate-200 truncate">
-            Visitor session <span className="font-mono text-slate-500 font-normal">{s.instance_project_id}</span>
+            {title} <span className="font-mono text-slate-500 font-normal">{subtitle}</span>
           </h3>
           <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-200 cursor-pointer">
             <X size={16} />
@@ -408,9 +492,9 @@ function SessionDetailModal({ session: s, onClose }: { session: DemoSession; onC
                 <DetailLabel>Activity</DetailLabel>
                 <div className="grid grid-cols-2 gap-1.5">
                   <Stat label="Requests">{s.hits ?? '—'}</Stat>
-                  <Stat label="First seen">{duration(s.created_at)} ago</Stat>
-                  <Stat label="Last seen">{duration(s.last_seen_at)} ago</Stat>
-                  <Stat label="Session">{s.status === 'active' ? `${minsLeft(s.expires_at)}m left` : s.status}</Stat>
+                  <Stat label="First seen">{duration(s.first_seen)} ago</Stat>
+                  <Stat label="Last seen">{duration(s.last_seen)} ago</Stat>
+                  <Stat label={s.fourthStatLabel}>{s.fourthStatValue}</Stat>
                 </div>
               </section>
               <section className="space-y-1.5">

@@ -13,7 +13,7 @@ const MAX_STR: usize = 256; // ua/referer truncation
 const MAX_PATH: usize = 200;
 const ENTRY_TTL_SECS: i64 = 24 * 60 * 60;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
 pub struct PageHit {
     pub path: String,
     pub hits: i64,
@@ -37,9 +37,17 @@ pub struct SessionDetail {
 
 #[derive(Clone)]
 pub struct IpHits {
+    pub user_agent: String,
+    pub browser: String,
+    pub os: String,
+    pub device: String,
+    pub bot: bool,
+    pub referer: String,
+    pub landing: String,
     pub hits: i64,
     pub first_seen: i64,
     pub last_seen: i64,
+    pub pages: Vec<PageHit>,
 }
 
 static SESSIONS: LazyLock<DashMap<String, SessionDetail>> = LazyLock::new(DashMap::new);
@@ -153,39 +161,70 @@ pub fn record_claim(session_id: &str, ip: &str, user_agent: &str, referer: &str,
     );
 }
 
-pub fn record_hit(session_id: &str, path: &str) {
-    let Some(mut d) = SESSIONS.get_mut(session_id) else { return };
-    d.hits += 1;
-    d.last_seen = now();
+fn record_page_hit(pages: &mut Vec<PageHit>, path: &str) {
     if !is_page(path) {
         return;
     }
     let path = cut(path, MAX_PATH);
-    if let Some(p) = d.pages.iter_mut().find(|p| p.path == path) {
+    if let Some(p) = pages.iter_mut().find(|p| p.path == path) {
         p.hits += 1;
     } else {
-        if d.pages.len() >= MAX_PAGES
-            && let Some(i) = d.pages.iter().enumerate().min_by_key(|(_, p)| p.hits).map(|(i, _)| i)
+        if pages.len() >= MAX_PAGES
+            && let Some(i) = pages.iter().enumerate().min_by_key(|(_, p)| p.hits).map(|(i, _)| i)
         {
-            d.pages.swap_remove(i);
+            pages.swap_remove(i);
         }
-        d.pages.push(PageHit { path, hits: 1 });
+        pages.push(PageHit { path, hits: 1 });
     }
+}
+
+pub fn record_hit(session_id: &str, path: &str) {
+    let Some(mut d) = SESSIONS.get_mut(session_id) else { return };
+    d.hits += 1;
+    d.last_seen = now();
+    record_page_hit(&mut d.pages, path);
 }
 
 pub fn session_detail(session_id: &str) -> Option<SessionDetail> {
     SESSIONS.get(session_id).map(|d| d.value().clone())
 }
 
-pub fn record_shared(parent_id: &str, ip: &str) {
+pub fn record_shared(parent_id: &str, ip: &str, user_agent: &str, referer: &str, path: &str) {
     let key = (parent_id.to_string(), ip.to_string());
     let t = now();
     if let Some(mut h) = SHARED.get_mut(&key) {
         h.hits += 1;
         h.last_seen = t;
+        if !user_agent.is_empty() {
+            let (browser, os, device, bot) = parse_ua(user_agent);
+            h.user_agent = cut(user_agent, MAX_STR);
+            h.browser = browser;
+            h.os = os;
+            h.device = device;
+            h.bot = bot;
+        }
+        record_page_hit(&mut h.pages, path);
     } else {
         evict_shared(parent_id);
-        SHARED.insert(key, IpHits { hits: 1, first_seen: t, last_seen: t });
+        let (browser, os, device, bot) = parse_ua(user_agent);
+        let landing = cut(path, MAX_PATH);
+        let pages = if is_page(path) { vec![PageHit { path: landing.clone(), hits: 1 }] } else { Vec::new() };
+        SHARED.insert(
+            key,
+            IpHits {
+                user_agent: cut(user_agent, MAX_STR),
+                browser,
+                os,
+                device,
+                bot,
+                referer: cut(referer, MAX_STR),
+                landing,
+                hits: 1,
+                first_seen: t,
+                last_seen: t,
+                pages,
+            },
+        );
     }
 }
 
