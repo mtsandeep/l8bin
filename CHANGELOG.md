@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Non-root bind-mount `chown` inside containerized LiteBin** — `chown_bind_mounts` now operates on the container-local `projects/` path instead of `host_projects_dir`, so relative bind mounts (`./...`) are created and chowned on the actual host-mounted directory when LiteBin runs inside Docker.
+
 ## [0.4.33] - 2026-11-29
 
 ### Added

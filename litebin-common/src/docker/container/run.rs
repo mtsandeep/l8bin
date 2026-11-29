@@ -525,10 +525,8 @@ impl DockerManager {
             all_binds.extend(binds.iter().map(|s| s.as_str()));
         }
 
-        let host_dir = self.host_projects_dir.as_deref();
-        let project_base = host_dir
-            .and_then(|hd| std::path::Path::new(hd).canonicalize().ok())
-            .or_else(|| std::path::Path::new("projects").canonicalize().ok());
+        // Use container-local `projects/` path (not `host_projects_dir`, which is for the host Docker daemon).
+        let project_base = std::path::Path::new("projects").canonicalize().ok();
 
         for bind in &all_binds {
             let source = match bind.split(':').next() {
@@ -536,23 +534,17 @@ impl DockerManager {
                 _ => continue,
             };
 
-            let host_path = if let Some(hd) = host_dir {
-                format!("{}/{}", hd, &source["projects/".len()..])
-            } else {
-                source.to_string()
-            };
-
-            if let Err(e) = std::fs::create_dir_all(&host_path) {
-                tracing::warn!(path = %host_path, error = %e, "failed to create bind mount directory for non-root container");
+            if let Err(e) = std::fs::create_dir_all(source) {
+                tracing::warn!(path = %source, error = %e, "failed to create bind mount directory for non-root container");
                 continue;
             }
 
             // Verify the resolved path stays within the project directory
             if let Some(base) = project_base.as_ref()
-                && let Ok(resolved) = std::path::Path::new(&host_path).canonicalize()
+                && let Ok(resolved) = std::path::Path::new(source).canonicalize()
                 && !resolved.starts_with(base)
             {
-                tracing::warn!(path = %host_path, resolved = %resolved.display(), base = %base.display(), "bind mount path escapes project directory, skipping chown");
+                tracing::warn!(path = %source, resolved = %resolved.display(), base = %base.display(), "bind mount path escapes project directory, skipping chown");
                 continue;
             }
 
@@ -561,24 +553,24 @@ impl DockerManager {
             let chowned = std::process::Command::new("chown")
                 .arg("-R")
                 .arg(user_str)
-                .arg(&host_path)
+                .arg(source)
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
 
             if chowned {
-                tracing::info!(path = %host_path, user = %user_str, "chowned bind mount directory for non-root container");
+                tracing::info!(path = %source, user = %user_str, "chowned bind mount directory for non-root container");
             } else {
                 // chown failed (likely string username not on host) — make writable instead
-                match std::process::Command::new("chmod").arg("-R").arg("a+rw").arg(&host_path).output() {
+                match std::process::Command::new("chmod").arg("-R").arg("a+rw").arg(source).output() {
                     Ok(output) if output.status.success() => {
-                        tracing::info!(path = %host_path, user = %user_str, "chmod bind mount directory (could not resolve user)");
+                        tracing::info!(path = %source, user = %user_str, "chmod bind mount directory (could not resolve user)");
                     }
                     Ok(output) => {
-                        tracing::warn!(path = %host_path, error = %String::from_utf8_lossy(&output.stderr), "failed to chmod bind mount directory");
+                        tracing::warn!(path = %source, error = %String::from_utf8_lossy(&output.stderr), "failed to chmod bind mount directory");
                     }
                     Err(e) => {
-                        tracing::warn!(path = %host_path, error = %e, "failed to chmod bind mount directory");
+                        tracing::warn!(path = %source, error = %e, "failed to chmod bind mount directory");
                     }
                 }
             }
