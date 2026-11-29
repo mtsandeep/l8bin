@@ -4,6 +4,21 @@ use super::UsageEntry;
 use super::types::{LiveStats, ServiceInfo, ServiceVolumeInfo, StatsResponse};
 
 const USAGE_TTL_SECS: u64 = 600;
+/// Max local `du` probes per `/projects/stats` poll on low-RAM (< 1 GB) hosts.
+const LOW_RAM_DU_BUDGET: usize = 2;
+/// Max local `du` probes per `/projects/stats` poll on >= 1 GB RAM hosts.
+const DEFAULT_DU_BUDGET: usize = 8;
+
+/// Per-poll local `du` probe budget based on host total RAM (< 1 GB vs >= 1 GB).
+pub(super) fn local_du_budget_per_poll() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let total_mem_mb = sys.total_memory() / (1024 * 1024);
+        if total_mem_mb > 0 && total_mem_mb < 1024 { LOW_RAM_DU_BUDGET } else { DEFAULT_DU_BUDGET }
+    })
+}
 
 /// Given a map of container_id -> live stats,
 /// attach per-service stats to each ServiceInfo and return the final Vec.
@@ -100,6 +115,7 @@ pub(super) async fn apply_data_usage(
     node_id: Option<&str>,
     services: &mut [(ServiceInfo, Option<String>)],
     timeout: Option<std::time::Duration>,
+    mut du_budget: Option<&mut usize>,
 ) {
     let node = node_id.unwrap_or("local");
     let fallback_service = services.first().map(|(svc, _)| svc.service_name.clone());
@@ -110,7 +126,7 @@ pub(super) async fn apply_data_usage(
         if classify_volume(&scoped) == VolumeKind::AbsoluteBindMount {
             continue;
         }
-        if let Some(bytes) = volume_bytes(state, node, &scoped, timeout).await {
+        if let Some(bytes) = volume_bytes(state, node, &scoped, timeout, du_budget.as_deref_mut()).await {
             *per_service.entry(service_name).or_default() += bytes;
         }
     }
@@ -157,7 +173,7 @@ async fn ephemeral_bytes(
 
     let mut total = 0;
     for name in &names {
-        total += volume_bytes(state, node, name, timeout).await.unwrap_or(0);
+        total += volume_bytes(state, node, name, timeout, None).await.unwrap_or(0);
     }
     Some(total)
 }
@@ -184,12 +200,22 @@ pub(super) async fn volume_bytes(
     node: &str,
     scoped: &str,
     timeout: Option<std::time::Duration>,
+    du_budget: Option<&mut usize>,
 ) -> Option<i64> {
     let key = format!("{node}|{scoped}");
-    if let Some(entry) = state.usage_cache.get(&key)
-        && entry.at.elapsed().as_secs() < USAGE_TTL_SECS
-    {
-        return Some(entry.bytes);
+    let stale_bytes = if let Some(entry) = state.usage_cache.get(&key) {
+        if entry.at.elapsed().as_secs() < USAGE_TTL_SECS {
+            return Some(entry.bytes);
+        }
+        Some(entry.bytes)
+    } else {
+        None
+    };
+    if let Some(budget) = du_budget {
+        if *budget == 0 {
+            return stale_bytes;
+        }
+        *budget -= 1;
     }
     // Local: relative binds (`projects/…`) must be mounted by HOST path for du.
     let mount = if node == "local" {
@@ -204,15 +230,23 @@ pub(super) async fn volume_bytes(
         // Agents resolve `projects/…` scoped names against their own host dir.
         scoped.to_string()
     };
-    let bytes = if node == "local" {
-        state.docker.volume_usage_bytes(&mount).await.ok()? as i64
+    let fetch_res: anyhow::Result<i64> = if node == "local" {
+        state.docker.volume_usage_bytes(&mount).await.map(|b| b as i64)
     } else {
         let agent = resolved_online_agent(state, node).await?;
         let fetched = match timeout {
-            Some(t) => agent.volume_usage_within(&mount, t).await.ok()?,
-            None => agent.volume_usage(&mount).await.ok()?,
+            Some(t) => agent.volume_usage_within(&mount, t).await,
+            None => agent.volume_usage(&mount).await,
         };
-        fetched as i64
+        fetched.map(|b| b as i64).map_err(anyhow::Error::from)
+    };
+    let bytes = match fetch_res {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(node = %node, volume = %mount, scoped = %scoped, error = %e, "stats: volume_usage_bytes failed");
+            state.usage_cache.insert(key, UsageEntry { bytes: 0, at: std::time::Instant::now(), names: None });
+            return None;
+        }
     };
     state.usage_cache.insert(key, UsageEntry { bytes, at: std::time::Instant::now(), names: None });
     Some(bytes)

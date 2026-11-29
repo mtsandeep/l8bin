@@ -541,8 +541,9 @@ impl DockerManager {
             image: Some(super::transfer::TRANSFER_TOOL_IMAGE.to_string()),
             cmd: Some(vec!["du".to_string(), "-sb".to_string(), "/volume".to_string()]),
             host_config: Some(HostConfig {
-                binds: Some(vec![format!("{volume}:/volume")]),
+                binds: Some(vec![format!("{volume}:/volume:ro")]),
                 cap_drop: Some(vec!["ALL".to_string()]),
+                cap_add: Some(vec!["DAC_READ_SEARCH".to_string()]),
                 security_opt: Some(vec!["no-new-privileges".to_string()]),
                 memory: Some(128 * 1024 * 1024),
                 nano_cpus: Some(500_000_000),
@@ -561,18 +562,24 @@ impl DockerManager {
             if let Some(res) = wait.next().await {
                 res?;
             }
-            let logs_options = LogsOptions { stdout: true, stderr: false, tail: "1".to_string(), ..Default::default() };
+            let logs_options = LogsOptions { stdout: true, stderr: true, tail: "5".to_string(), ..Default::default() };
             let mut log_stream = self.docker.logs(&name, Some(logs_options));
             let mut out = String::new();
+            let mut err_out = String::new();
             while let Some(chunk) = log_stream.next().await {
-                if let bollard::container::LogOutput::StdOut { message } = chunk? {
-                    out.push_str(&String::from_utf8_lossy(&message));
+                match chunk? {
+                    bollard::container::LogOutput::StdOut { message } => {
+                        out.push_str(&String::from_utf8_lossy(&message));
+                    }
+                    bollard::container::LogOutput::StdErr { message } => {
+                        err_out.push_str(&String::from_utf8_lossy(&message));
+                    }
+                    _ => {}
                 }
             }
-            out.split_whitespace()
-                .next()
-                .and_then(|n| n.parse::<u64>().ok())
-                .ok_or_else(|| anyhow::anyhow!("unparseable du output: {:?}", out.trim()))
+            out.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).ok_or_else(|| {
+                anyhow::anyhow!("unparseable du output: {:?} (stderr: {:?})", out.trim(), err_out.trim())
+            })
         }
         .await;
 

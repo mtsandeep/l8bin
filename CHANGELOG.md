@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Volume disk-usage `busybox` probe failures & 5s retry storm** — `volume_usage_bytes` now mounts `/volume:ro` with `DAC_READ_SEARCH` so `du -sb` can traverse non-root `0700` volume directories (and captures `stderr` on parse failures), while `volume_bytes` logs a warning and negative-caches errors for `USAGE_TTL_SECS` instead of respawning `busybox` probes on every `/projects/stats` poll.
 - **Deploying with runtime env vars from the Dashboard** — `POST /deploy/compose` and `POST /deploy` now accept `env` directly and write `.env` before starting containers, eliminating the extra env + recreate calls that raced with the active deploy (`project is already deploying`).
 - **Non-root bind-mount `chown` inside containerized LiteBin** — `chown_bind_mounts` now operates on the container-local `projects/` path instead of `host_projects_dir`, so relative bind mounts (`./...`) are created and chowned on the actual host-mounted directory when LiteBin runs inside Docker.
 
