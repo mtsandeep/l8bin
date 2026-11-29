@@ -1,0 +1,356 @@
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+};
+use futures_util::future::join_all;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::RwLock;
+
+use crate::AppState;
+use crate::nodes::client::AgentClient;
+use litebin_common::types::{Node, NodeStatus};
+use litebin_common::version::{INSTALL_URL, LatestRelease, fetch_latest_stable_release, is_newer_stable};
+
+const UPDATE_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const MASTER_UPDATER: &str = "l8b-updater-master";
+
+static LATEST_CACHE: LazyLock<RwLock<Option<(Instant, LatestRelease)>>> = LazyLock::new(|| RwLock::new(None));
+
+#[derive(Deserialize)]
+pub struct CheckUpdatesQuery {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Deserialize, Default, utoipa::ToSchema)]
+pub struct UpdateActionRequest {
+    #[serde(default)]
+    pub restart: bool,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct AgentUpdateInfo {
+    pub id: String,
+    pub name: String,
+    pub status: NodeStatus,
+    pub current_version: Option<String>,
+    pub update_available: bool,
+    pub updating: bool,
+    pub pending_restart: bool,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct UpdateCheckResponse {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub can_self_update_master: bool,
+    pub updating: bool,
+    pub pending_restart: bool,
+    pub check_error: Option<String>,
+    pub agents: Vec<AgentUpdateInfo>,
+}
+
+async fn cached_latest_release(force: bool) -> Result<LatestRelease, String> {
+    if !force {
+        let guard = LATEST_CACHE.read().await;
+        if let Some((at, rel)) = guard.as_ref()
+            && at.elapsed() < UPDATE_CACHE_TTL
+        {
+            return Ok(rel.clone());
+        }
+    }
+
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().map_err(|e| e.to_string())?;
+    let rel = fetch_latest_stable_release(&client).await.map_err(|e| e.to_string())?;
+    *LATEST_CACHE.write().await = Some((Instant::now(), rel.clone()));
+    Ok(rel)
+}
+
+#[utoipa::path(
+    get,
+    path = "/updates",
+    params(("force" = Option<bool>, Query, description = "Bypass 1h GitHub release cache")),
+    description = "Check for stable LiteBin updates for master and registered agents.",
+    responses((status = 200, body = UpdateCheckResponse)),
+    tag = "updates",
+    security(("session_auth" = []), ("bearer_token" = []))
+)]
+pub async fn check_updates(State(state): State<AppState>, Query(query): Query<CheckUpdatesQuery>) -> impl IntoResponse {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let (latest_res, install_dir, updating, pending_restart, nodes) = tokio::join!(
+        cached_latest_release(query.force),
+        state.docker.self_install_dir("litebin-orchestrator"),
+        state.docker.is_updater_running(MASTER_UPDATER),
+        state.docker.has_pending_update(MASTER_UPDATER, "litebin-orchestrator"),
+        sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id != 'local' ORDER BY created_at ASC")
+            .fetch_all(&state.db)
+    );
+
+    let (latest_version, release_url, update_available, check_error) = match latest_res {
+        Ok(rel) => {
+            let avail = is_newer_stable(&current_version, &rel.version);
+            (Some(rel.version), Some(rel.html_url), avail, None)
+        }
+        Err(e) => (None, None, false, Some(e)),
+    };
+
+    let target_ref = latest_version.as_deref().unwrap_or(&current_version);
+    let nodes = nodes.unwrap_or_default();
+    let agent_statuses = join_all(nodes.iter().map(|n| {
+        let state = state.clone();
+        async move {
+            if n.status != NodeStatus::Online {
+                return (false, false);
+            }
+            let Ok(client) = AgentClient::resolve(&state, &n.id).await else {
+                return (false, false);
+            };
+            client.update_status().await.map(|s| (s.running, s.pending_restart)).unwrap_or((false, false))
+        }
+    }))
+    .await;
+
+    let agents = nodes
+        .into_iter()
+        .zip(agent_statuses)
+        .map(|(n, (agent_updating, agent_pending_restart))| {
+            let avail = n.version.as_deref().is_some_and(|v| is_newer_stable(v, target_ref));
+            AgentUpdateInfo {
+                id: n.id,
+                name: n.name,
+                status: n.status,
+                current_version: n.version,
+                update_available: avail,
+                updating: agent_updating,
+                pending_restart: agent_pending_restart,
+            }
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(UpdateCheckResponse {
+            current_version,
+            latest_version,
+            update_available,
+            release_url,
+            can_self_update_master: install_dir.is_some(),
+            updating,
+            pending_restart,
+            check_error,
+            agents,
+        }),
+    )
+}
+
+async fn run_master_updater(state: &AppState, no_restart: bool, status_label: &str) -> axum::response::Response {
+    if state.docker.is_updater_running(MASTER_UPDATER).await {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "master update already in progress" }))).into_response();
+    }
+
+    let Some(install_dir) = state.docker.self_install_dir("litebin-orchestrator").await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("cannot detect master install directory — update via SSH: curl -fsSL {INSTALL_URL} | bash -s update")
+            })),
+        )
+            .into_response();
+    };
+
+    if let Err(e) = state.docker.spawn_updater_helper(MASTER_UPDATER, &install_dir, no_restart).await {
+        tracing::error!(error = %e, "master self-update failed to start");
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("failed to start updater: {e}") })))
+            .into_response();
+    }
+
+    (StatusCode::ACCEPTED, Json(json!({ "status": status_label }))).into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/updates/master",
+    description = "Download and stage a master update (or restart immediately when `restart: true`).",
+    request_body(content = Option<UpdateActionRequest>, description = "Optional update options"),
+    responses(
+        (status = 202, description = "Master update started"),
+        (status = 400, description = "Cannot self-update (non-Docker or source install)"),
+        (status = 409, description = "Update already in progress"),
+        (status = 500, description = "Failed to start updater"),
+    ),
+    tag = "updates",
+    security(("session_auth" = []), ("bearer_token" = []))
+)]
+pub async fn update_master(
+    State(state): State<AppState>,
+    body: Option<Json<UpdateActionRequest>>,
+) -> impl IntoResponse {
+    let restart = body.map(|b| b.restart).unwrap_or(false);
+    let label = if restart { "restarting" } else { "staging" };
+    run_master_updater(&state, !restart, label).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/updates/master/restart",
+    description = "Apply a staged master update and restart the master containers.",
+    responses(
+        (status = 202, description = "Master restart started"),
+        (status = 400, description = "Cannot self-update (non-Docker or source install)"),
+        (status = 409, description = "Update already in progress"),
+        (status = 500, description = "Failed to start updater"),
+    ),
+    tag = "updates",
+    security(("session_auth" = []), ("bearer_token" = []))
+)]
+pub async fn restart_master(State(state): State<AppState>) -> impl IntoResponse {
+    run_master_updater(&state, false, "restarting").await
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct UpdateLogsResponse {
+    pub lines: Vec<String>,
+    pub running: bool,
+    pub exit_code: Option<i64>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/updates/master/logs",
+    description = "Fetch logs and status from the running or recently finished master updater container.",
+    responses(
+        (status = 200, body = UpdateLogsResponse),
+        (status = 404, description = "No updater container found"),
+    ),
+    tag = "updates",
+    security(("session_auth" = []), ("bearer_token" = []))
+)]
+pub async fn master_update_logs(State(state): State<AppState>) -> impl IntoResponse {
+    match state.docker.updater_container_status(MASTER_UPDATER, 200).await {
+        Ok((lines, running, exit_code)) => {
+            (StatusCode::OK, Json(UpdateLogsResponse { lines, running, exit_code })).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn resolve_remote_agent(state: &AppState, id: &str) -> Result<AgentClient, axum::response::Response> {
+    if id == "local" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "use /updates/master endpoints to update the local master" })),
+        )
+            .into_response());
+    }
+    AgentClient::resolve(state, id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))).into_response())
+}
+
+#[utoipa::path(
+    post,
+    path = "/nodes/{id}/update",
+    params(("id" = String, Path, description = "Agent node ID")),
+    request_body(content = Option<UpdateActionRequest>, description = "Optional update options"),
+    description = "Stage (or immediately apply when `restart: true`) a self-update on a remote agent node.",
+    responses(
+        (status = 202, description = "Agent update started"),
+        (status = 400, description = "Invalid node"),
+        (status = 409, description = "Agent update already in progress"),
+        (status = 502, description = "Agent unreachable or failed"),
+    ),
+    tag = "updates",
+    security(("session_auth" = []), ("bearer_token" = []))
+)]
+pub async fn update_agent_node(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<UpdateActionRequest>>,
+) -> impl IntoResponse {
+    let agent = match resolve_remote_agent(&state, &id).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let restart = body.map(|b| b.restart).unwrap_or(false);
+    if let Err(e) = agent.trigger_update(restart).await {
+        let (code, msg) = e.into_response_parts();
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+
+    let status_label = if restart { "restarting" } else { "staging" };
+    (StatusCode::ACCEPTED, Json(json!({ "status": status_label, "node_id": id }))).into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/nodes/{id}/restart",
+    params(("id" = String, Path, description = "Agent node ID")),
+    description = "Apply a staged update and restart a remote agent node.",
+    responses(
+        (status = 202, description = "Agent restart started"),
+        (status = 400, description = "Invalid node"),
+        (status = 409, description = "Agent update already in progress"),
+        (status = 502, description = "Agent unreachable or failed"),
+    ),
+    tag = "updates",
+    security(("session_auth" = []), ("bearer_token" = []))
+)]
+pub async fn restart_agent_node(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let agent = match resolve_remote_agent(&state, &id).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    if let Err(e) = agent.restart_agent().await {
+        let (code, msg) = e.into_response_parts();
+        return (code, Json(json!({ "error": msg }))).into_response();
+    }
+
+    (StatusCode::ACCEPTED, Json(json!({ "status": "restarting", "node_id": id }))).into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/nodes/{id}/update/logs",
+    params(("id" = String, Path, description = "Agent node ID")),
+    description = "Fetch updater logs and pending-restart state from a remote agent node.",
+    responses(
+        (status = 200, body = UpdateLogsResponse),
+        (status = 400, description = "Invalid node"),
+        (status = 502, description = "Agent unreachable or failed"),
+    ),
+    tag = "updates",
+    security(("session_auth" = []), ("bearer_token" = []))
+)]
+pub async fn agent_update_logs(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let agent = match resolve_remote_agent(&state, &id).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    match agent.update_status().await {
+        Ok(s) => (
+            StatusCode::OK,
+            Json(json!({
+                "lines": s.lines,
+                "running": s.running,
+                "exit_code": s.exit_code,
+                "pending_restart": s.pending_restart,
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            let (code, msg) = e.into_response_parts();
+            (code, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}

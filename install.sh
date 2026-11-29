@@ -55,6 +55,10 @@ prompt() {
 
 prompt_yes() {
   local msg="$1" default="${2:-n}"
+  if [ "${L8B_NO_RESTART:-0}" = "1" ] && [[ "$msg" == Restart* ]]; then
+    info "$msg: no (L8B_NO_RESTART=1)"
+    return 1
+  fi
   if [ "${L8B_YES:-0}" = "1" ]; then
     info "$msg: yes (L8B_YES=1)"
     return 0
@@ -193,12 +197,33 @@ ensure_docker_access() {
   exit 1
 }
 
+# True when systemd already has our CPUWeight/MemoryLow properties on a unit.
+_unit_has_props() {
+  local unit="$1" expected="$2"
+  command -v systemctl >/dev/null 2>&1 || return 1
+  local got
+  got=$(systemctl show -p CPUWeight -p MemoryLow --value "$unit" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//') || return 1
+  [ "$got" = "$expected" ]
+}
+
+_daemons_already_hardened() {
+  _unit_has_props docker.service "2000 157286400" || return 1
+  if systemctl list-unit-files containerd.service >/dev/null 2>&1; then
+    _unit_has_props containerd.service "2000 104857600" || return 1
+  fi
+  local ssh_w=""
+  ssh_w=$(systemctl show -p CPUWeight --value ssh.service 2>/dev/null || true)
+  [ "$ssh_w" = "1000" ] || ssh_w=$(systemctl show -p CPUWeight --value sshd.service 2>/dev/null || true)
+  [ "$ssh_w" = "1000" ]
+}
+
 # Daemon resource protection — docs/architecture/resource-protection.md.
 harden_daemons() {
   [ "${_L8B_HARDENED:-0}" = 1 ] && return 0
   _L8B_HARDENED=1
   is_linux || return 0
   if [ "$(id -u)" -ne 0 ]; then
+    _daemons_already_hardened && return 0
     warn "Daemon resource protection needs root — skipped. Apply later with:"
     echo "    sudo systemctl set-property docker.service CPUWeight=2000 MemoryLow=150M"
     echo "    sudo systemctl set-property containerd.service CPUWeight=2000 MemoryLow=100M"
@@ -439,6 +464,12 @@ sudo_user_home() {
 # $1 = marker inside the dir ("" = the dir itself); echoes dir or rc 1.
 find_l8b_dir() {
   local marker="${1:-}" dir sudo_home
+  if [ -n "${L8B_DIR:-}" ]; then
+    if [ -z "$marker" ] && [ -d "$L8B_DIR" ] || [ -n "$marker" ] && [ -e "${L8B_DIR}/${marker}" ]; then
+      echo "$L8B_DIR"
+      return 0
+    fi
+  fi
   for dir in "/opt/litebin" "${HOME}/litebin"; do
     if [ -z "$marker" ] && [ -d "$dir" ] || [ -n "$marker" ] && [ -e "${dir}/${marker}" ]; then
       echo "$dir"
@@ -1608,6 +1639,15 @@ show_update_header() {
 # Top level only — it prompts via _tty_read, which breaks inside a subshell.
 select_target_release() {
   local current_version="$1" latest_release="$2" noun="${3:-}"
+  if [ "${L8B_YES:-0}" = "1" ]; then
+    if [ "$(version_cmp "$current_version" "$latest_release")" -eq 2 ] || [ -n "${L8B_VERSION:-}" ]; then
+      TARGET_RELEASE="$latest_release"
+      info "Auto-selecting ${TARGET_RELEASE} (L8B_YES=1)"
+      return 0
+    fi
+    info "Already at ${current_version} (latest stable: ${latest_release})."
+    exit 0
+  fi
   local target_release option_label option_target default_choice=1
   if [ "$(version_cmp "$current_version" "$latest_release")" -eq 2 ]; then
     option_label="Update to ${latest_release}${L8B_VERSION:+ (pinned)}"

@@ -721,7 +721,13 @@ T+18min  New visitor hits myapp.l8b.in
 | Agent can't reach orchestrator for heartbeat | Fire-and-forget; logged as debug. Janitor may stop project slightly earlier than it should on that node |
 | Multiple agents reporting same host | HashSet deduplication within each node; DB UPDATE handles overlapping host lists via IN clause |
 
----
+### Orphan Sweeps & Container Naming
+
+Each janitor tick also runs `reap_orphaned_containers` (`orchestrator/src/sleep/janitor.rs`), which treats any container whose name starts with `litebin-` as a project workload (`litebin-<project>` or `litebin-<project>.<service>`) and stops/removes it if no matching `id` exists in `projects`.
+
+When adding any **non-project** container (stack services, sidecars, or ephemeral helpers):
+- **Avoid the `litebin-` prefix** for ephemeral/helper containers (e.g., `l8b-updater-master` and `l8b-updater-agent` use `l8b-`), **and/or**
+- **Set the `litebin.sidecar` label** on managed sidecars/helpers, or add permanent stack container names to `STACK_CONTAINERS` in `reap_orphaned_containers`.
 
 ---
 

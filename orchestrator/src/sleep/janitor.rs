@@ -181,6 +181,10 @@ async fn sweep(state: &AppState, router: &dyn litebin_common::routing::RoutingPr
 }
 
 /// Remove `litebin-` containers whose project no longer exists in the DB.
+///
+/// NOTE: Any new non-project/helper container MUST either avoid the `litebin-`
+/// prefix (e.g. use `l8b-`), carry the `litebin.sidecar` label, or be listed in
+/// `STACK_CONTAINERS` below so it is not reaped as an orphan.
 async fn reap_orphaned_containers(state: &AppState) -> anyhow::Result<()> {
     const STACK_CONTAINERS: [&str; 6] = [
         "litebin-orchestrator",

@@ -246,6 +246,170 @@ impl DockerManager {
         tracing::debug!("no /app/projects mount found on this container");
     }
 
+    /// Detect the host-side LiteBin install directory by inspecting the
+    /// container's compose working_dir label or `/app/projects` bind mount.
+    pub async fn self_install_dir(&self, container_name: &str) -> Option<String> {
+        let target = if self.docker.inspect_container(container_name, None).await.is_ok() {
+            container_name.to_string()
+        } else {
+            std::fs::read_to_string("/etc/hostname").ok()?.trim().to_string()
+        };
+        let inspect = self.docker.inspect_container(&target, None).await.ok()?;
+        if let Some(dir) = inspect
+            .config
+            .as_ref()
+            .and_then(|c| c.labels.as_ref())
+            .and_then(|l| l.get("com.docker.compose.project.working_dir"))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(dir.clone());
+        }
+        if let Some(mounts) = inspect.mounts {
+            for mount in mounts {
+                if mount.destination.as_deref() == Some("/app/projects")
+                    && let Some(source) = mount.source
+                    && let Some(base) = source.strip_suffix("/projects").or_else(|| source.strip_suffix("\\projects"))
+                {
+                    return Some(base.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Spawn a detached `docker:cli` helper container that runs `install.sh update`
+    /// non-interactively against `install_dir` on the host.
+    /// When `no_restart` is true, sets `L8B_NO_RESTART=1` so the update is downloaded
+    /// and staged without restarting the running containers.
+    pub async fn spawn_updater_helper(
+        &self,
+        helper_name: &str,
+        install_dir: &str,
+        no_restart: bool,
+    ) -> anyhow::Result<()> {
+        use bollard::models::{ContainerCreateBody, HostConfig};
+        use bollard::query_parameters::{
+            CreateContainerOptions, CreateImageOptions, RemoveContainerOptions, StartContainerOptions,
+        };
+        use futures_util::TryStreamExt;
+
+        let image = "docker:cli";
+        if self.docker.inspect_image(image).await.is_err() {
+            let opts = CreateImageOptions { from_image: Some(image.to_string()), ..Default::default() };
+            let mut stream = self.docker.create_image(Some(opts), None, None);
+            while let Some(info) = stream.try_next().await? {
+                if let Some(err) = info.error_detail.and_then(|e| e.message) {
+                    anyhow::bail!("failed to pull {image}: {err}");
+                }
+            }
+        }
+
+        if self.is_updater_running(helper_name).await {
+            anyhow::bail!("update already in progress");
+        }
+
+        let _ = self
+            .docker
+            .remove_container(helper_name, Some(RemoveContainerOptions { force: true, ..Default::default() }))
+            .await;
+
+        let script = format!(
+            "if [ -f \"$L8B_DIR/Cargo.toml\" ]; then echo 'source checkout detected — update with git pull && docker compose up -d --build' >&2; exit 1; fi; apk add --no-cache bash curl tar unzip ca-certificates >/dev/null 2>&1 && curl -fsSL {} | bash -s update",
+            crate::version::INSTALL_URL
+        );
+        let mut env = vec!["L8B_YES=1".to_string(), format!("L8B_DIR={install_dir}")];
+        if no_restart {
+            env.push("L8B_NO_RESTART=1".to_string());
+        }
+        let body = ContainerCreateBody {
+            image: Some(image.to_string()),
+            cmd: Some(vec!["sh".to_string(), "-c".to_string(), script.to_string()]),
+            env: Some(env),
+            labels: Some(std::collections::HashMap::from([("litebin.sidecar".to_string(), "updater".to_string())])),
+            host_config: Some(HostConfig {
+                binds: Some(vec![
+                    "/var/run/docker.sock:/var/run/docker.sock".to_string(),
+                    format!("{install_dir}:{install_dir}"),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let created = self
+            .docker
+            .create_container(
+                Some(CreateContainerOptions { name: Some(helper_name.to_string()), ..Default::default() }),
+                body,
+            )
+            .await?;
+
+        self.docker.start_container(&created.id, None::<StartContainerOptions>).await?;
+        Ok(())
+    }
+
+    /// Return true when `updater_name` exists and is currently running.
+    pub async fn is_updater_running(&self, updater_name: &str) -> bool {
+        self.docker
+            .inspect_container(updater_name, None)
+            .await
+            .ok()
+            .and_then(|c| c.state)
+            .and_then(|s| s.running)
+            .unwrap_or(false)
+    }
+
+    /// Check whether `updater_name` finished successfully more recently
+    /// than `service_name` was created, indicating a staged update awaiting restart.
+    pub async fn has_pending_update(&self, updater_name: &str, service_name: &str) -> bool {
+        let Ok(updater) = self.docker.inspect_container(updater_name, None).await else {
+            return false;
+        };
+        let Some(state) = updater.state else {
+            return false;
+        };
+        if state.running.unwrap_or(false) || state.exit_code != Some(0) {
+            return false;
+        }
+        let Some(finished_at) = state.finished_at.filter(|s| !s.starts_with("0001-")) else {
+            return false;
+        };
+        let Ok(svc) = self.docker.inspect_container(service_name, None).await else {
+            return false;
+        };
+        let Some(created) = svc.created else {
+            return false;
+        };
+        fn sec_ts(s: &str) -> &str {
+            s.split(['.', 'Z']).next().unwrap_or("")
+        }
+        sec_ts(&finished_at) > sec_ts(&created)
+    }
+
+    /// Read recent log lines and running/exit state of a named container.
+    pub async fn updater_container_status(
+        &self,
+        container_name: &str,
+        tail: usize,
+    ) -> anyhow::Result<(Vec<String>, bool, Option<i64>)> {
+        use bollard::query_parameters::LogsOptions;
+        use futures_util::TryStreamExt;
+
+        let inspect = self.docker.inspect_container(container_name, None).await?;
+        let state = inspect.state.as_ref();
+        let running = state.and_then(|s| s.running).unwrap_or(false);
+        let exit_code = if running { None } else { state.and_then(|s| s.exit_code) };
+
+        let opts = LogsOptions { stdout: true, stderr: true, tail: tail.to_string(), ..Default::default() };
+        let mut stream = self.docker.logs(container_name, Some(opts));
+        let mut raw = String::new();
+        while let Some(chunk) = stream.try_next().await? {
+            raw.push_str(&chunk.to_string());
+        }
+        let lines = raw.lines().map(|l| l.to_string()).collect();
+        Ok((lines, running, exit_code))
+    }
+
     /// Resolve the HOST-side path of a bind mount on this container (e.g.
     /// `/app/data/exports`). Returns None when not running inside Docker, when
     /// the mount is absent, or when the source is a named volume instead of a

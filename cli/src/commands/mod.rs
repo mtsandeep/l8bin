@@ -10,3 +10,4 @@ pub(crate) mod platform;
 pub(crate) mod projects;
 pub(crate) mod setup;
 pub(crate) mod status;
+pub(crate) mod update;

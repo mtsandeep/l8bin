@@ -1,4 +1,5 @@
 import {
+  ArrowUpCircle,
   CheckCircle,
   ChevronRight,
   Clock,
@@ -17,6 +18,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   addNode,
+  checkUpdates,
   connectNode,
   deleteNode,
   fetchNodeImageStats,
@@ -30,6 +32,8 @@ import {
   type Project,
   pruneNodeImages,
   timeAgo,
+  triggerAgentUpdate,
+  type UpdateCheckResponse,
   updateNode,
 } from '../api';
 import { useIntervalWhileVisible } from '../hooks/useIntervalWhileVisible';
@@ -711,6 +715,8 @@ export default function NodesPage({ onBack }: NodesPageProps) {
   const [editingNode, setEditingNode] = useState<Node | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [connecting, setConnecting] = useState<string | null>(null);
+  const [updatingNode, setUpdatingNode] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
   const [pruning, setPruning] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [deleteModal, setDeleteModal] = useState<{
@@ -731,16 +737,35 @@ export default function NodesPage({ onBack }: NodesPageProps) {
 
   const load = useCallback(async () => {
     try {
-      const [n, stats, p] = await Promise.all([fetchNodes(), fetchNodeImageStats().catch(() => []), fetchProjects()]);
+      const [n, stats, p, upd] = await Promise.all([
+        fetchNodes(),
+        fetchNodeImageStats().catch(() => []),
+        fetchProjects(),
+        checkUpdates().catch(() => null),
+      ]);
       setNodes(n);
       setImageStats(stats);
       setProjects(p);
+      setUpdateInfo(upd);
     } catch {
       setError('Failed to load agents');
     } finally {
       setLoading(false);
     }
   }, []);
+
+  async function handleUpdateAgent(id: string) {
+    setUpdatingNode(id);
+    setError('');
+    try {
+      await triggerAgentUpdate(id);
+      setTimeout(load, 5000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to start agent update');
+    } finally {
+      setUpdatingNode(null);
+    }
+  }
 
   useIntervalWhileVisible(load, 30000);
 
@@ -871,6 +896,7 @@ export default function NodesPage({ onBack }: NodesPageProps) {
           <div className="space-y-3">
             {nodes.map((node) => {
               const stats = imageStats.find((s) => s.node_id === node.id)?.image_stats;
+              const agentUpdate = updateInfo?.agents.find((a) => a.id === node.id);
               return (
                 <div
                   key={node.id}
@@ -939,6 +965,22 @@ export default function NodesPage({ onBack }: NodesPageProps) {
                             : node.status === NodeStatus.Offline
                               ? 'Recheck'
                               : 'Connect'}
+                        </button>
+                      )}
+                      {node.id !== 'local' && node.status === NodeStatus.Online && agentUpdate?.update_available && (
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateAgent(node.id)}
+                          disabled={updatingNode === node.id}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/25 hover:bg-amber-500/25 disabled:opacity-40 transition-colors cursor-pointer"
+                          title={`Update agent to v${updateInfo?.latest_version ?? updateInfo?.current_version ?? 'latest'}`}
+                        >
+                          {updatingNode === node.id ? (
+                            <Loader size={11} className="animate-spin" />
+                          ) : (
+                            <ArrowUpCircle size={11} />
+                          )}
+                          {updatingNode === node.id ? 'Updating…' : 'Update'}
                         </button>
                       )}
                       <button

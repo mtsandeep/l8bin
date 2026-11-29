@@ -1229,6 +1229,82 @@ export async function deleteNode(nodeId: string): Promise<void> {
   }
 }
 
+export interface AgentUpdateInfo {
+  id: string;
+  name: string;
+  status: NodeStatus;
+  current_version: string | null;
+  update_available: boolean;
+  updating: boolean;
+  pending_restart: boolean;
+}
+
+export interface UpdateCheckResponse {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  can_self_update_master: boolean;
+  updating: boolean;
+  pending_restart: boolean;
+  check_error: string | null;
+  agents: AgentUpdateInfo[];
+}
+
+export async function checkUpdates(force = false): Promise<UpdateCheckResponse> {
+  const res = await fetch(`${API_BASE}/updates${force ? '?force=true' : ''}`, { credentials: 'include' });
+  if (!res.ok) throw new Error('Failed to check for updates');
+  return res.json();
+}
+
+export async function triggerMasterUpdate(): Promise<{ status: string }> {
+  const res = await fetch(`${API_BASE}/updates/master`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to start master update');
+  }
+  return res.json();
+}
+
+export async function triggerMasterRestart(): Promise<{ status: string }> {
+  const res = await fetch(`${API_BASE}/updates/master/restart`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to restart master');
+  }
+  return res.json();
+}
+
+export interface MasterUpdateLogsResponse {
+  lines: string[];
+  running: boolean;
+  exit_code: number | null;
+}
+
+export async function fetchMasterUpdateLogs(): Promise<MasterUpdateLogsResponse> {
+  const res = await fetch(`${API_BASE}/updates/master/logs`, { credentials: 'include' });
+  if (!res.ok) throw new Error('Failed to fetch update logs');
+  return res.json();
+}
+
+export async function triggerAgentUpdate(nodeId: string): Promise<{ status: string; node_id: string }> {
+  const res = await fetch(`${API_BASE}/nodes/${nodeId}/update`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to start agent update');
+  }
+  return res.json();
+}
+
 // --- Compose compatibility & capabilities ---
 
 export type FindingDisposition = 'supported' | 'translated' | 'overridden' | 'permission_required' | 'unsupported';

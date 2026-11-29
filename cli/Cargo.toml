@@ -35,6 +35,8 @@ serde_yaml = "0.9"
 flate2 = "1"
 rustls = { version = "0.23", features = ["ring"] }
 rustls-pemfile = "2"
+sha2 = "0.10"
+hex = "0.4"
 
 [package.metadata.release]
 # The changelog cut runs on stable releases only (prerelease defaults to false):

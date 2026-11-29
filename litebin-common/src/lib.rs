@@ -16,5 +16,6 @@ pub mod sys;
 pub mod timeouts;
 pub mod types;
 pub mod upload;
+pub mod version;
 pub mod wake_wait;
 pub mod waker_pages;

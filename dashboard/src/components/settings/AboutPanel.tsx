@@ -1,8 +1,17 @@
-import { Copy, ExternalLink, RefreshCw, Star } from 'lucide-react';
+import { ArrowUpCircle, Copy, ExternalLink, Loader2, RefreshCw, RotateCw, Star } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { fetchLatestVersion, fetchVersion, type LatestVersionInfo } from '../../api';
+import {
+  checkUpdates,
+  fetchLatestVersion,
+  fetchVersion,
+  type LatestVersionInfo,
+  triggerMasterRestart,
+  triggerMasterUpdate,
+  type UpdateCheckResponse,
+} from '../../api';
 import GithubMark from '../GithubMark';
 import { useToast } from '../ToastContext';
+import MasterUpdateModal from './MasterUpdateModal';
 import SettingsCard from './SettingsCard';
 
 const REPO_URL = 'https://github.com/mtsandeep/l8bin';
@@ -65,21 +74,79 @@ export default function AboutPanel() {
   const { showToast } = useToast();
   const [version, setVersion] = useState('');
   const [latest, setLatest] = useState<LatestVersionInfo | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [startingUpdate, setStartingUpdate] = useState(false);
+  const [startingRestart, setStartingRestart] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [restartOnlyModal, setRestartOnlyModal] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [v, l] = await Promise.all([fetchVersion(), fetchLatestVersion()]);
+      const [v, l, u] = await Promise.all([
+        fetchVersion(),
+        fetchLatestVersion(),
+        checkUpdates(false).catch(() => null),
+      ]);
       if (cancelled) return;
       setVersion(v);
       setLatest(l);
+      setUpdateInfo(u);
       setLoading(false);
     })();
     return () => {
       cancelled = true;
     };
   }, []);
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdates(true);
+    try {
+      const u = await checkUpdates(true);
+      setUpdateInfo(u);
+      if (u.latest_version) {
+        setLatest({ latest_version: u.latest_version, release_url: u.release_url ?? RELEASES_URL, checked_at: null });
+      }
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Failed to check for updates');
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleUpdateMaster = async () => {
+    setStartingUpdate(true);
+    try {
+      await triggerMasterUpdate();
+      setRestartOnlyModal(false);
+      setShowUpdateModal(true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to start master update';
+      if (msg.toLowerCase().includes('already in progress')) {
+        setRestartOnlyModal(false);
+        setShowUpdateModal(true);
+      } else {
+        showToast(msg);
+      }
+    } finally {
+      setStartingUpdate(false);
+    }
+  };
+
+  const handleRestartMaster = async () => {
+    setStartingRestart(true);
+    try {
+      await triggerMasterRestart();
+      setRestartOnlyModal(true);
+      setShowUpdateModal(true);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : 'Failed to restart master');
+    } finally {
+      setStartingRestart(false);
+    }
+  };
 
   const copy = async (text: string, label: string) => {
     await navigator.clipboard.writeText(text);
@@ -207,13 +274,100 @@ export default function AboutPanel() {
         </div>
       </SettingsCard>
 
-      <SettingsCard icon={RefreshCw} title="Upgrade">
-        <CommandBlock command={INSTALL_CMD} onCopy={() => copy(INSTALL_CMD, 'Installer command')} />
-        <p className="text-[11px] text-slate-500 mt-2">
-          Follow the interactive installer and pick 5 for update — or run it directly:{' '}
-          <span className="font-mono text-slate-400">{UPDATE_CMD}</span>
-        </p>
+      <SettingsCard
+        icon={RefreshCw}
+        title="Upgrade"
+        actions={
+          <button
+            type="button"
+            onClick={handleCheckUpdates}
+            disabled={checkingUpdates || startingUpdate}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700/60 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw size={12} className={checkingUpdates ? 'animate-spin' : ''} />
+            Check
+          </button>
+        }
+      >
+        <div className="space-y-3">
+          {updateInfo?.updating && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-2.5">
+              <span className="text-xs text-violet-200 inline-flex items-center gap-2">
+                <Loader2 size={12} className="animate-spin" />
+                Master update is already in progress.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setRestartOnlyModal(false);
+                  setShowUpdateModal(true);
+                }}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-violet-600 text-white hover:bg-violet-500 cursor-pointer"
+              >
+                View progress
+              </button>
+            </div>
+          )}
+
+          {updateInfo?.pending_restart && !updateInfo?.updating && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5">
+              <span className="text-xs text-amber-200">
+                Update staged — restart containers to apply the new version.
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleRestartMaster()}
+                disabled={startingRestart}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-amber-500 text-slate-950 hover:bg-amber-400 disabled:opacity-50 cursor-pointer"
+              >
+                {startingRestart ? <Loader2 size={12} className="animate-spin" /> : <RotateCw size={12} />}
+                Restart now
+              </button>
+            </div>
+          )}
+
+          {updateAvailable && !updateInfo?.pending_restart && !updateInfo?.updating && (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-2.5">
+              <span className="text-xs text-violet-200">
+                New version available: <span className="font-mono font-medium">v{latestVersion}</span>
+              </span>
+              {updateInfo?.can_self_update_master && (
+                <button
+                  type="button"
+                  onClick={handleUpdateMaster}
+                  disabled={startingUpdate}
+                  className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-violet-600 text-white hover:bg-violet-500 disabled:opacity-50 cursor-pointer"
+                >
+                  {startingUpdate ? <Loader2 size={12} className="animate-spin" /> : <ArrowUpCircle size={12} />}
+                  {startingUpdate ? 'Starting…' : `Update to v${latestVersion}`}
+                </button>
+              )}
+            </div>
+          )}
+
+          <CommandBlock command={INSTALL_CMD} onCopy={() => copy(INSTALL_CMD, 'Installer command')} />
+          <p className="text-[11px] text-slate-500">
+            Follow the interactive installer and pick 5 for update — or run it directly:{' '}
+            <span className="font-mono text-slate-400">{UPDATE_CMD}</span>
+          </p>
+        </div>
       </SettingsCard>
+
+      {showUpdateModal && (
+        <MasterUpdateModal
+          fromVersion={updateInfo?.current_version ?? version}
+          targetVersion={updateInfo?.latest_version ?? latestVersion}
+          releaseUrl={updateInfo?.release_url ?? latest?.release_url ?? null}
+          initialRestartOnly={restartOnlyModal}
+          onStaged={() => {
+            setUpdateInfo((prev) => (prev ? { ...prev, pending_restart: true } : prev));
+          }}
+          onClose={() => {
+            setShowUpdateModal(false);
+            setRestartOnlyModal(false);
+          }}
+        />
+      )}
     </div>
   );
 }

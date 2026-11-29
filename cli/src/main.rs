@@ -368,6 +368,29 @@ enum Commands {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Show CLI and server versions (and check for updates)
+    Version,
+    /// Update the CLI, master server, or agent nodes to the latest stable release
+    Update {
+        /// Check for available updates without installing
+        #[arg(long)]
+        check: bool,
+        /// Trigger update on the connected master server (orchestrator + dashboard)
+        #[arg(long, conflicts_with_all = ["agent", "all_agents"])]
+        server: bool,
+        /// Trigger update on a specific agent node (name or ID)
+        #[arg(long, conflicts_with_all = ["server", "all_agents"])]
+        agent: Option<String>,
+        /// Trigger update on all outdated online agent nodes
+        #[arg(long, conflicts_with_all = ["server", "agent"])]
+        all_agents: bool,
+        /// Immediately restart containers after staging the update
+        #[arg(long, conflicts_with = "restart_only")]
+        restart: bool,
+        /// Apply an already-staged update by restarting containers
+        #[arg(long, conflicts_with = "restart")]
+        restart_only: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1031,6 +1054,17 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
                 config::CredentialStore::load().show(ci_mode.enabled)?;
             }
         },
+        Commands::Version => {
+            commands::update::version_cmd(cli.server.as_deref(), cli.token.as_deref()).await?;
+        }
+        Commands::Update { check, server, agent, all_agents, restart, restart_only } => {
+            commands::update::run(
+                commands::update::UpdateArgs { check, server, agent, all_agents, restart, restart_only },
+                cli.server.as_deref(),
+                cli.token.as_deref(),
+            )
+            .await?;
+        }
     }
 
     Ok(())

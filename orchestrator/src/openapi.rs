@@ -89,6 +89,14 @@ use utoipa::OpenApi;
         crate::routes::nodes::delete_node,
         crate::routes::nodes::node_image_stats,
         crate::routes::nodes::prune_node_images,
+        // Updates
+        crate::routes::updates::check_updates,
+        crate::routes::updates::update_master,
+        crate::routes::updates::restart_master,
+        crate::routes::updates::master_update_logs,
+        crate::routes::updates::update_agent_node,
+        crate::routes::updates::agent_update_logs,
+        crate::routes::updates::restart_agent_node,
         // Settings
         crate::routes::settings::update_project_settings,
         crate::routes::settings::update_service_settings,

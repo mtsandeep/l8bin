@@ -11,9 +11,8 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::github::{API_BASE, USER_AGENT, http};
+pub use litebin_common::version::{RELEASES_URL, REPO};
 
-pub const REPO: &str = "mtsandeep/l8bin";
-pub const RELEASES_URL: &str = "https://github.com/mtsandeep/l8bin/releases";
 const CACHE_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Serialize, utoipa::ToSchema)]

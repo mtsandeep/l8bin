@@ -93,7 +93,15 @@ fn finish(result: &status::StatusResult, healthy_ok: Option<bool>, wait: bool, o
 async fn show_server_status(server_flag: Option<&str>, token_flag: Option<&str>) -> Result<()> {
     use colored::Colorize;
 
-    println!("l8b v{}", env!("CARGO_PKG_VERSION"));
+    let cli_ver = env!("CARGO_PKG_VERSION");
+    let cli_latest = super::update::latest_stable_within(2).await;
+    if let Some(ref rel) = cli_latest
+        && litebin_common::version::is_newer_stable(cli_ver, &rel.version)
+    {
+        println!("l8b v{}  {}", cli_ver, format!("(update available: v{} — run 'l8b update')", rel.version).yellow());
+    } else {
+        println!("l8b v{}", cli_ver);
+    }
 
     let cfg = config::CliConfig::load(server_flag, token_flag);
     let store = config::CredentialStore::load();
@@ -163,8 +171,21 @@ async fn show_server_status(server_flag: Option<&str>, token_flag: Option<&str>)
     if has_session {
         let client = auth::client_for(store.get(&current).and_then(|c| c.cookie.clone()).unwrap_or_default())?;
         if let Ok(resp) = auth::session_get(&client, &current, "/status").await {
+            let updates = auth::session_get(&client, &current, "/updates").await.ok();
             if let Some(ver) = resp["version"].as_str() {
-                println!("  {} {}", "Server version:".dimmed(), ver.cyan());
+                if let Some(ref u) = updates
+                    && u["update_available"].as_bool().unwrap_or(false)
+                    && let Some(lv) = u["latest_version"].as_str()
+                {
+                    println!(
+                        "  {} {}  {}",
+                        "Server version:".dimmed(),
+                        ver.cyan(),
+                        format!("(update available: v{})", lv).yellow()
+                    );
+                } else {
+                    println!("  {} {}", "Server version:".dimmed(), ver.cyan());
+                }
             }
 
             let user = &resp["user"];

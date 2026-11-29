@@ -730,6 +730,66 @@ impl AgentClient {
         }
         resp.text().await.map_err(Self::map_transport)
     }
+
+    /// POST /update — stage (or immediately apply when `restart` is true) an agent self-update.
+    pub async fn trigger_update(&self, restart: bool) -> Result<(), AgentClientError> {
+        let resp = self
+            .client
+            .post(self.url("/update"))
+            .json(&serde_json::json!({ "restart": restart }))
+            .timeout(LIFECYCLE_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::map_transport)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AgentClientError::Status { code: status, body });
+        }
+        Ok(())
+    }
+
+    /// POST /update/restart — apply a staged update and restart the agent container.
+    pub async fn restart_agent(&self) -> Result<(), AgentClientError> {
+        let resp = self
+            .client
+            .post(self.url("/update/restart"))
+            .timeout(LIFECYCLE_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::map_transport)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AgentClientError::Status { code: status, body });
+        }
+        Ok(())
+    }
+
+    /// GET /update/status — fetch updater logs, running state, and pending_restart flag.
+    pub async fn update_status(&self) -> Result<AgentUpdateStatus, AgentClientError> {
+        let resp = self
+            .client
+            .get(self.url("/update/status"))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(Self::map_transport)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AgentClientError::Status { code: status, body });
+        }
+        resp.json().await.map_err(Self::map_transport)
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct AgentUpdateStatus {
+    pub lines: Vec<String>,
+    pub running: bool,
+    pub exit_code: Option<i64>,
+    pub pending_restart: bool,
 }
 
 #[cfg(test)]
