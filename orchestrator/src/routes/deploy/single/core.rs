@@ -422,6 +422,11 @@ pub(super) async fn execute_deploy(
     is_update: bool,
 ) -> axum::response::Response {
     // Validate + canonicalize custom_domain before it reaches the DB or Caddy host matchers.
+    if let Some(ref env) = payload.env
+        && let Err((code, msg)) = crate::routes::env::validate_env_map(env)
+    {
+        return (code, Json(json!({"error": msg}))).into_response();
+    }
     payload.custom_domain = match payload.custom_domain.as_deref() {
         None => None,
         Some(d) if d.trim().is_empty() => None,
@@ -496,6 +501,13 @@ pub(super) async fn execute_deploy(
         .await
     {
         tracing::warn!(project_id = %payload.project_id, error = %e, "deploy: failed to persist node_id");
+    }
+
+    // Apply optional runtime env vars before staging or starting containers.
+    if let Some(ref env) = payload.env
+        && let Err((code, msg)) = crate::routes::env::apply_deploy_env(&state, &payload.project_id, &node_id, env).await
+    {
+        return (code, Json(json!({"error": msg}))).into_response();
     }
 
     // First-deploy staging: create runtime .env / metadata, do not start containers.

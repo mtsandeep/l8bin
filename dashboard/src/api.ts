@@ -184,6 +184,7 @@ export interface DeployPayload {
   cmd?: string;
   memory_limit_mb?: number | null;
   cpu_limit?: number | null;
+  env?: Record<string, string>;
 }
 
 export interface GlobalSettings {
@@ -1439,6 +1440,7 @@ export interface ComposeDeployPayload {
   strip_host_ports?: boolean;
   memory_limit_mb?: number | null;
   cpu_limit?: number | null;
+  env?: Record<string, string>;
 }
 
 export async function deployComposeProject(payload: ComposeDeployPayload): Promise<string[]> {
@@ -1468,6 +1470,9 @@ export async function deployComposeProject(payload: ComposeDeployPayload): Promi
   }
   if (payload.cpu_limit !== undefined && payload.cpu_limit !== null) {
     form.append('cpu_limit', String(payload.cpu_limit));
+  }
+  if (payload.env && Object.keys(payload.env).length > 0) {
+    form.append('env', JSON.stringify(payload.env));
   }
 
   const res = await fetch(`${API_BASE}/deploy/compose`, {

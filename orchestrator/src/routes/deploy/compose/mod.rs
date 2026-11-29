@@ -63,6 +63,7 @@ pub async fn deploy_compose(
     let mut stage_only_requested = false;
     let mut memory_limit_mb = None;
     let mut cpu_limit = None;
+    let mut env_raw = None;
 
     while let Ok(Some(field)) = multipart.next_field().await {
         let field_name = match field.name() {
@@ -125,6 +126,9 @@ pub async fn deploy_compose(
             "cpu_limit" => {
                 cpu_limit = field.text().await.ok().and_then(|v| v.parse::<f64>().ok());
             }
+            "env" => {
+                env_raw = field.text().await.ok();
+            }
             _ => {
                 tracing::debug!(field = %field_name, "ignoring unknown multipart field");
             }
@@ -164,6 +168,23 @@ pub async fn deploy_compose(
         },
     };
 
+    let env = match env_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let map: std::collections::BTreeMap<String, String> = match serde_json::from_str(raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid env JSON: {e}")})))
+                        .into_response();
+                }
+            };
+            if let Err((code, msg)) = crate::routes::env::validate_env_map(&map) {
+                return (code, Json(json!({"error": msg}))).into_response();
+            }
+            Some(map)
+        }
+        None => None,
+    };
+
     let form = ComposeForm {
         project_id,
         name,
@@ -183,6 +204,7 @@ pub async fn deploy_compose(
         stage_only_requested,
         memory_limit_mb,
         cpu_limit,
+        env,
     };
 
     let v = match validate_compose_request(&state, &form).await {

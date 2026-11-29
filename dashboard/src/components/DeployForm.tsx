@@ -22,8 +22,6 @@ import {
   fetchNodes,
   type Node,
   NodeStatus,
-  recreateProject,
-  updateProjectEnv,
   type ValidateComposeResponse,
   validateCompose,
 } from '../api';
@@ -316,6 +314,20 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
     setLoading(true);
 
     try {
+      const envVars: Record<string, string> = {};
+      for (const rawLine of runtimeEnv.split('\n')) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eq = line.indexOf('=');
+        if (eq > 0) {
+          envVars[line.slice(0, eq).trim()] = line
+            .slice(eq + 1)
+            .trim()
+            .replace(/^["']|["']$/g, '');
+        }
+      }
+      const env = Object.keys(envVars).length > 0 ? envVars : undefined;
+
       if (deployMode === DeployType.Compose) {
         const warnings = await deployComposeProject({
           project_id: projectId.trim(),
@@ -332,6 +344,7 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
           strip_host_ports: stripHostPorts || undefined,
           memory_limit_mb: memMb,
           cpu_limit: cpuLimit,
+          env,
         });
         for (const w of warnings) showToast(w, 'warning');
       } else {
@@ -349,30 +362,8 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
           cmd: cmd.trim() || undefined,
           memory_limit_mb: memMb,
           cpu_limit: cpuLimit,
+          env,
         });
-      }
-      // Optional runtime env from the deploy dialog: push and apply immediately.
-      const envLines = runtimeEnv
-        .split('\n')
-        .map((l) => l.trim())
-        .filter((l) => l && !l.startsWith('#'));
-      if (envLines.length > 0) {
-        const vars: Record<string, string> = {};
-        for (const line of envLines) {
-          const eq = line.indexOf('=');
-          if (eq > 0)
-            vars[line.slice(0, eq).trim()] = line
-              .slice(eq + 1)
-              .trim()
-              .replace(/^["']|["']$/g, '');
-        }
-        await updateProjectEnv(projectId.trim(), { env: vars, mode: 'merge' });
-        // A deferred deploy can't run yet; the stored env applies on first start.
-        if (deferredCapabilityIds.length === 0) {
-          await recreateProject(projectId.trim());
-        } else {
-          showToast('Runtime env stored — it applies when the project first starts', 'info');
-        }
       }
 
       onDeploy();

@@ -35,4 +35,7 @@ pub struct DeployRequest {
     /// `.env` without starting containers. Ignored for redeploys of configured projects.
     #[serde(default)]
     pub stage_only: bool,
+    /// Optional runtime environment variables to merge into `.env` before starting containers.
+    #[serde(default)]
+    pub env: Option<std::collections::BTreeMap<String, String>>,
 }

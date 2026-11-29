@@ -88,8 +88,13 @@ pub(super) async fn persist_compose_deploy(
         std::collections::HashMap::new()
     };
 
-    // Ensure project directory exists and write compose.yaml to disk
+    // Ensure project directory exists and write compose.yaml (and optional runtime .env) to disk
     crate::routes::manage::ensure_project_dir_and_env(project_id);
+    if let Some(ref env) = form.env
+        && let Err((code, msg)) = crate::routes::env::apply_deploy_env(state, project_id, "local", env).await
+    {
+        return Err((code, Json(json!({"error": msg}))).into_response());
+    }
 
     let compose_path = std::path::PathBuf::from("projects").join(project_id).join("compose.yaml");
     if let Err(e) = std::fs::write(&compose_path, &v.compose_yaml) {

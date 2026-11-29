@@ -147,24 +147,84 @@ fn masked_vars(raw: &str) -> Vec<EnvVarInfo> {
     parse_env(raw).into_iter().map(|(key, value)| EnvVarInfo { masked: mask_value(&value), key }).collect()
 }
 
-fn validate(payload: &UpdateEnvRequest) -> Result<(), (StatusCode, String)> {
-    if payload.env.is_empty() && payload.delete.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "nothing to update: provide `env` and/or `delete`".into()));
-    }
-    for key in payload.env.keys() {
+pub(crate) fn validate_env_map(env: &BTreeMap<String, String>) -> Result<(), (StatusCode, String)> {
+    for key in env.keys() {
         if !valid_key(key) {
             return Err((StatusCode::BAD_REQUEST, format!("invalid key '{key}': must match [A-Za-z_][A-Za-z0-9_]*")));
         }
     }
+    for value in env.values() {
+        if !valid_value(value) {
+            return Err((StatusCode::BAD_REQUEST, "values must be single-line strings (no newlines)".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate(payload: &UpdateEnvRequest) -> Result<(), (StatusCode, String)> {
+    if payload.env.is_empty() && payload.delete.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "nothing to update: provide `env` and/or `delete`".into()));
+    }
+    let map: BTreeMap<String, String> = payload.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    validate_env_map(&map)?;
     for key in &payload.delete {
         if !valid_key(key) {
             return Err((StatusCode::BAD_REQUEST, format!("invalid delete key '{key}'")));
         }
     }
-    for value in payload.env.values() {
-        if !valid_value(value) {
-            return Err((StatusCode::BAD_REQUEST, "values must be single-line strings (no newlines)".into()));
+    Ok(())
+}
+
+/// Merge `env` into the project's `.env` on `node_id` before starting containers.
+pub(crate) async fn apply_deploy_env(
+    state: &AppState,
+    project_id: &str,
+    node_id: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(), (StatusCode, String)> {
+    if env.is_empty() {
+        return Ok(());
+    }
+    validate_env_map(env)?;
+    let current_raw = if node_id == "local" {
+        read_local_env_raw(project_id)
+    } else {
+        let agent = nodes::client::AgentClient::resolve(state, node_id)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+        agent.get_env_file(project_id).await.map(|r| r.content).unwrap_or_default()
+    };
+    let new_content = apply_env_update(&current_raw, env, &[], EnvUpdateMode::Merge);
+    if new_content.len() > MAX_ENV_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, format!("env file would exceed {MAX_ENV_BYTES} bytes")));
+    }
+    write_env_content(state, project_id, node_id, &new_content).await
+}
+
+async fn write_env_content(
+    state: &AppState,
+    project_id: &str,
+    node_id: &str,
+    new_content: &str,
+) -> Result<(), (StatusCode, String)> {
+    if node_id == "local" {
+        crate::routes::manage::helpers::ensure_project_dir_and_env(project_id);
+        let env_path = std::path::PathBuf::from("projects").join(project_id).join(".env");
+        std::fs::write(&env_path, new_content)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to write .env: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
         }
+    } else {
+        let agent = nodes::client::AgentClient::resolve(state, node_id)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+        agent
+            .write_env_file(&EnvWriteRequest { project_id: project_id.to_string(), content: new_content.to_string() })
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("failed to write env on node: {e}")))?;
     }
     Ok(())
 }
@@ -264,25 +324,7 @@ pub async fn update_project_env(
     }
 
     let node_id = project.node_id.as_deref().unwrap_or("local");
-    if node_id == "local" {
-        crate::routes::manage::helpers::ensure_project_dir_and_env(&project.id);
-        let env_path = std::path::PathBuf::from("projects").join(&project.id).join(".env");
-        std::fs::write(&env_path, &new_content)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to write .env: {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
-        }
-    } else {
-        let agent = nodes::client::AgentClient::resolve(&state, node_id)
-            .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
-        agent
-            .write_env_file(&EnvWriteRequest { project_id: project.id.clone(), content: new_content.clone() })
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("failed to write env on node: {e}")))?;
-    }
+    write_env_content(&state, &project.id, node_id, &new_content).await?;
 
     // Audit: keys only, never values.
     let actor = if let Some(u) = &auth_session.user {
