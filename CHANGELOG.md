@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.34] - 2026-11-29
+
 ### Fixed
 - **Batch remote volume `du` & stale-while-revalidate `/projects/stats`** — added `POST /volumes/batch-usage` on the agent (returns cached `du` sizes immediately and refreshes stale/missing volumes in a single background task), eliminating per-volume HTTP round-trips from master to agents; `/projects/stats` now also serves stale `stats_cache` immediately while refreshing in the background.
 - **RAM-tiered `du` probe budget in `/projects/stats`** — local volume disk-usage refreshes now scale with project count (`ceil(projects / 10)`) and are capped by host RAM (`1..=3` on `< 1 GB` RAM hosts, `1..=12` on `>= 1 GB` RAM hosts) with stale-while-capped fallback so cold starts and 10-minute `USAGE_TTL_SECS` expiries stagger naturally across polls.
