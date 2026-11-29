@@ -135,8 +135,13 @@ pub async fn status_list(
 }
 
 /// Analyze compose YAML text for capability request reasons.
-fn requested_reasons_from_compose_yaml(yaml: &str, project_id: Option<&str>) -> HashMap<String, String> {
-    let Ok((_, report)) = analyze_compose_yaml_for_workload(yaml, None, project_id, true) else {
+fn requested_reasons_from_compose_yaml(
+    yaml: &str,
+    public_service: Option<&str>,
+    project_id: Option<&str>,
+    is_background: bool,
+) -> HashMap<String, String> {
+    let Ok((_, report)) = analyze_compose_yaml_for_workload(yaml, public_service, project_id, is_background) else {
         return HashMap::new();
     };
 
@@ -162,12 +167,16 @@ fn requested_reasons_from_compose_yaml(yaml: &str, project_id: Option<&str>) -> 
 }
 
 /// Analyze the project's stored compose.yaml for capability request reasons.
-pub fn requested_reasons_from_compose(project_id: &str) -> HashMap<String, String> {
+pub fn requested_reasons_from_compose(
+    project_id: &str,
+    public_service: Option<&str>,
+    is_background: bool,
+) -> HashMap<String, String> {
     let path = PathBuf::from("projects").join(project_id).join("compose.yaml");
     let Ok(yaml) = std::fs::read_to_string(&path) else {
         return HashMap::new();
     };
-    requested_reasons_from_compose_yaml(&yaml, Some(project_id))
+    requested_reasons_from_compose_yaml(&yaml, public_service, Some(project_id), is_background)
 }
 
 /// Status list with compose-derived request reasons filled in.
@@ -175,7 +184,26 @@ pub async fn status_list_for_project(
     db: &SqlitePool,
     project_id: &str,
 ) -> Result<Vec<ProjectCapabilityStatus>, sqlx::Error> {
-    let reasons = requested_reasons_from_compose(project_id);
+    let is_background = sqlx::query_scalar::<_, bool>("SELECT is_background FROM projects WHERE id = ?")
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let public_service = if is_background {
+        None
+    } else {
+        sqlx::query_scalar::<_, String>(
+            "SELECT service_name FROM project_services WHERE project_id = ? AND is_public = 1 LIMIT 1",
+        )
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+    };
+    let reasons = requested_reasons_from_compose(project_id, public_service.as_deref(), is_background);
     status_list(db, project_id, &reasons).await
 }
 
@@ -210,7 +238,7 @@ services:
   web:
     image: nginx
 "#;
-        let reasons = requested_reasons_from_compose_yaml(yaml, Some("proj"));
+        let reasons = requested_reasons_from_compose_yaml(yaml, None, Some("proj"), true);
         assert!(reasons.contains_key("raw-ports"), "expected raw-ports request, got {reasons:?}");
         assert!(!reasons.contains_key("host-network"));
     }
@@ -218,7 +246,14 @@ services:
     #[test]
     fn compose_reasons_empty_without_requests() {
         let yaml = "services:\n  web:\n    image: nginx\n";
-        assert!(requested_reasons_from_compose_yaml(yaml, Some("proj")).is_empty());
+        assert!(requested_reasons_from_compose_yaml(yaml, None, Some("proj"), false).is_empty());
+
+        // Public web service's HOST:CONTAINER port does not require raw-ports when not background.
+        let web_yaml = "services:\n  web:\n    image: vikunja/vikunja\n    ports:\n      - \"3456:3456\"\n";
+        assert!(
+            !requested_reasons_from_compose_yaml(web_yaml, Some("web"), Some("proj"), false).contains_key("raw-ports")
+        );
+        assert!(requested_reasons_from_compose_yaml(web_yaml, None, Some("proj"), true).contains_key("raw-ports"));
     }
 
     #[tokio::test]
@@ -235,7 +270,7 @@ services:
             .await?;
 
         let yaml = "services:\n  db:\n    image: postgres\n    ports:\n      - \"5432:5432\"\n";
-        let reasons = requested_reasons_from_compose_yaml(yaml, Some("proj"));
+        let reasons = requested_reasons_from_compose_yaml(yaml, None, Some("proj"), true);
 
         // Nothing granted yet — the request is the blocker.
         let ungranted = status_list(&db, "proj", &reasons).await?;

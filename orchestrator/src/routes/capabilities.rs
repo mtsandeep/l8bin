@@ -291,7 +291,8 @@ pub async fn strip_project_host_ports(
     Path(id): Path<String>,
 ) -> Result<Json<Vec<ProjectCapabilityStatus>>, (StatusCode, String)> {
     ensure_project(&state, &id).await?;
-    if !capabilities::requested_reasons_from_compose(&id).contains_key("raw-ports") {
+    let current = capabilities::status_list_for_project(&state.db, &id).await.map_err(capabilities::db_err)?;
+    if !current.iter().any(|s| s.info.id == "raw-ports" && s.requested_reason.is_some()) {
         return Err((StatusCode::BAD_REQUEST, "this compose does not request raw-ports".into()));
     }
     let compose_path = std::path::PathBuf::from("projects").join(&id).join("compose.yaml");
