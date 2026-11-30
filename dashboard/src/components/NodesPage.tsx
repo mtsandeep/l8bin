@@ -8,6 +8,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCw,
   Search,
   Server,
   Trash2,
@@ -32,11 +33,38 @@ import {
   type Project,
   pruneNodeImages,
   timeAgo,
+  triggerAgentRestart,
   triggerAgentUpdate,
   type UpdateCheckResponse,
   updateNode,
 } from '../api';
 import { useIntervalWhileVisible } from '../hooks/useIntervalWhileVisible';
+import AgentUpdateModal from './AgentUpdateModal';
+
+const MOCK_AGENT_ID = 'mock-agent-1';
+
+const MOCK_AGENT_NODE: Node = {
+  id: MOCK_AGENT_ID,
+  name: 'kvm-eu-1 (Preview)',
+  host: '10.0.12.42',
+  architecture: 'x86_64',
+  version: '0.4.33',
+  recommended: false,
+  public_ip: '10.0.12.42',
+  agent_port: 8443,
+  region: 'eu-central',
+  status: NodeStatus.Online,
+  total_memory: 8192,
+  available_memory: 5742,
+  total_cpu: 4,
+  disk_free: 56,
+  disk_total: 80,
+  container_count: 3,
+  last_seen_at: Math.floor(Date.now() / 1000),
+  fail_count: 0,
+  created_at: Math.floor(Date.now() / 1000) - 86400,
+  updated_at: Math.floor(Date.now() / 1000),
+};
 
 function statusColor(status: NodeStatus) {
   if (status === NodeStatus.Online) return 'text-emerald-400';
@@ -717,6 +745,15 @@ export default function NodesPage({ onBack }: NodesPageProps) {
   const [connecting, setConnecting] = useState<string | null>(null);
   const [updatingNode, setUpdatingNode] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
+  const [mockAgentState, setMockAgentState] = useState<'outdated' | 'staged' | 'updated'>('outdated');
+  const [agentUpdateModal, setAgentUpdateModal] = useState<{
+    nodeId: string;
+    nodeName: string;
+    fromVersion: string | null;
+    targetVersion: string | null;
+    demoMode?: boolean;
+    initialRestartOnly: boolean;
+  } | null>(null);
   const [pruning, setPruning] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [deleteModal, setDeleteModal] = useState<{
@@ -754,14 +791,52 @@ export default function NodesPage({ onBack }: NodesPageProps) {
     }
   }, []);
 
-  async function handleUpdateAgent(id: string) {
-    setUpdatingNode(id);
+  function openAgentModal(node: Node, initialRestartOnly: boolean) {
+    setAgentUpdateModal({
+      nodeId: node.id,
+      nodeName: node.name,
+      fromVersion: node.version,
+      targetVersion:
+        node.id === MOCK_AGENT_ID ? '0.4.34' : (updateInfo?.latest_version ?? updateInfo?.current_version ?? null),
+      demoMode: node.id === MOCK_AGENT_ID,
+      initialRestartOnly,
+    });
+  }
+
+  async function handleUpdateAgent(node: Node) {
+    if (node.id === MOCK_AGENT_ID) {
+      openAgentModal(node, false);
+      return;
+    }
+    setUpdatingNode(node.id);
     setError('');
     try {
-      await triggerAgentUpdate(id);
-      setTimeout(load, 5000);
+      await triggerAgentUpdate(node.id);
+      openAgentModal(node, false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to start agent update');
+      const msg = e instanceof Error ? e.message : 'Failed to start agent update';
+      if (msg.toLowerCase().includes('already in progress')) {
+        openAgentModal(node, false);
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setUpdatingNode(null);
+    }
+  }
+
+  async function handleRestartAgent(node: Node) {
+    if (node.id === MOCK_AGENT_ID) {
+      openAgentModal(node, true);
+      return;
+    }
+    setUpdatingNode(node.id);
+    setError('');
+    try {
+      await triggerAgentRestart(node.id);
+      openAgentModal(node, true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to restart agent');
     } finally {
       setUpdatingNode(null);
     }
@@ -894,220 +969,271 @@ export default function NodesPage({ onBack }: NodesPageProps) {
           </div>
         ) : (
           <div className="space-y-3">
-            {nodes.map((node) => {
-              const stats = imageStats.find((s) => s.node_id === node.id)?.image_stats;
-              const agentUpdate = updateInfo?.agents.find((a) => a.id === node.id);
-              return (
-                <div
-                  key={node.id}
-                  className="p-4 rounded-xl bg-slate-900/60 border border-slate-800/60 hover:border-slate-700/60 transition-colors"
-                >
-                  {/* Top row: icon + name + badges | status */}
-                  <div className="flex items-start gap-3">
-                    <div className="w-9 h-9 rounded-lg bg-slate-800 border border-slate-700/50 flex items-center justify-center shrink-0 mt-0.5">
-                      <Server size={16} className="text-slate-400" />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-sm font-medium text-slate-100">{node.name}</span>
-                        {node.id === 'local' && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-400">
-                            local
-                          </span>
-                        )}
-                        {node.recommended && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400">
-                            recommended
-                          </span>
-                        )}
-                        {node.architecture && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-500">
-                            {node.architecture}
-                          </span>
-                        )}
-                        {node.version && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-600">
-                            v{node.version}
-                          </span>
-                        )}
-                        {node.region && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-500">
-                            {node.region}
-                          </span>
-                        )}
+            {[...nodes, { ...MOCK_AGENT_NODE, version: mockAgentState === 'updated' ? '0.4.34' : '0.4.33' }].map(
+              (node) => {
+                const stats = imageStats.find((s) => s.node_id === node.id)?.image_stats;
+                const agentUpdate =
+                  node.id === MOCK_AGENT_ID
+                    ? {
+                        id: MOCK_AGENT_ID,
+                        name: node.name,
+                        status: NodeStatus.Online,
+                        current_version: node.version,
+                        update_available: mockAgentState === 'outdated',
+                        updating: false,
+                        pending_restart: mockAgentState === 'staged',
+                      }
+                    : updateInfo?.agents.find((a) => a.id === node.id);
+                return (
+                  <div
+                    key={node.id}
+                    className="p-4 rounded-xl bg-slate-900/60 border border-slate-800/60 hover:border-slate-700/60 transition-colors"
+                  >
+                    {/* Top row: icon + name + badges | status */}
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-lg bg-slate-800 border border-slate-700/50 flex items-center justify-center shrink-0 mt-0.5">
+                        <Server size={16} className="text-slate-400" />
                       </div>
-                      <span className="text-xs font-mono text-slate-600 truncate">{node.id}</span>
-                    </div>
-                    <div className="flex items-center gap-3 shrink-0">
-                      <div className="flex items-center gap-1.5">
-                        <StatusDot status={node.status} />
-                        <span className={`text-xs ${statusColor(node.status)}`}>{node.status}</span>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-medium text-slate-100">{node.name}</span>
+                          {node.id === 'local' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-400">
+                              local
+                            </span>
+                          )}
+                          {node.recommended && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400">
+                              recommended
+                            </span>
+                          )}
+                          {node.architecture && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-500">
+                              {node.architecture}
+                            </span>
+                          )}
+                          {node.version && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-600">
+                              v{node.version}
+                            </span>
+                          )}
+                          {node.region && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-500">
+                              {node.region}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-xs font-mono text-slate-600 truncate">{node.id}</span>
                       </div>
-                      {node.fail_count > 0 && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-400">
-                          {node.fail_count} fail{node.fail_count > 1 ? 's' : ''}
-                        </span>
-                      )}
-                      {(node.status === NodeStatus.PendingSetup || node.status === NodeStatus.Offline) && (
-                        <button
-                          type="button"
-                          onClick={() => handleConnect(node.id)}
-                          disabled={connecting === node.id}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-violet-500/15 text-violet-400 border border-violet-500/25 hover:bg-violet-500/25 disabled:opacity-40 transition-colors"
-                        >
-                          {connecting === node.id ? (
-                            <Loader size={11} className="animate-spin" />
-                          ) : (
-                            <RefreshCw size={11} />
-                          )}
-                          {connecting === node.id
-                            ? 'Connecting…'
-                            : node.status === NodeStatus.Offline
-                              ? 'Recheck'
-                              : 'Connect'}
-                        </button>
-                      )}
-                      {node.id !== 'local' && node.status === NodeStatus.Online && agentUpdate?.update_available && (
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateAgent(node.id)}
-                          disabled={updatingNode === node.id}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/25 hover:bg-amber-500/25 disabled:opacity-40 transition-colors cursor-pointer"
-                          title={`Update agent to v${updateInfo?.latest_version ?? updateInfo?.current_version ?? 'latest'}`}
-                        >
-                          {updatingNode === node.id ? (
-                            <Loader size={11} className="animate-spin" />
-                          ) : (
-                            <ArrowUpCircle size={11} />
-                          )}
-                          {updatingNode === node.id ? 'Updating…' : 'Update'}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setEditingNode(node)}
-                        className="p-1.5 rounded text-slate-600 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
-                        title="Edit node"
-                      >
-                        <Pencil size={14} />
-                      </button>
-                      {node.id !== 'local' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDeleteModal({
-                              nodeId: node.id,
-                              nodeName: node.name,
-                              state: 'confirming',
-                              error: '',
-                            })
-                          }
-                          disabled={removing === node.id}
-                          className="p-1.5 rounded text-slate-600 hover:text-rose-400 hover:bg-rose-500/10 transition-colors disabled:opacity-40"
-                          title="Remove agent"
-                        >
-                          {removing === node.id ? <Loader size={14} className="animate-spin" /> : <Trash2 size={14} />}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Details grid */}
-                  <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
-                      <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Address</span>
-                      <span className="text-xs text-slate-400 font-mono truncate">
-                        {node.id === 'local' ? node.public_ip || node.host : `${node.host}:${node.agent_port}`}
-                      </span>
-                    </div>
-                    <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
-                      <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Resources</span>
-                      <span className="text-xs text-slate-400">
-                        {node.total_memory
-                          ? `${node.available_memory != null ? `${formatMem(node.available_memory)}/` : ''}${formatMem(node.total_memory)}`
-                          : '—'}
-                        {node.total_cpu ? ` · ${Math.round(node.total_cpu)} vCPU` : ''}
-                      </span>
-                    </div>
-                    <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
-                      <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Projects</span>
-                      <span className="text-xs text-slate-400">
-                        {projects.filter((p) => p.node_id === node.id).length}
-                        <span className="text-slate-600 ml-1">
-                          (
-                          {projects
-                            .filter((p) => p.node_id === node.id)
-                            .reduce((sum, p) => sum + (p.service_count || 0), 0)}{' '}
-                          services)
-                        </span>
-                      </span>
-                    </div>
-                    <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
-                      <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Disk</span>
-                      <span className="text-xs text-slate-400">
-                        {node.disk_free != null ? `${formatBytes(node.disk_free)} free` : '—'}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Last seen + images + scan button */}
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-y-2 gap-x-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {node.last_seen_at && (
-                        <span className="text-[10px] text-slate-600 flex items-center gap-1">
-                          <Clock size={10} />
-                          Last seen {timeAgo(node.last_seen_at)}
-                        </span>
-                      )}
-                      {stats && stats.total_count > 0 && (
-                        <span className="text-xs text-slate-500">
-                          Images: {stats.total_count} ({formatBytes(stats.total_size)})
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {node.status === NodeStatus.Online && (
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/manage/import?node=${node.id}`)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-violet-500/10 text-violet-400 border border-violet-500/20 hover:bg-violet-500/20 transition-colors cursor-pointer"
-                          title="Scan for existing containers"
-                        >
-                          <Search size={11} />
-                          Scan & Import
-                        </button>
-                      )}
-                      {stats && stats.dangling_count > 0 && (
-                        <span className="flex items-center gap-1.5">
-                          <span className="text-xs text-amber-400">
-                            {stats.dangling_count} dangling ({formatBytes(stats.dangling_size)})
+                      <div className="flex items-center gap-3 shrink-0">
+                        <div className="flex items-center gap-1.5">
+                          <StatusDot status={node.status} />
+                          <span className={`text-xs ${statusColor(node.status)}`}>{node.status}</span>
+                        </div>
+                        {node.fail_count > 0 && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-400">
+                            {node.fail_count} fail{node.fail_count > 1 ? 's' : ''}
                           </span>
+                        )}
+                        {(node.status === NodeStatus.PendingSetup || node.status === NodeStatus.Offline) && (
+                          <button
+                            type="button"
+                            onClick={() => handleConnect(node.id)}
+                            disabled={connecting === node.id}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-violet-500/15 text-violet-400 border border-violet-500/25 hover:bg-violet-500/25 disabled:opacity-40 transition-colors"
+                          >
+                            {connecting === node.id ? (
+                              <Loader size={11} className="animate-spin" />
+                            ) : (
+                              <RefreshCw size={11} />
+                            )}
+                            {connecting === node.id
+                              ? 'Connecting…'
+                              : node.status === NodeStatus.Offline
+                                ? 'Recheck'
+                                : 'Connect'}
+                          </button>
+                        )}
+                        {node.id !== 'local' && node.status === NodeStatus.Online && agentUpdate?.updating && (
+                          <button
+                            type="button"
+                            onClick={() => openAgentModal(node, false)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-violet-500/15 text-violet-300 border border-violet-500/25 hover:bg-violet-500/25 transition-colors cursor-pointer"
+                            title="View agent update progress"
+                          >
+                            <Loader size={11} className="animate-spin" />
+                            Updating…
+                          </button>
+                        )}
+                        {node.id !== 'local' &&
+                          node.status === NodeStatus.Online &&
+                          !agentUpdate?.updating &&
+                          agentUpdate?.pending_restart && (
+                            <button
+                              type="button"
+                              onClick={() => handleRestartAgent(node)}
+                              disabled={updatingNode === node.id}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/25 hover:bg-amber-500/25 disabled:opacity-40 transition-colors cursor-pointer"
+                              title="Restart agent containers to apply staged update"
+                            >
+                              {updatingNode === node.id ? (
+                                <Loader size={11} className="animate-spin" />
+                              ) : (
+                                <RotateCw size={11} />
+                              )}
+                              Restart now
+                            </button>
+                          )}
+                        {node.id !== 'local' &&
+                          node.status === NodeStatus.Online &&
+                          !agentUpdate?.updating &&
+                          !agentUpdate?.pending_restart &&
+                          agentUpdate?.update_available && (
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateAgent(node)}
+                              disabled={updatingNode === node.id}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/25 hover:bg-amber-500/25 disabled:opacity-40 transition-colors cursor-pointer"
+                              title={`Update agent to v${updateInfo?.latest_version ?? updateInfo?.current_version ?? 'latest'}`}
+                            >
+                              {updatingNode === node.id ? (
+                                <Loader size={11} className="animate-spin" />
+                              ) : (
+                                <ArrowUpCircle size={11} />
+                              )}
+                              {updatingNode === node.id ? 'Starting…' : 'Update'}
+                            </button>
+                          )}
+                        <button
+                          type="button"
+                          onClick={() => setEditingNode(node)}
+                          className="p-1.5 rounded text-slate-600 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
+                          title="Edit node"
+                        >
+                          <Pencil size={14} />
+                        </button>
+                        {node.id !== 'local' && (
                           <button
                             type="button"
                             onClick={() =>
-                              setPruneModal({
+                              setDeleteModal({
                                 nodeId: node.id,
                                 nodeName: node.name,
-                                danglingCount: stats.dangling_count,
-                                danglingSize: stats.dangling_size,
                                 state: 'confirming',
-                                reclaimed: null,
                                 error: '',
                               })
                             }
-                            disabled={pruning === node.id}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-amber-500/15 text-amber-400 border border-amber-500/25 hover:bg-amber-500/25 disabled:opacity-40 transition-colors cursor-pointer"
+                            disabled={removing === node.id}
+                            className="p-1.5 rounded text-slate-600 hover:text-rose-400 hover:bg-rose-500/10 transition-colors disabled:opacity-40"
+                            title="Remove agent"
                           >
-                            <Trash2 size={11} />
-                            {pruning === node.id ? 'Pruning…' : 'Prune'}
+                            {removing === node.id ? (
+                              <Loader size={14} className="animate-spin" />
+                            ) : (
+                              <Trash2 size={14} />
+                            )}
                           </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Details grid */}
+                    <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
+                        <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Address</span>
+                        <span className="text-xs text-slate-400 font-mono truncate">
+                          {node.id === 'local' ? node.public_ip || node.host : `${node.host}:${node.agent_port}`}
                         </span>
-                      )}
+                      </div>
+                      <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
+                        <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Resources</span>
+                        <span className="text-xs text-slate-400">
+                          {node.total_memory
+                            ? `${node.available_memory != null ? `${formatMem(node.available_memory)}/` : ''}${formatMem(node.total_memory)}`
+                            : '—'}
+                          {node.total_cpu ? ` · ${Math.round(node.total_cpu)} vCPU` : ''}
+                        </span>
+                      </div>
+                      <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
+                        <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Projects</span>
+                        <span className="text-xs text-slate-400">
+                          {projects.filter((p) => p.node_id === node.id).length}
+                          <span className="text-slate-600 ml-1">
+                            (
+                            {projects
+                              .filter((p) => p.node_id === node.id)
+                              .reduce((sum, p) => sum + (p.service_count || 0), 0)}{' '}
+                            services)
+                          </span>
+                        </span>
+                      </div>
+                      <div className="bg-slate-800/40 rounded-md px-2.5 py-1.5">
+                        <span className="text-[10px] text-slate-600 uppercase tracking-wider block">Disk</span>
+                        <span className="text-xs text-slate-400">
+                          {node.disk_free != null ? `${formatBytes(node.disk_free)} free` : '—'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Last seen + images + scan button */}
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-y-2 gap-x-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {node.last_seen_at && (
+                          <span className="text-[10px] text-slate-600 flex items-center gap-1">
+                            <Clock size={10} />
+                            Last seen {timeAgo(node.last_seen_at)}
+                          </span>
+                        )}
+                        {stats && stats.total_count > 0 && (
+                          <span className="text-xs text-slate-500">
+                            Images: {stats.total_count} ({formatBytes(stats.total_size)})
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {node.status === NodeStatus.Online && (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/manage/import?node=${node.id}`)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-violet-500/10 text-violet-400 border border-violet-500/20 hover:bg-violet-500/20 transition-colors cursor-pointer"
+                            title="Scan for existing containers"
+                          >
+                            <Search size={11} />
+                            Scan & Import
+                          </button>
+                        )}
+                        {stats && stats.dangling_count > 0 && (
+                          <span className="flex items-center gap-1.5">
+                            <span className="text-xs text-amber-400">
+                              {stats.dangling_count} dangling ({formatBytes(stats.dangling_size)})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPruneModal({
+                                  nodeId: node.id,
+                                  nodeName: node.name,
+                                  danglingCount: stats.dangling_count,
+                                  danglingSize: stats.dangling_size,
+                                  state: 'confirming',
+                                  reclaimed: null,
+                                  error: '',
+                                })
+                              }
+                              disabled={pruning === node.id}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-amber-500/15 text-amber-400 border border-amber-500/25 hover:bg-amber-500/25 disabled:opacity-40 transition-colors cursor-pointer"
+                            >
+                              <Trash2 size={11} />
+                              {pruning === node.id ? 'Pruning…' : 'Prune'}
+                            </button>
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              },
+            )}
           </div>
         )}
       </main>
@@ -1198,6 +1324,29 @@ export default function NodesPage({ onBack }: NodesPageProps) {
           error={pruneModal.error}
           onConfirm={handlePruneConfirm}
           onClose={() => setPruneModal(null)}
+        />
+      )}
+
+      {agentUpdateModal && (
+        <AgentUpdateModal
+          nodeId={agentUpdateModal.nodeId}
+          nodeName={agentUpdateModal.nodeName}
+          fromVersion={agentUpdateModal.fromVersion}
+          targetVersion={agentUpdateModal.targetVersion}
+          demoMode={agentUpdateModal.demoMode}
+          initialRestartOnly={agentUpdateModal.initialRestartOnly}
+          onStaged={() => {
+            if (agentUpdateModal.demoMode) setMockAgentState('staged');
+            else void load();
+          }}
+          onDone={() => {
+            if (agentUpdateModal.demoMode) setMockAgentState('updated');
+            else void load();
+          }}
+          onClose={() => {
+            setAgentUpdateModal(null);
+            if (!agentUpdateModal.demoMode) void load();
+          }}
         />
       )}
     </div>

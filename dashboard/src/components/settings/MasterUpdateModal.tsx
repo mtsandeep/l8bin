@@ -15,6 +15,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { fetchMasterUpdateLogs, fetchVersion, triggerMasterRestart } from '../../api';
 import GithubMark from '../GithubMark';
+import { cleanLogLine, estimateUpdateProgress } from './updateUtils';
 
 const REPO_URL = 'https://github.com/mtsandeep/l8bin';
 const ISSUES_URL = `${REPO_URL}/issues`;
@@ -28,23 +29,6 @@ interface Props {
   initialRestartOnly?: boolean;
   onStaged?: () => void;
   onClose: () => void;
-}
-
-const ANSI_CSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
-
-function cleanLogLine(line: string): string {
-  // Strip ANSI CSI escape sequences if an older backend returns raw terminal colors.
-  return line.replace(ANSI_CSI_RE, '');
-}
-
-function estimateUpdateProgress(lines: string[]): number {
-  const joined = lines.join('\n').toLowerCase();
-  let pct = 12;
-  if (joined.includes('updating litebin') || joined.includes('downloading')) pct = 28;
-  if (joined.includes('dashboard') || joined.includes('extracting')) pct = 52;
-  if (joined.includes('writing') || joined.includes('dockerfile')) pct = 72;
-  if (joined.includes('staging') || joined.includes('restart litebin') || joined.includes('update_pending')) pct = 92;
-  return Math.min(95, Math.max(pct, Math.min(88, 12 + lines.length * 4)));
 }
 
 export default function MasterUpdateModal({

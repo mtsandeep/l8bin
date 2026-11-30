@@ -1306,6 +1306,24 @@ export async function triggerAgentUpdate(nodeId: string): Promise<{ status: stri
   return res.json();
 }
 
+export async function triggerAgentRestart(nodeId: string): Promise<{ status: string; node_id: string }> {
+  const res = await fetch(`${API_BASE}/nodes/${nodeId}/restart`, {
+    method: 'POST',
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to restart agent');
+  }
+  return res.json();
+}
+
+export async function fetchAgentUpdateLogs(nodeId: string): Promise<MasterUpdateLogsResponse> {
+  const res = await fetch(`${API_BASE}/nodes/${nodeId}/update/logs`, { credentials: 'include' });
+  if (!res.ok) throw new Error('Failed to fetch agent update logs');
+  return res.json();
+}
+
 // --- Compose compatibility & capabilities ---
 
 export type FindingDisposition = 'supported' | 'translated' | 'overridden' | 'permission_required' | 'unsupported';

@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Agent update modal & staged restart UI** — Nodes page now opens a dedicated agent update modal with live logs, **Restart now / Restart later** staging, and **Updating… / Restart now** node card actions.
+
 ### Fixed
 - **Updater timestamp check in `docker:cli` (`install.sh`)** — parse Docker ISO-8601 timestamps with BusyBox-compatible `date -u -D` (with GNU fallback), fixing false `pending restart` detection and false restart-failure errors.
 - **Dashboard update logs** — strip ANSI color escape codes from updater container output.
