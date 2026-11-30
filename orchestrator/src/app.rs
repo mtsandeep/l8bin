@@ -5,6 +5,7 @@ use axum::{
 };
 use axum_login::login_required;
 use tower_http::catch_panic::CatchPanicLayer;
+#[cfg(debug_assertions)]
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
@@ -241,14 +242,18 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/internal/heartbeat", post(crate::routes::heartbeat::heartbeat));
 
     // /api/* is a stripped alias (/api/auth/login ≡ /auth/login) — clients guess the prefix.
-    Router::new()
+    let router = Router::new()
         .merge(api.clone())
         .nest("/api", api)
         .fallback(crate::routes::waker::wake)
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::routes::waker::waker_intercept))
         .layer(CatchPanicLayer::custom(panic_response))
-        .layer(auth::auth_layer(state.clone()))
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .layer(auth::auth_layer(state.clone()));
+
+    // Prod is same-origin (SPA + API on the dashboard host; the CLI isn't a
+    // browser). Permissive CORS stays dev-only for `vite dev` on another origin.
+    #[cfg(debug_assertions)]
+    let router = router.layer(CorsLayer::permissive());
+
+    router.layer(TraceLayer::new_for_http()).with_state(state)
 }
