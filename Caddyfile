@@ -6,5 +6,6 @@
 # All dashboard-host traffic (API + SPA) goes to the orchestrator, which routes
 # API paths itself and proxies the rest to the dashboard.
 {$DASHBOARD_SUBDOMAIN}.{$DOMAIN} {
+	encode zstd gzip
 	reverse_proxy litebin-orchestrator:5080
 }

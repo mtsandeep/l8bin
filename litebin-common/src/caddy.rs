@@ -18,6 +18,31 @@ pub fn http_to_https_redirect(domain: &str) -> Option<Value> {
     }))
 }
 
+/// Edge compression for proxy routes whose upstreams don't compress:
+/// zstd when the client accepts it, gzip otherwise. Already-encoded,
+/// partial, tiny, or non-text responses pass through untouched.
+pub fn encode_handler() -> Value {
+    json!({
+        "handler": "encode",
+        "encodings": { "gzip": {}, "zstd": {} },
+        "prefer": ["zstd", "gzip"]
+    })
+}
+
+/// Prepend [`encode_handler`] to every route that starts with a
+/// `reverse_proxy` (redirects and static responses are left alone).
+/// Idempotent.
+pub fn add_edge_compression(routes: &mut [Value]) {
+    for route in routes.iter_mut() {
+        let Some(handles) = route.get_mut("handle").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if handles.first().is_some_and(|h| h.get("handler").and_then(Value::as_str) == Some("reverse_proxy")) {
+            handles.insert(0, encode_handler());
+        }
+    }
+}
+
 pub struct CaddyClient {
     admin_url: String,
     client: reqwest::Client,

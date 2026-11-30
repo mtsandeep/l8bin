@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Edge compression on every proxy route** — generated Caddy configs now prepend an `encode` handler (zstd preferred, gzip fallback) to every `reverse_proxy`, so the dashboard SPA/API, landing, wake pages, and user apps that don't compress themselves are compressed at the edge. Responses already encoded upstream, 206 partials, tiny bodies, and non-text content pass through untouched. The agent's sleeping-custom-domain route lookup scans all handles instead of assuming the proxy is first, and the static fallback `Caddyfile` gains `encode zstd gzip`.
+
 ## [0.4.35] - 2026-11-30
 
 ### Added

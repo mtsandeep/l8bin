@@ -1,4 +1,4 @@
-use litebin_common::caddy::http_to_https_redirect;
+use litebin_common::caddy::{add_edge_compression, http_to_https_redirect};
 use litebin_common::routing::{ProjectRoute, wake_fallback_handle, wake_wait_route};
 use serde_json::{Value, json};
 
@@ -226,15 +226,17 @@ impl CloudflareDnsRouter {
             error_hosts.push(format!("*.{}", prev));
         }
 
-        let error_routes = json!({
-            "routes": [{
-                "match": [{ "host": error_hosts }],
-                "handle": [{
-                    "handler": "reverse_proxy",
-                    "upstreams": [{ "dial": orchestrator_upstream }]
-                }]
+        add_edge_compression(&mut routes);
+
+        let mut error_route_list = vec![json!({
+            "match": [{ "host": error_hosts }],
+            "handle": [{
+                "handler": "reverse_proxy",
+                "upstreams": [{ "dial": orchestrator_upstream }]
             }]
-        });
+        })];
+        add_edge_compression(&mut error_route_list);
+        let error_routes = json!({ "routes": error_route_list });
 
         json!({
             "admin": { "listen": "0.0.0.0:2019" },
@@ -433,15 +435,17 @@ impl CloudflareDnsRouter {
             error_hosts.push(format!("*.{}", prev));
         }
 
-        let error_routes = json!({
-            "routes": [{
-                "match": [{ "host": error_hosts }],
-                "handle": [{
-                    "handler": "reverse_proxy",
-                    "upstreams": [{ "dial": "litebin-agent:8444" }]
-                }]
+        add_edge_compression(&mut routes);
+
+        let mut error_route_list = vec![json!({
+            "match": [{ "host": error_hosts }],
+            "handle": [{
+                "handler": "reverse_proxy",
+                "upstreams": [{ "dial": "litebin-agent:8444" }]
             }]
-        });
+        })];
+        add_edge_compression(&mut error_route_list);
+        let error_routes = json!({ "routes": error_route_list });
 
         let ask_endpoint = if orchestrator_url.is_empty() {
             // Fallback: use agent's own permission endpoint (Docker network)
@@ -504,10 +508,45 @@ mod tests {
             .find(|r| r["match"][0]["host"].as_array().is_some_and(|h| h.contains(&json!("l8bin.example.com"))))
             .expect("dashboard host route exists");
 
-        assert_eq!(dashboard["handle"][0]["handler"], "reverse_proxy");
-        assert_eq!(dashboard["handle"][0]["upstreams"][0]["dial"], "litebin-orchestrator:5080");
-        assert!(dashboard["handle"][0].get("subroute").is_none(), "no subroute split");
+        assert_eq!(dashboard["handle"][0]["handler"], "encode");
+        assert_eq!(dashboard["handle"][1]["handler"], "reverse_proxy");
+        assert_eq!(dashboard["handle"][1]["upstreams"][0]["dial"], "litebin-orchestrator:5080");
+        assert!(dashboard["handle"][1].get("subroute").is_none(), "no subroute split");
         assert!(dashboard["match"][0].get("path").is_none(), "no path matcher");
+    }
+
+    /// Every proxy route in both node configs starts with an encode handler.
+    #[test]
+    fn master_and_agent_proxy_routes_are_wrapped_by_edge_compression() {
+        let master = CloudflareDnsRouter::build_master_caddy_config(
+            &[],
+            "example.com",
+            None,
+            "litebin-orchestrator:5080",
+            "l8bin",
+            "poke",
+        );
+        let agent = CloudflareDnsRouter::build_agent_caddy_config(&[], "example.com", None, "203.0.113.1");
+
+        for config in [&master, &agent] {
+            let routes = config["apps"]["http"]["servers"]["srv0"]["routes"].as_array().unwrap();
+            let mut proxied = 0;
+            for route in routes {
+                let Some(handles) = route["handle"].as_array() else { continue };
+                if !handles.iter().any(|h| h["handler"] == "reverse_proxy") {
+                    continue;
+                }
+                proxied += 1;
+                assert_eq!(handles[0]["handler"], "encode", "proxy route must start with encode");
+                assert!(handles[0]["encodings"].get("gzip").is_some(), "gzip offered");
+                assert!(handles[0]["encodings"].get("zstd").is_some(), "zstd offered");
+                assert_eq!(handles[0]["prefer"][0], "zstd", "zstd preferred");
+            }
+            assert!(proxied > 0, "config contains proxy routes");
+            let error_route = &config["apps"]["http"]["servers"]["srv0"]["errors"]["routes"][0];
+            let error_handles = error_route["handle"].as_array().unwrap();
+            assert_eq!(error_handles[0]["handler"], "encode", "error routes compress too");
+        }
     }
 
     /// A demo host on a node: the master never dials its container — visitors go
@@ -534,7 +573,12 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find(|r| r["match"][0]["host"] == json!(["myapp-edit-1a2b.example.com"]))
-                .expect("route for the demo host exists")["handle"][0]["upstreams"][0]["dial"]
+                .expect("route for the demo host exists")["handle"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["handler"] == "reverse_proxy")
+                .unwrap()["upstreams"][0]["dial"]
                 .clone()
         };
 

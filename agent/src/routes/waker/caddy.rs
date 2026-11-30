@@ -268,11 +268,14 @@ fn merge_routes_with_persisted(
         // Upgrade sleeping custom domain routes for this project to running routes.
         let mut hosts_to_upgrade: Vec<String> = Vec::new();
         for (host, route) in &route_map {
+            // The proxy isn't always handle[0] — edge compression is prepended.
             if let Some(set_host) = route
-                .pointer("/handle/0/headers/request/set/Host")
-                .and_then(|v| v.as_array())
+                .get("handle")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|hs| hs.iter().find_map(|h| h.pointer("/headers/request/set/Host")))
+                .and_then(serde_json::Value::as_array)
                 .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
+                .and_then(serde_json::Value::as_str)
                 && set_host == subdomain_host
             {
                 hosts_to_upgrade.push(host.clone());
@@ -314,6 +317,8 @@ fn merge_routes_with_persisted(
             "body": "No route found"
         }]
     }));
+
+    litebin_common::caddy::add_edge_compression(&mut routes);
 
     let error_routes = json!({
         "routes": [{
@@ -405,6 +410,8 @@ fn build_config_from_scratch(
 
     let logging = litebin_common::heartbeat::caddy_logging_config();
 
+    litebin_common::caddy::add_edge_compression(&mut routes);
+
     let config = json!({
         "admin": { "listen": "0.0.0.0:2019" },
         "logging": logging["logging"],
@@ -439,6 +446,19 @@ fn build_config_from_scratch(
 pub fn build_base_caddy_config(cert_pem: &str, key_pem: &str, upload_upstream: &str) -> serde_json::Value {
     let logging = litebin_common::heartbeat::caddy_logging_config();
 
+    let mut routes = vec![
+        // Upload route first (path match, any host).
+        upload_route(upload_upstream),
+        json!({
+            "handle": [{
+                "handler": "static_response",
+                "status_code": 502,
+                "body": "No route found"
+            }]
+        }),
+    ];
+    litebin_common::caddy::add_edge_compression(&mut routes);
+
     let config = json!({
         "admin": { "listen": "0.0.0.0:2019" },
         "logging": logging["logging"],
@@ -447,17 +467,7 @@ pub fn build_base_caddy_config(cert_pem: &str, key_pem: &str, upload_upstream: &
                 "servers": {
                     "srv0": {
                         "listen": [":80", ":443"],
-                        "routes": [
-                            // Upload route first (path match, any host).
-                            upload_route(upload_upstream),
-                            {
-                                "handle": [{
-                                    "handler": "static_response",
-                                    "status_code": 502,
-                                    "body": "No route found"
-                                }]
-                            }
-                        ],
+                        "routes": routes,
                         "logs": {}
                     }
                 }

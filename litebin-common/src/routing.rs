@@ -429,16 +429,18 @@ impl MasterProxyRouter {
             error_hosts.push(format!("*.{}", prev));
         }
 
+        crate::caddy::add_edge_compression(&mut routes);
+
         // Error handler for app subdomains
-        let error_routes = json!({
-            "routes": [{
-                "match": [{ "host": error_hosts }],
-                "handle": [{
-                    "handler": "reverse_proxy",
-                    "upstreams": [{ "dial": orchestrator_upstream }]
-                }]
+        let mut error_route_list = vec![json!({
+            "match": [{ "host": error_hosts }],
+            "handle": [{
+                "handler": "reverse_proxy",
+                "upstreams": [{ "dial": orchestrator_upstream }]
             }]
-        });
+        })];
+        crate::caddy::add_edge_compression(&mut error_route_list);
+        let error_routes = json!({ "routes": error_route_list });
 
         json!({
             "admin": {
@@ -541,10 +543,36 @@ mod tests {
             .find(|r| r["match"][0]["host"].as_array().is_some_and(|h| h.contains(&json!("l8bin.example.com"))))
             .expect("dashboard host route exists");
 
-        assert_eq!(dashboard["handle"][0]["handler"], "reverse_proxy");
-        assert_eq!(dashboard["handle"][0]["upstreams"][0]["dial"], "litebin-orchestrator:5080");
-        assert!(dashboard["handle"][0].get("subroute").is_none(), "no subroute split");
+        assert_eq!(dashboard["handle"][0]["handler"], "encode");
+        assert_eq!(dashboard["handle"][1]["handler"], "reverse_proxy");
+        assert_eq!(dashboard["handle"][1]["upstreams"][0]["dial"], "litebin-orchestrator:5080");
+        assert!(dashboard["handle"][1].get("subroute").is_none(), "no subroute split");
         assert!(dashboard["match"][0].get("path").is_none(), "no path matcher");
+    }
+
+    /// Every proxy route starts with an encode handler; redirects stay bare.
+    #[test]
+    fn proxy_routes_are_wrapped_by_edge_compression() {
+        let router = MasterProxyRouter::new(CaddyClient::new("http://127.0.0.1:1"), String::new());
+        let config = router.build_config(&[], "example.com", None, "litebin-orchestrator:5080", "l8bin", "poke");
+        let routes = config["apps"]["http"]["servers"]["srv0"]["routes"].as_array().unwrap();
+        let mut proxied = 0;
+
+        for route in routes {
+            let Some(handles) = route["handle"].as_array() else { continue };
+            if !handles.iter().any(|h| h["handler"] == "reverse_proxy") {
+                continue;
+            }
+            proxied += 1;
+            assert_eq!(handles[0]["handler"], "encode", "proxy route must start with encode");
+            assert!(handles[0]["encodings"].get("gzip").is_some(), "gzip offered");
+            assert!(handles[0]["encodings"].get("zstd").is_some(), "zstd offered");
+            assert_eq!(handles[0]["prefer"][0], "zstd", "zstd preferred");
+        }
+
+        assert!(proxied > 0, "config contains proxy routes");
+        let error_route = &config["apps"]["http"]["servers"]["srv0"]["errors"]["routes"][0];
+        assert_eq!(error_route["handle"][0]["handler"], "encode", "error routes compress too");
     }
 
     /// A running custom domain's www variant gets a 301 to the canonical host,
@@ -610,7 +638,12 @@ mod tests {
             routes
                 .iter()
                 .find(|r| r["match"][0]["host"] == json!([host]))
-                .unwrap_or_else(|| panic!("route for {host} exists"))["handle"][0]["upstreams"][0]["dial"]
+                .unwrap_or_else(|| panic!("route for {host} exists"))["handle"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["handler"] == "reverse_proxy")
+                .unwrap()["upstreams"][0]["dial"]
                 .clone()
         };
 
