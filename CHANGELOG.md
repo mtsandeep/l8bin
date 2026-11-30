@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.35] - 2026-11-30
+
 ### Added
 - **Agent update modal & staged restart UI** — Nodes page now opens a dedicated agent update modal with live logs, **Restart now / Restart later** staging, and **Updating… / Restart now** node card actions.
 
