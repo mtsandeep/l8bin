@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Updater timestamp check in `docker:cli` (`install.sh`)** — parse Docker ISO-8601 timestamps with BusyBox-compatible `date -u -D` (with GNU fallback), fixing false `pending restart` detection and false restart-failure errors.
+- **Dashboard update logs** — strip ANSI color escape codes from updater container output.
 - **False `raw-ports` start gate on public compose services** — `capabilities::status_list_for_project` (and `missing_for_start`) now passes the project's `is_background` flag and `public_service` name to `analyze_compose_yaml_for_workload` instead of hardcoding `is_background = true`, matching deploy-time validation so stopped web apps with `HOST:CONTAINER` ports on their public service can be started without falsely requiring `raw-ports`.
 
 ## [0.4.34] - 2026-11-29

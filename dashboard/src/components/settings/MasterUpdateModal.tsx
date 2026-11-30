@@ -30,6 +30,13 @@ interface Props {
   onClose: () => void;
 }
 
+const ANSI_CSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g');
+
+function cleanLogLine(line: string): string {
+  // Strip ANSI CSI escape sequences if an older backend returns raw terminal colors.
+  return line.replace(ANSI_CSI_RE, '');
+}
+
 function estimateUpdateProgress(lines: string[]): number {
   const joined = lines.join('\n').toLowerCase();
   let pct = 12;
@@ -79,8 +86,9 @@ export default function MasterUpdateModal({
         const res = await fetchMasterUpdateLogs();
         if (cancelled) return;
         if (res.lines.length > 0) {
-          setLines(res.lines);
-          setProgress(res.running ? estimateUpdateProgress(res.lines) : 100);
+          const cleaned = res.lines.map(cleanLogLine);
+          setLines(cleaned);
+          setProgress(res.running ? estimateUpdateProgress(cleaned) : 100);
         }
         if (!res.running && res.exit_code !== null) {
           if (res.exit_code === 0) {
@@ -127,8 +135,9 @@ export default function MasterUpdateModal({
         const res = await fetchMasterUpdateLogs();
         if (cancelled) return;
         if (res.lines.length > 0) {
-          setLines(res.lines);
-          setProgress((prev) => Math.max(prev, estimateUpdateProgress(res.lines)));
+          const cleaned = res.lines.map(cleanLogLine);
+          setLines(cleaned);
+          setProgress((prev) => Math.max(prev, estimateUpdateProgress(cleaned)));
         }
         if (!res.running && res.exit_code !== null) {
           if (res.exit_code === 0) {

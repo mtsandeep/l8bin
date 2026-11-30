@@ -386,6 +386,25 @@ impl DockerManager {
         sec_ts(&finished_at) > sec_ts(&created)
     }
 
+    /// Strip ANSI CSI escape sequences (e.g. `\x1b[0;32m`) from container log lines.
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     /// Read recent log lines and running/exit state of a named container.
     pub async fn updater_container_status(
         &self,
@@ -406,7 +425,7 @@ impl DockerManager {
         while let Some(chunk) = stream.try_next().await? {
             raw.push_str(&chunk.to_string());
         }
-        let lines = raw.lines().map(|l| l.to_string()).collect();
+        let lines = raw.lines().map(Self::strip_ansi).collect();
         Ok((lines, running, exit_code))
     }
 

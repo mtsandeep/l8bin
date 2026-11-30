@@ -730,12 +730,21 @@ CMD ["/usr/local/bin/litebin-agent"]
 AGENT_DOCKERFILE
 }
 
+# Parse a Docker UTC ISO-8601 timestamp to epoch (BusyBox `date -D`, GNU `date -d` fallback).
+iso_to_epoch() {
+  local clean="${1%%.*}"
+  clean="${clean%Z}"
+  date -u -D "%Y-%m-%dT%H:%M:%S" -d "$clean" +%s 2>/dev/null \
+    || date -u -d "$1" +%s 2>/dev/null \
+    || echo 0
+}
+
 # True if the container was created at/after the given epoch.
 container_created_since() {
   local name="$1" epoch="$2" created
   created=$(docker inspect -f '{{.Created}}' "$name" 2>/dev/null) || return 1
   [ -n "$created" ] || return 1
-  [ "$(date -d "$created" +%s 2>/dev/null || echo 0)" -ge "$epoch" ]
+  [ "$(iso_to_epoch "$created")" -ge "$epoch" ]
 }
 
 # True if running AND created at/after epoch — a stale, never-recreated container doesn't count.
@@ -751,7 +760,7 @@ update_pending() {
   bin_ts=$(stat -c %Y "$bin" 2>/dev/null) || return 1
   created=$(docker inspect -f '{{.Created}}' "$name" 2>/dev/null) || return 1
   [ -n "$created" ] || return 1
-  [ "$bin_ts" -gt "$(date -d "$created" +%s 2>/dev/null || echo 0)" ]
+  [ "$bin_ts" -gt "$(iso_to_epoch "$created")" ]
 }
 
 # Restart and confirm the installed version is actually running.
