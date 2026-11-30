@@ -116,7 +116,8 @@ async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsRespons
     let mut local_du_budget = super::helpers::local_du_budget_per_poll(projects.len());
 
     for project in &projects {
-        if project.status != ProjectStatus::Running && project.status != ProjectStatus::Degraded {
+        // Error projects join the live poll — the sync below heals their stale row.
+        if !matches!(project.status, ProjectStatus::Running | ProjectStatus::Degraded | ProjectStatus::Error) {
             let mut services_raw = services_map.get(&project.id).cloned().unwrap_or_default();
 
             // Check if any service has a container_id for disk lookup

@@ -246,6 +246,7 @@ export default function ProjectCard({
   const isStaged = effectiveStatus === ProjectStatus.Unconfigured && project.is_staged;
   const isStopping = effectiveStatus === ProjectStatus.Stopping;
   const isDegraded = effectiveStatus === ProjectStatus.Degraded;
+  const isError = effectiveStatus === ProjectStatus.Error;
   // A remote project whose node is currently offline is frozen: no live data is
   // accurate and no agent actions work. Only delete (and a read-only DB view) apply.
   const node =
@@ -779,7 +780,7 @@ export default function ProjectCard({
               </div>
             )}
           </div>
-          {(isStopped || isStaged) && (
+          {(isStopped || isStaged || isError) && (
             <button
               type="button"
               onClick={() => handleAction('start', () => startProject(project.id))}

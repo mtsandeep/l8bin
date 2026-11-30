@@ -24,7 +24,7 @@ pub struct SyncResult {
 /// Checks each service's container via `is_container_running()`, updates
 /// `project_services.status` to match Docker, then derives `projects.status`.
 ///
-/// Skips transient/setup states (pending, unconfigured, deploying, stopping, error).
+/// Skips in-flight states; `error` is healed from live Docker state.
 pub async fn sync_project_from_docker(db: &SqlitePool, docker: &DockerManager, project_id: &str) -> SyncResult {
     // Load current project status
     let current_status: ProjectStatus = sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
@@ -33,8 +33,8 @@ pub async fn sync_project_from_docker(db: &SqlitePool, docker: &DockerManager, p
         .await
         .unwrap_or(ProjectStatus::Error);
 
-    // Skip transient states — these are managed by their owning code paths
-    if current_status.is_transient() {
+    // In-flight states are owned by their code paths; error heals from live Docker.
+    if current_status.is_transient() && current_status != ProjectStatus::Error {
         return SyncResult { old_status: current_status.clone(), new_status: current_status, caddy_dirty: false };
     }
 
@@ -200,7 +200,7 @@ pub async fn sync_all_local_from_docker(db: &SqlitePool, docker: &DockerManager)
 /// Used by the stats endpoint for remote projects.
 ///
 /// Takes parsed container states from the agent's `/containers/stats` response.
-/// Skips transient states.
+/// Skips in-flight states; `error` is healed from the reported states.
 pub async fn update_status_from_container_states(
     db: &SqlitePool,
     project_id: &str,
@@ -212,7 +212,7 @@ pub async fn update_status_from_container_states(
         .await
         .unwrap_or(ProjectStatus::Error);
 
-    if current_status.is_transient() {
+    if current_status.is_transient() && current_status != ProjectStatus::Error {
         return SyncResult { old_status: current_status.clone(), new_status: current_status, caddy_dirty: false };
     }
 

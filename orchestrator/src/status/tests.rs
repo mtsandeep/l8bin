@@ -1,5 +1,6 @@
 use sqlx::SqlitePool;
 
+use litebin_common::docker::DockerManager;
 use litebin_common::types::ProjectStatus;
 
 use super::*;
@@ -108,4 +109,69 @@ async fn full_failure_marks_every_service_error() {
     .await
     .unwrap();
     assert_eq!(statuses, vec![ProjectStatus::Error, ProjectStatus::Error]);
+}
+
+#[tokio::test]
+async fn remote_stats_sync_heals_error_when_the_agent_reports_all_services_running() {
+    let db = status_db().await;
+    insert_project(&db, "heal-remote", &["web", "worker"]).await;
+    set_service_running(&db, "heal-remote", "web", "web-cid", Some(32779)).await.unwrap();
+    set_service_running(&db, "heal-remote", "worker", "worker-cid", None).await.unwrap();
+    set_project_error_only(&db, "heal-remote").await.unwrap();
+
+    let result = update_status_from_container_states(
+        &db,
+        "heal-remote",
+        &[("web-cid".to_string(), true), ("worker-cid".to_string(), true)],
+    )
+    .await;
+
+    assert_eq!(result.old_status, ProjectStatus::Error);
+    assert_eq!(result.new_status, ProjectStatus::Running);
+    assert!(result.caddy_dirty);
+    let stored: ProjectStatus =
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = 'heal-remote'").fetch_one(&db).await.unwrap();
+    assert_eq!(stored, ProjectStatus::Running);
+}
+
+#[tokio::test]
+async fn remote_stats_sync_heals_error_when_the_agent_reports_containers_dead() {
+    let db = status_db().await;
+    insert_project(&db, "heal-dead", &["web"]).await;
+    set_service_running(&db, "heal-dead", "web", "web-cid", None).await.unwrap();
+    set_project_error_only(&db, "heal-dead").await.unwrap();
+
+    let result = update_status_from_container_states(&db, "heal-dead", &[("web-cid".to_string(), false)]).await;
+
+    assert_eq!(result.old_status, ProjectStatus::Error);
+    assert_eq!(result.new_status, ProjectStatus::Stopped);
+    assert!(result.caddy_dirty);
+}
+
+#[tokio::test]
+async fn remote_stats_sync_leaves_in_flight_statuses_alone() {
+    let db = status_db().await;
+    insert_project(&db, "in-flight", &["web"]).await; // inserted with status 'deploying'
+
+    let result = update_status_from_container_states(&db, "in-flight", &[("web-cid".to_string(), true)]).await;
+
+    assert_eq!(result.old_status, ProjectStatus::Deploying);
+    assert_eq!(result.new_status, ProjectStatus::Deploying);
+    assert!(!result.caddy_dirty);
+}
+
+#[tokio::test]
+async fn local_sync_heals_error_from_live_docker_state() {
+    let db = status_db().await;
+    let docker = DockerManager::new_for_tests();
+    insert_project(&db, "heal-local", &["web"]).await;
+    set_service_running(&db, "heal-local", "web", "web-cid", None).await.unwrap();
+    set_project_error_only(&db, "heal-local").await.unwrap();
+
+    let result = sync_project_from_docker(&db, &docker, "heal-local").await;
+
+    // No Docker socket in tests: nothing runs, so error heals to stopped.
+    assert_eq!(result.old_status, ProjectStatus::Error);
+    assert_eq!(result.new_status, ProjectStatus::Stopped);
+    assert!(result.caddy_dirty);
 }
