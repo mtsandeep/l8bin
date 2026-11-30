@@ -1885,62 +1885,13 @@ update_litebin() {
 }
 
 # -- Agent Update -------------------------------------------------------------
-update_agent() {
-  local arch
-  arch=$(detect_arch)
 
-  local install_dir
-  install_dir=$(find_install_dir)
-  require_writable "$install_dir" "the agent update" "update"
-  [ -d "${install_dir}/agent" ] || die "Agent installation not found at ${install_dir}/agent"
-
-  ensure_docker
-  harden_daemons
-
-  # Get current version ("v0.0.0" when .version is missing — version_cmp can't parse "unknown")
-  local current_version="v0.0.0"
-  if [ -f "${install_dir}/.version" ]; then
-    current_version=$(cat "${install_dir}/.version")
-  fi
-
-  # Get latest release
-  local latest_release
-  latest_release=$(get_latest_release)
-
-  local pending_restart=""
-  update_pending "${install_dir}/agent/litebin-agent" litebin-agent && pending_restart=" (pending restart)"
-
-  show_update_header "LiteBin Agent Update" "$current_version" "$latest_release" "$pending_restart"
-
-  local target_release
-  select_target_release "$current_version" "$latest_release" "agent"
-  target_release="$TARGET_RELEASE"
-
-  # Detect port from previous container, fallback to 5083
+# Rebuild the agent image and restart agent + caddy; verify and persist .version.
+apply_agent_update() {
+  local install_dir="$1" target_release="$2"
   local agent_port
   agent_port=$(agent_published_port)
 
-  # Download new agent binary
-  download_and_verify \
-    "https://github.com/${REPO}/releases/download/${target_release}/litebin-agent-${arch}-linux" \
-    "${install_dir}/agent/litebin-agent" \
-    "agent ${target_release} (${arch})"
-  chmod +x "${install_dir}/agent/litebin-agent"
-
-  write_agent_dockerfile "${install_dir}"
-
-  # Confirm restart
-  echo ""
-  if ! prompt_yes "Restart agent now?"; then
-    # Staged, not applied.
-    echo "$target_release" > "${install_dir}/.version"
-    info "Update staged — the running version is unchanged until you restart."
-    info "Apply it by re-running this update when ready:"
-    echo -e "  ${DIM}curl -fsSL ${L8B_IN} | bash -s update${NC}"
-    exit 0
-  fi
-
-  # Rebuild and restart
   info "Rebuilding agent image..."
   local build_out
   if ! build_out=$(cd "${install_dir}/agent" && docker build -t litebin-agent . 2>&1); then
@@ -1976,6 +1927,72 @@ update_agent() {
   else
     die "Agent did not start — the update did not apply. Check: docker logs -f litebin-agent"
   fi
+}
+
+update_agent() {
+  local arch
+  arch=$(detect_arch)
+
+  local install_dir
+  install_dir=$(find_install_dir)
+  require_writable "$install_dir" "the agent update" "update"
+  [ -d "${install_dir}/agent" ] || die "Agent installation not found at ${install_dir}/agent"
+
+  ensure_docker
+  harden_daemons
+
+  # Get current version ("v0.0.0" when .version is missing — version_cmp can't parse "unknown")
+  local current_version="v0.0.0"
+  if [ -f "${install_dir}/.version" ]; then
+    current_version=$(cat "${install_dir}/.version")
+  fi
+
+  # Get latest release
+  local latest_release
+  latest_release=$(get_latest_release)
+
+  local pending_restart=""
+  update_pending "${install_dir}/agent/litebin-agent" litebin-agent && pending_restart=" (pending restart)"
+
+  show_update_header "LiteBin Agent Update" "$current_version" "$latest_release" "$pending_restart"
+
+  # A staged update must apply even when the installed version matches latest.
+  if [ -n "$pending_restart" ]; then
+    warn "A downloaded update is not running yet."
+    if prompt_yes "Restart agent now?"; then
+      apply_agent_update "$install_dir" "$current_version"
+    else
+      info "Apply it by re-running this update when ready:"
+      echo -e "  ${DIM}curl -fsSL ${L8B_IN} | bash -s update${NC}"
+    fi
+    exit 0
+  fi
+
+  local target_release
+  select_target_release "$current_version" "$latest_release" "agent"
+  target_release="$TARGET_RELEASE"
+
+  # Download new agent binary
+  download_and_verify \
+    "https://github.com/${REPO}/releases/download/${target_release}/litebin-agent-${arch}-linux" \
+    "${install_dir}/agent/litebin-agent" \
+    "agent ${target_release} (${arch})"
+  chmod +x "${install_dir}/agent/litebin-agent"
+
+  write_agent_dockerfile "${install_dir}"
+
+  # Confirm restart
+  echo ""
+  if ! prompt_yes "Restart agent now?"; then
+    # Staged, not applied.
+    echo "$target_release" > "${install_dir}/.version"
+    info "Update staged — the running version is unchanged until you restart."
+    info "Apply it by re-running this update when ready:"
+    echo -e "  ${DIM}curl -fsSL ${L8B_IN} | bash -s update${NC}"
+    exit 0
+  fi
+
+  apply_agent_update "$install_dir" "$target_release"
 }
 
 # -- Interactive Menu --------------------------------------------------------

@@ -10,39 +10,10 @@ interface Props {
   nodeName: string;
   fromVersion?: string | null;
   targetVersion?: string | null;
-  demoMode?: boolean;
   initialRestartOnly?: boolean;
   onStaged?: () => void;
   onDone?: () => void;
   onClose: () => void;
-}
-
-function makeMockAgentStageLogs(nodeName: string, fromVer: string, toVer: string): string[] {
-  return [
-    `[mock] Connecting to agent ${nodeName} (v${fromVer})...`,
-    `[mock] Docker found: Docker version 29.10.1`,
-    `[mock] LiteBin Agent Update: v${fromVer} -> v${toVer}`,
-    `[mock] Downloading litebin-agent-v${toVer}-linux-amd64.tar.gz...`,
-    `[mock]   50% [=========>          ] 4.2 MB / 8.4 MB`,
-    `[mock]  100% [====================] 8.4 MB / 8.4 MB`,
-    `[mock] Verifying SHA256 checksum... ok`,
-    `[mock] Staging binary to /opt/litebin-agent/agent/litebin-agent`,
-    `[mock] Writing /opt/litebin-agent/.version (${toVer})`,
-    `[mock] Restart now to apply it?: no (L8B_NO_RESTART=1)`,
-    `[mock] Update v${toVer} staged on ${nodeName}.`,
-  ];
-}
-
-function makeMockAgentRestartLogs(nodeName: string, toVer: string): string[] {
-  return [
-    `[mock] Applying staged update v${toVer} on ${nodeName}...`,
-    `[mock] Running: docker compose up -d --build --force-recreate`,
-    `[mock] Container litebin-agent Recreate`,
-    `[mock] Container litebin-agent Recreated`,
-    `[mock] Container litebin-agent Starting`,
-    `[mock] Container litebin-agent Started`,
-    `[mock] Applied — litebin-agent is now running v${toVer}.`,
-  ];
 }
 
 export default function AgentUpdateModal({
@@ -50,7 +21,6 @@ export default function AgentUpdateModal({
   nodeName,
   fromVersion,
   targetVersion,
-  demoMode = false,
   initialRestartOnly = false,
   onStaged,
   onDone,
@@ -74,33 +44,7 @@ export default function AgentUpdateModal({
   }, [lines.length]);
 
   useEffect(() => {
-    if (!demoMode) return;
-    if (phase !== 'updating' && phase !== 'restarting') return;
-
-    const fromVer = fromVersion || '0.4.33';
-    const toVer = targetVersion || '0.4.34';
-    const script =
-      phase === 'updating'
-        ? makeMockAgentStageLogs(nodeName, fromVer, toVer)
-        : makeMockAgentRestartLogs(nodeName, toVer);
-    const nextPhase: Phase = phase === 'updating' ? 'staged' : 'done';
-
-    let idx = 0;
-    const timer = setInterval(() => {
-      idx += 1;
-      setLines(script.slice(0, idx));
-      setProgress(Math.round((idx / script.length) * 100));
-      if (idx >= script.length) {
-        clearInterval(timer);
-        setTimeout(() => setPhase(nextPhase), 300);
-      }
-    }, 240);
-
-    return () => clearInterval(timer);
-  }, [demoMode, phase, nodeName, fromVersion, targetVersion]);
-
-  useEffect(() => {
-    if (demoMode || phase !== 'updating') return;
+    if (phase !== 'updating') return;
     let cancelled = false;
 
     const poll = async () => {
@@ -134,10 +78,10 @@ export default function AgentUpdateModal({
       cancelled = true;
       clearTimeout(t);
     };
-  }, [demoMode, phase, nodeId]);
+  }, [phase, nodeId]);
 
   useEffect(() => {
-    if (demoMode || phase !== 'restarting') return;
+    if (phase !== 'restarting') return;
     let cancelled = false;
     sawDisconnectRef.current = false;
 
@@ -182,15 +126,9 @@ export default function AgentUpdateModal({
       cancelled = true;
       clearTimeout(t);
     };
-  }, [demoMode, phase, nodeId, nodeName]);
+  }, [phase, nodeId, nodeName]);
 
   const handleRestartNow = async () => {
-    if (demoMode) {
-      setLines([`[mock] Starting agent container restart on ${nodeName}...`]);
-      setProgress(15);
-      setPhase('restarting');
-      return;
-    }
     setRestartingRequest(true);
     try {
       await triggerAgentRestart(nodeId);

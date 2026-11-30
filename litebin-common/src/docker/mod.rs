@@ -366,8 +366,10 @@ impl DockerManager {
             .unwrap_or(false)
     }
 
-    /// Check whether `updater_name` finished successfully more recently
-    /// than `service_name` was created, indicating a staged update awaiting restart.
+    /// True when a successful `updater_name` run staged files that the running
+    /// `service_name` container predates — an update is waiting for a restart.
+    /// An apply recreates the service *during* the run, making its container newer
+    /// than the updater's start, which does not count as pending.
     pub async fn has_pending_update(&self, updater_name: &str, service_name: &str) -> bool {
         let Ok(updater) = self.docker.inspect_container(updater_name, None).await else {
             return false;
@@ -378,7 +380,7 @@ impl DockerManager {
         if state.running.unwrap_or(false) || state.exit_code != Some(0) {
             return false;
         }
-        let Some(finished_at) = state.finished_at.filter(|s| !s.starts_with("0001-")) else {
+        let Some(started_at) = state.started_at.filter(|s| !s.starts_with("0001-")) else {
             return false;
         };
         let Ok(svc) = self.docker.inspect_container(service_name, None).await else {
@@ -390,7 +392,7 @@ impl DockerManager {
         fn sec_ts(s: &str) -> &str {
             s.split(['.', 'Z']).next().unwrap_or("")
         }
-        sec_ts(&finished_at) > sec_ts(&created)
+        sec_ts(&created) < sec_ts(&started_at)
     }
 
     /// Strip ANSI CSI escape sequences (e.g. `\x1b[0;32m`) from container log lines.

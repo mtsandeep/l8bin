@@ -4,13 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Fixed
-- **Root-owned files after dashboard-triggered updates (`docker:cli` helper)** — the helper runs as container root against the bind-mounted install dir, breaking later non-root updates on its root-owned output (`dashboard/dist/`). The helper now restores the dir's original owner on exit, and `install_dashboard_package` self-heals existing leftovers via a one-shot `chown` container.
-
 ### Added
 - **Agent update modal & staged restart UI** — Nodes page now opens a dedicated agent update modal with live logs, **Restart now / Restart later** staging, and **Updating… / Restart now** node card actions.
 
 ### Fixed
+- **Root-owned files after dashboard-triggered updates (`docker:cli` helper)** — the helper runs as container root against the bind-mounted install dir, breaking later non-root updates on its root-owned output (`dashboard/dist/`). The helper now restores the dir's original owner on exit, and `install_dashboard_package` self-heals existing leftovers via a one-shot `chown` container.
+- **Agent `Restart now` no-op on staged updates (`install.sh`)** — `update_agent` exited with "Already at v\<latest\>" without applying a staged update (only master had the pending-apply branch); agents now rebuild+restart via a shared `apply_agent_update`.
+- **Stuck restart button after a successful apply** — `has_pending_update` compared the updater's *finish* time against the service's creation; an apply recreates the service during the run, so `pending_restart` stayed true forever. Pending now means the service container predates the updater run's start (fixes master and agents).
 - **Updater timestamp check in `docker:cli` (`install.sh`)** — parse Docker ISO-8601 timestamps with BusyBox-compatible `date -u -D` (with GNU fallback), fixing false `pending restart` detection and false restart-failure errors.
 - **Dashboard update logs** — strip ANSI color escape codes from updater container output.
 - **False `raw-ports` start gate on public compose services** — `capabilities::status_list_for_project` (and `missing_for_start`) now passes the project's `is_background` flag and `public_service` name to `analyze_compose_yaml_for_workload` instead of hardcoding `is_background = true`, matching deploy-time validation so stopped web apps with `HOST:CONTAINER` ports on their public service can be started without falsely requiring `raw-ports`.
