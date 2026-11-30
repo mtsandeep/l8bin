@@ -281,6 +281,8 @@ impl DockerManager {
     /// non-interactively against `install_dir` on the host.
     /// When `no_restart` is true, sets `L8B_NO_RESTART=1` so the update is downloaded
     /// and staged without restarting the running containers.
+    /// Runs as container root on the bind-mounted install dir; the script restores the
+    /// dir's original owner on exit so its output stays user-owned.
     pub async fn spawn_updater_helper(
         &self,
         helper_name: &str,
@@ -314,7 +316,12 @@ impl DockerManager {
             .await;
 
         let script = format!(
-            "if [ -f \"$L8B_DIR/Cargo.toml\" ]; then echo 'source checkout detected — update with git pull && docker compose up -d --build' >&2; exit 1; fi; apk add --no-cache bash curl tar unzip ca-certificates >/dev/null 2>&1 && curl -fsSL {} | bash -s update",
+            "if [ -f \"$L8B_DIR/Cargo.toml\" ]; then echo 'source checkout detected — update with git pull && docker compose up -d --build' >&2; exit 1; fi; \
+             owner=$(stat -c '%u:%g' \"$L8B_DIR\" 2>/dev/null || true); \
+             apk add --no-cache bash curl tar unzip ca-certificates >/dev/null 2>&1 && curl -fsSL {} | bash -s update; \
+             rc=$?; \
+             if [ -n \"$owner\" ] && [ \"$owner\" != \"0:0\" ]; then chown -R \"$owner\" \"$L8B_DIR\" 2>/dev/null || true; fi; \
+             exit $rc",
             crate::version::INSTALL_URL
         );
         let mut env = vec!["L8B_YES=1".to_string(), format!("L8B_DIR={install_dir}")];

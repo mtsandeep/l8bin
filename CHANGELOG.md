@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Root-owned files after dashboard-triggered updates (`docker:cli` helper)** — the helper runs as container root against the bind-mounted install dir, breaking later non-root updates on its root-owned output (`dashboard/dist/`). The helper now restores the dir's original owner on exit, and `install_dashboard_package` self-heals existing leftovers via a one-shot `chown` container.
+
 ### Added
 - **Agent update modal & staged restart UI** — Nodes page now opens a dedicated agent update modal with live logs, **Restart now / Restart later** staging, and **Updating… / Restart now** node card actions.
 

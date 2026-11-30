@@ -911,7 +911,14 @@ install_dashboard_package() {
       "https://github.com/${REPO}/releases/download/${release_url}/l8b-dashboard.tar.gz" \
       "$tmp_tar" \
       "dashboard"
-    rm -rf "${install_dir}/dashboard/dist"
+    # Past root-run updates leave root-owned files here — heal ownership, then clear dist/.
+    if ! rm -rf "${install_dir}/dashboard/dist" 2>/dev/null; then
+      warn "dashboard/dist is owned by another user (a past update ran as root) — restoring ownership..."
+      if ! docker run --rm -v "${install_dir}:/l8b" --entrypoint chown docker:cli -R "$(id -u):$(id -g)" /l8b; then
+        die "Cannot fix ownership of ${install_dir}. Run: sudo chown -R $(id -un):$(id -gn) ${install_dir} — then re-run the update."
+      fi
+      rm -rf "${install_dir}/dashboard/dist"
+    fi
     rm -f "${install_dir}/dashboard/nginx.conf" "${install_dir}/dashboard/Dockerfile"
     tar -xzf "$tmp_tar" -C "${install_dir}/dashboard/"
     rm -f "$tmp_tar"
