@@ -43,6 +43,11 @@ prompt() {
     info "$msg: $preset (from L8B_INPUT_${var})"
     return
   fi
+  if [ "${_L8B_HEADLESS:-0}" = 1 ]; then
+    eval "$var=\"$default\""
+    info "$msg: ${default:-(none)} (default, non-interactive)"
+    return
+  fi
   if [ -n "$default" ]; then
     echo -ne "${CYAN}${msg}${NC} [${default}]: "
   else
@@ -62,6 +67,11 @@ prompt_yes() {
   if [ "${L8B_YES:-0}" = "1" ]; then
     info "$msg: yes (L8B_YES=1)"
     return 0
+  fi
+  if [ "${_L8B_HEADLESS:-0}" = 1 ]; then
+    info "$msg: $default (default, non-interactive)"
+    [ "$default" = y ] && return 0
+    return 1
   fi
   local yn
   echo -ne "${CYAN}${msg}${NC} [${default}]: "
@@ -965,8 +975,90 @@ install_cli() {
   echo -e "  Then run: ${BOLD}l8b --help${NC}"
 }
 
+# -- Master flags -------------------------------------------------------------
+# --domain <domain> | --create-admin | --create-admin-token; any of them makes the install non-interactive.
+_L8B_HEADLESS=0
+_L8B_DOMAIN_FLAG=""
+_L8B_CREATE_ADMIN=0
+_L8B_CREATE_ADMIN_TOKEN=0
+ADMIN_STATUS="" ADMIN_USERNAME="" ADMIN_PASSWORD="" ADMIN_TOKEN="" ADMIN_USERS=""
+
+parse_master_flags() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --domain)
+        [ -n "${2:-}" ] && [[ "$2" != -* ]] || die "--domain needs a value, e.g. --domain example.com"
+        _L8B_DOMAIN_FLAG="$2"
+        shift 2
+        ;;
+      --create-admin)       _L8B_CREATE_ADMIN=1; shift ;;
+      --create-admin-token) _L8B_CREATE_ADMIN_TOKEN=1; shift ;;
+      *) die "Unknown master option: $1 (see --help)" ;;
+    esac
+  done
+  # A token needs an owner: minting one bootstraps the admin account too.
+  if [ "$_L8B_CREATE_ADMIN_TOKEN" = 1 ]; then
+    _L8B_CREATE_ADMIN=1
+  fi
+  if [ -n "$_L8B_DOMAIN_FLAG" ] || [ "$_L8B_CREATE_ADMIN" = 1 ]; then
+    _L8B_HEADLESS=1
+  fi
+}
+
+# Runs create-admin in the container; loads its key=value stdout into ADMIN_*.
+load_admin_credentials() {
+  local install_dir="$1"
+  local token_arg="" out line
+  ADMIN_STATUS="" ADMIN_USERNAME="" ADMIN_PASSWORD="" ADMIN_TOKEN="" ADMIN_USERS=""
+  [ "$_L8B_CREATE_ADMIN_TOKEN" = 1 ] && token_arg="--token"
+
+  info "Creating admin account..."
+  if ! out=$(cd "$install_dir" && docker compose exec -T orchestrator /app/litebin-orchestrator create-admin $token_arg 2>&1); then
+    error "LiteBin is running, but the admin account was not created:"
+    echo "$out" | tail -4 >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      status=*)   ADMIN_STATUS="${line#status=}" ;;
+      username=*) ADMIN_USERNAME="${line#username=}" ;;
+      password=*) ADMIN_PASSWORD="${line#password=}" ;;
+      token=*)    ADMIN_TOKEN="${line#token=}" ;;
+      users=*)    ADMIN_USERS="${line#users=}" ;;
+    esac
+  done <<< "$out"
+  case "$ADMIN_STATUS" in
+    created) [ -n "$ADMIN_USERNAME" ] && [ -n "$ADMIN_PASSWORD" ] && return 0 ;;
+    exists)  return 0 ;;
+  esac
+  error "LiteBin is running, but create-admin returned an unexpected response:"
+  echo "$out" | tail -4 >&2
+  return 1
+}
+
+# Credentials block for --create-admin, or the reason nothing was created.
+print_admin_credentials() {
+  local dashboard_url="$1"
+  echo ""
+  if [ "$ADMIN_STATUS" != created ]; then
+    warn "Admin account not created — this server already has ${ADMIN_USERS:-some} user(s)."
+    echo "  Manage accounts and access tokens in the dashboard: ${dashboard_url}"
+    return 0
+  fi
+  echo -e "  ${GREEN}${BOLD}Admin account created${NC} — save these now; they are shown once."
+  echo ""
+  echo "    Username:  ${ADMIN_USERNAME}"
+  echo "    Password:  ${ADMIN_PASSWORD}"
+  if [ -n "$ADMIN_TOKEN" ]; then
+    echo "    Token:     ${ADMIN_TOKEN}"
+    echo -e "    ${DIM}(scope: admin — revoke it any time in Dashboard → Settings → Access Tokens)${NC}"
+  fi
+}
+
 # -- Master Install ----------------------------------------------------------
 install_master() {
+  parse_master_flags "$@"
+
   local platform arch
 
   platform=$(detect_platform)
@@ -994,6 +1086,15 @@ install_master() {
   # Check for existing installation → redirect to update
   if [ -f "${install_dir}/docker-compose.yml" ]; then
     if docker compose -f "${install_dir}/docker-compose.yml" ps --format '{{.Names}}' 2>/dev/null | grep -q "litebin"; then
+      # Admin flags only bootstrap a fresh server; don't drop an unattended run into the update prompts.
+      if [ "$_L8B_CREATE_ADMIN" = 1 ]; then
+        echo ""
+        warn "Admin account not created — LiteBin is already installed at ${install_dir}."
+        echo "  Manage accounts and access tokens in the dashboard."
+        echo ""
+        info "Nothing to do. To update instead:  curl -fsSL ${L8B_IN} | bash -s update"
+        exit 0
+      fi
       update_master
       exit $?
     fi
@@ -1047,7 +1148,30 @@ install_master() {
 
   local tryout=0
   local domain_default="localhost"
-  if is_linux; then
+  if [ "$_L8B_HEADLESS" = 1 ]; then
+    # --domain > L8B_INPUT_DOMAIN preset > sslip tryout (Linux) / localhost.
+    if [ -n "$_L8B_DOMAIN_FLAG" ]; then
+      DOMAIN="$_L8B_DOMAIN_FLAG"
+      info "Domain: ${DOMAIN} (--domain)"
+    elif [ -n "${L8B_INPUT_DOMAIN:-}" ]; then
+      DOMAIN="$L8B_INPUT_DOMAIN"
+      info "Domain: ${DOMAIN} (L8B_INPUT_DOMAIN)"
+    elif ! is_linux; then
+      DOMAIN="$domain_default"
+      info "Domain: ${DOMAIN} (default)"
+    elif [ -z "$PUBLIC_IP" ]; then
+      die "Could not detect a public IP for the sslip tryout domain. Set up a domain and pass it: --domain <domain>"
+    else
+      # sslip.io uses dashed IPs for hostnames (1-2-3-4.sslip.io)
+      DOMAIN="${PUBLIC_IP//./-}.sslip.io"
+      tryout=1
+      echo ""
+      echo -e "  ${YELLOW}Tryout mode:${NC} DOMAIN=${DOMAIN}"
+      echo "  Full LiteBin features work. Let's Encrypt may fail on shared sslip DNS."
+      echo "  Change to a real domain later in Dashboard → Settings, or pass --domain <domain>."
+      echo ""
+    fi
+  elif is_linux; then
     domain_default=""
     echo "  Do you have a domain or subdomain ready for LiteBin?"
     echo "    Yes — use your own domain (recommended for production)"
@@ -1089,18 +1213,27 @@ install_master() {
 
   local routing_mode="master_proxy"
   if [ "$tryout" -eq 0 ] && [ "$DOMAIN" != "localhost" ]; then
-    echo ""
-    echo "  Routing mode:"
-    echo "    1) master_proxy  (default — all traffic through this server)"
-    echo "    2) cloudflare_dns (each app gets its own DNS record via Cloudflare)"
-    echo ""
-    local mode_choice
-    echo -ne "${CYAN}Choose routing mode [1]: ${NC}"
-    _tty_read mode_choice
-    case "${mode_choice:-1}" in
-      2) routing_mode="cloudflare_dns" ;;
-      *) routing_mode="master_proxy" ;;
-    esac
+    if [ "$_L8B_HEADLESS" = 1 ]; then
+      routing_mode="${L8B_INPUT_ROUTING_MODE:-$routing_mode}"
+      case "$routing_mode" in
+        master_proxy|cloudflare_dns) ;;
+        *) die "L8B_INPUT_ROUTING_MODE must be master_proxy or cloudflare_dns (got: $routing_mode)" ;;
+      esac
+      info "Routing mode: ${routing_mode}"
+    else
+      echo ""
+      echo "  Routing mode:"
+      echo "    1) master_proxy  (default — all traffic through this server)"
+      echo "    2) cloudflare_dns (each app gets its own DNS record via Cloudflare)"
+      echo ""
+      local mode_choice
+      echo -ne "${CYAN}Choose routing mode [1]: ${NC}"
+      _tty_read mode_choice
+      case "${mode_choice:-1}" in
+        2) routing_mode="cloudflare_dns" ;;
+        *) routing_mode="master_proxy" ;;
+      esac
+    fi
   elif [ "$tryout" -eq 1 ]; then
     echo "  Routing mode: master_proxy (required for tryout / sslip)"
   fi
@@ -1188,6 +1321,16 @@ EOF
     dashboard_url="https://${DASHBOARD_SUBDOMAIN}.${DOMAIN}"
   fi
 
+  # Save installed version
+  echo "$release_url" > "${install_dir}/.version"
+
+  # -- Admin account (--create-admin / --create-admin-token) ------------
+  if [ "$_L8B_CREATE_ADMIN" = 1 ] && ! load_admin_credentials "$install_dir"; then
+    echo "" >&2
+    error "Create the admin account at the dashboard instead: ${dashboard_url}"
+    exit 1
+  fi
+
   echo ""
   echo -e "${GREEN}${BOLD}  LiteBin is running!${NC}"
   echo ""
@@ -1227,17 +1370,31 @@ EOF
   fi
 
   echo "  Next steps:"
-  echo "    1. Open the dashboard and create an admin account"
-  echo "    2. Deploy apps using any of these methods:"
+  local next_step=1
+  if [ "$_L8B_CREATE_ADMIN" = 1 ]; then
+    print_admin_credentials "$dashboard_url"
+    if [ "$ADMIN_STATUS" = created ]; then
+      echo "    ${next_step}. Log in at the dashboard with the admin account above"
+    else
+      echo "    ${next_step}. Log in at the dashboard"
+    fi
+    next_step=$((next_step + 1))
+    if [ -n "$ADMIN_TOKEN" ]; then
+      echo "    ${next_step}. Connect the CLI with the token (no browser needed):"
+      echo -e "       ${CYAN}l8b config set --server ${dashboard_url} --token ${ADMIN_TOKEN}${NC}"
+      next_step=$((next_step + 1))
+    fi
+  else
+    echo "    ${next_step}. Open the dashboard and create an admin account"
+    next_step=$((next_step + 1))
+  fi
+  echo "    ${next_step}. Deploy apps using any of these methods:"
   echo "       a) GitHub Actions:  add a workflow that uses l8b-action"
   echo "       b) CLI:        curl -fsSL ${L8B_IN} | bash -s cli  then  l8b ship"
   echo "       c) Dashboard:  add from the web UI(only prebuilt images)"
   echo ""
 
   echo -e "  Manage LiteBin:  ${DIM}cd ${install_dir} && docker compose logs -f --tail 100 orchestrator${NC}"
-
-  # Save installed version
-  echo "$release_url" > "${install_dir}/.version"
 }
 
 # -- Agent Server Setup ------------------------------------------------------
@@ -2013,8 +2170,15 @@ print_usage() {
   echo "  certs     Manage mTLS certs (interactive, or use --show-bundle / --regenerate)"
   echo "  set-domain <domain|sslip>  Change the platform domain on-server (sslip auto-detects the IP)"
   echo ""
+  echo "Master flags (any of them makes the install non-interactive):"
+  echo "  --domain <domain>        Use your own domain (default: tryout with <ip>.sslip.io)"
+  echo "  --create-admin           Create the 'admin' account with a generated password, printed at the end"
+  echo "  --create-admin-token     Also create an admin-scope access token, printed at the end"
+  echo ""
   echo "Examples:"
   echo "  curl -fsSL ${L8B_IN} | bash -s master"
+  echo "  curl -fsSL ${L8B_IN} | sudo bash -s master --create-admin --create-admin-token"
+  echo "  curl -fsSL ${L8B_IN} | sudo bash -s master --domain example.com --create-admin --create-admin-token"
   echo "  curl -fsSL ${L8B_IN} | bash -s agent"
   echo "  curl -fsSL ${L8B_IN} | bash -s cli"
   echo "  curl -fsSL ${L8B_IN} | bash -s update"
@@ -2136,7 +2300,7 @@ set_domain_cmd() {
 # -- Main --------------------------------------------------------------------
 L8B_CMD="${1:-master}"
 case "${1:-}" in
-  master)  install_master ;;
+  master)  install_master "${@:2}" ;;
   agent)   install_agent "${2:-}" ;;
   cli)     install_cli ;;
   certs)   certs_cmd "${2:-}" ;;

@@ -12,6 +12,9 @@
 #   -DashboardSub <sub>      Dashboard subdomain (default: l8bin)
 #   -InstallDir <path>       Install directory (default: ~/litebin)
 #   -Clean                   Remove installed containers and files
+#   -CreateAdmin             Create the 'admin' account with a generated password, printed at the end
+#   -CreateAdminToken        Also create an admin-scope access token, printed at the end (implies -CreateAdmin)
+#   -CreateAdmin / -CreateAdminToken make the install non-interactive and only bootstrap a fresh server.
 #
 #   L8B_VERSION=v0.x.x (env var) pins the release instead of latest (any mode).
 #
@@ -31,7 +34,9 @@ param(
     [switch]$Agent,
     [switch]$Certs,
     [switch]$Update,
-    [switch]$SkipHosts
+    [switch]$SkipHosts,
+    [switch]$CreateAdmin,
+    [switch]$CreateAdminToken
 )
 
 if ($Cli) { $Component = "cli" }
@@ -39,6 +44,9 @@ elseif ($Master) { $Component = "master" }
 elseif ($Agent) { $Component = "agent" }
 elseif ($Certs) { $Component = "certs" }
 elseif ($Update) { $Component = "update" }
+
+# A token needs an owner: minting one bootstraps the admin account too.
+if ($CreateAdminToken) { $CreateAdmin = $true }
 
 $ErrorActionPreference = "Stop"
 $Repo = "mtsandeep/l8bin"
@@ -202,6 +210,40 @@ function Invoke-ComposeUp([string]$Dir) {
             exit 1
         }
     } finally { Pop-Location }
+}
+
+# Runs create-admin in the container; returns its key=value stdout, or $null on failure.
+function Invoke-CreateAdmin([string]$Dir, [bool]$WithToken) {
+    $orchArgs = @("/app/litebin-orchestrator", "create-admin")
+    if ($WithToken) { $orchArgs += "--token" }
+
+    Write-Info "Creating admin account..."
+    # stderr output would become terminating errors under "Stop" in Windows PowerShell.
+    $ErrorActionPreference = "Continue"
+    Push-Location $Dir
+    try {
+        $out = @(docker compose exec -T orchestrator @orchArgs 2>&1 | ForEach-Object { "$_" })
+        $exitCode = $LASTEXITCODE
+    } finally { Pop-Location }
+
+    $result = @{}
+    foreach ($line in $out) {
+        if ($line -match '^([a-z_]+)=(.*)$') { $result[$Matches[1]] = $Matches[2] }
+    }
+
+    $status = [string]$result["status"]
+    $complete = ($status -eq "exists") -or ($status -eq "created" -and $result["username"] -and $result["password"])
+    if ($exitCode -ne 0) {
+        Write-Err "LiteBin is running, but the admin account was not created:"
+        $out | Select-Object -Last 4 | ForEach-Object { Write-Host "  $_" }
+        return $null
+    }
+    if (-not $complete) {
+        Write-Err "LiteBin is running, but create-admin returned an unexpected response:"
+        $out | Select-Object -Last 4 | ForEach-Object { Write-Host "  $_" }
+        return $null
+    }
+    return $result
 }
 
 # -- Generated files -----------------------------------------------------------
@@ -416,6 +458,13 @@ function Install-Master {
     if ((Test-Path "$TargetDir\docker-compose.yml") -and (-not $Clean)) {
         $running = docker compose -f "$TargetDir\docker-compose.yml" ps --format "{{.Names}}" 2>$null
         if ($running) {
+            # Admin flags only bootstrap a fresh server; don't drop an unattended run into the update prompts.
+            if ($CreateAdmin) {
+                Write-Warning "Admin account not created - LiteBin is already installed at $TargetDir."
+                Write-Host "  Manage accounts and access tokens in the dashboard."
+                Write-Info "Nothing to do. To update instead:  iex `"& { `$(irm $L8B_IN/windows.ps1) } -Update`""
+                return
+            }
             Update-Master
             return
         }
@@ -542,6 +591,16 @@ ROUTING_MODE=master_proxy
     $DashboardUrl = if ($isLocal) { "http://${DashboardSub}.localhost" } else { "https://${DashboardSub}.${Domain}" }
     $LoginUrl = if ($isLocal) { "http://localhost:5080" } else { $DashboardUrl }
 
+    # -- Admin account (-CreateAdmin / -CreateAdminToken) ------------------------
+    $Admin = $null
+    if ($CreateAdmin) {
+        $Admin = Invoke-CreateAdmin $TargetDir ([bool]$CreateAdminToken)
+        if (-not $Admin) {
+            Write-Err "Create the admin account at the dashboard instead: $DashboardUrl"
+            exit 1
+        }
+    }
+
     Write-Host ""
     Write-Host "  LiteBin is running!" -ForegroundColor Green
     Write-Host ""
@@ -551,8 +610,42 @@ ROUTING_MODE=master_proxy
     }
     Write-Host ""
     Write-Host "  Next steps:"
-    Write-Host "    1. Open the dashboard and create an admin account"
-    Write-Host "    2. Login via CLI:"
+    $step = 1
+    if ($CreateAdmin) {
+        $adminStatus = [string]$Admin["status"]
+        $adminUser = [string]$Admin["username"]
+        $adminPassword = [string]$Admin["password"]
+        $adminToken = [string]$Admin["token"]
+        $adminUsers = [string]$Admin["users"]
+        Write-Host ""
+        if ($adminStatus -eq "created") {
+            Write-Host "  Admin account created - save these now; they are shown once." -ForegroundColor Green
+            Write-Host ""
+            Write-Host "    Username:  $adminUser"
+            Write-Host "    Password:  $adminPassword"
+            if ($adminToken) {
+                Write-Host "    Token:     $adminToken"
+                Write-Host "    (scope: admin - revoke it any time in Dashboard > Settings > Access Tokens)" -ForegroundColor DarkGray
+            }
+            Write-Host ""
+            Write-Host "    $step. Log in at the dashboard with the admin account above"
+        } else {
+            Write-Warning "Admin account not created - this server already has $adminUsers user(s)."
+            Write-Host "  Manage accounts and access tokens in the dashboard: $DashboardUrl"
+            Write-Host ""
+            Write-Host "    $step. Log in at the dashboard"
+        }
+        $step++
+        if ($adminToken) {
+            Write-Host "    $step. Connect the CLI with the token (no browser needed):"
+            Write-Host "       l8b config set --server $LoginUrl --token $adminToken" -ForegroundColor Cyan
+            $step++
+        }
+    } else {
+        Write-Host "    $step. Open the dashboard and create an admin account"
+        $step++
+    }
+    Write-Host "    $step. Login via CLI:"
     Write-Host "       l8b login --server $LoginUrl" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "  Manage: cd $TargetDir && docker compose logs -f --tail 100 orchestrator" -ForegroundColor DarkGray
@@ -561,6 +654,10 @@ ROUTING_MODE=master_proxy
 
 # -- Master Update -------------------------------------------------------------
 function Update-Master {
+    if ($CreateAdmin) {
+        Write-Warning "Admin account not created - LiteBin is already installed here. Manage accounts and access tokens in the dashboard."
+    }
+
     $TargetDir = if ($InstallDir) { $InstallDir } else { Join-Path $env:USERPROFILE "litebin" }
     if (-not (Test-Path "$TargetDir\docker-compose.yml")) {
         Write-Err "No LiteBin master installation found in $TargetDir. Run the installer without -Update to install first."
@@ -807,9 +904,13 @@ if ($PSBoundParameters.Count -eq 0) {
 
 # -- Interactive: domain (only for master install, if -Domain not explicit) ----
 if ($Component -eq "master" -and -not $DomainWasExplicit) {
-    $choice = Read-Host "  Domain name (e.g. example.com) [localhost]"
-    if ($choice -and $choice.Trim()) { $Domain = $choice.Trim() }
-    Write-Host ""
+    if ($CreateAdmin) {
+        Write-Info "Domain: $Domain (default, non-interactive)"
+    } else {
+        $choice = Read-Host "  Domain name (e.g. example.com) [localhost]"
+        if ($choice -and $choice.Trim()) { $Domain = $choice.Trim() }
+        Write-Host ""
+    }
 }
 $isLocal = $Domain -eq "localhost"
 

@@ -129,7 +129,7 @@ impl AuthUser for User {
     }
 }
 
-fn generate_id() -> String {
+pub(crate) fn generate_id() -> String {
     let mut rng = rand::rng();
     let bytes: [u8; 16] = rng.random();
     hex::encode(bytes)

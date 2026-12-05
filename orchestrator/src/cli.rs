@@ -8,6 +8,7 @@
 use std::io::{self, Write};
 
 use bcrypt::{DEFAULT_COST, hash};
+use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::db;
@@ -84,6 +85,122 @@ pub async fn reset_password() -> anyhow::Result<()> {
     println!("Password for {:?} has been reset.", username);
     println!("Existing sessions for this user are now invalid and must log in again.");
     Ok(())
+}
+
+/// `create-admin` subcommand: the initial admin account without the dashboard —
+/// username `admin` with a generated password, plus a global admin-scope token with `--token`.
+/// Prints `key=value` lines on stdout for the installer to parse. Like `/auth/register`,
+/// it only acts while the `users` table is empty; otherwise it reports `status=exists`.
+///
+/// ```text
+/// docker exec litebin-orchestrator /app/litebin-orchestrator create-admin [--token]
+/// ```
+pub async fn create_admin(with_token: bool) -> anyhow::Result<()> {
+    let config = Config::from_env()?;
+    let db = db::init_pool(&config.database_url).await?;
+
+    match bootstrap_admin(&db, with_token).await? {
+        AdminBootstrap::Created(created) => {
+            println!("status=created");
+            println!("username={}", created.username);
+            println!("password={}", created.password);
+            if let Some(token) = &created.token {
+                println!("token={token}");
+            }
+            eprintln!();
+            eprintln!("Save these now — only hashes are stored and they cannot be shown again.");
+            if created.token.is_some() {
+                eprintln!("Use the token from the CLI:  l8b config set --server <url> --token <token>");
+            }
+        }
+        AdminBootstrap::Exists { user_count } => {
+            println!("status=exists");
+            println!("users={user_count}");
+            eprintln!();
+            eprintln!("{user_count} user(s) already exist — nothing was created.");
+            eprintln!("Manage accounts and access tokens in the dashboard.");
+        }
+    }
+    Ok(())
+}
+
+/// Plaintext credentials of a freshly created admin account.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CreatedAdmin {
+    pub username: String,
+    pub password: String,
+    /// Global admin-scope token, plaintext; `None` unless requested.
+    pub token: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AdminBootstrap {
+    Created(CreatedAdmin),
+    /// Users already exist; nothing was created.
+    Exists {
+        user_count: i64,
+    },
+}
+
+pub async fn bootstrap_admin(db: &sqlx::SqlitePool, with_token: bool) -> anyhow::Result<AdminBootstrap> {
+    // Alphanumeric only so it pastes unquoted; 24 chars ≈ 143 bits of entropy.
+    const PASSWORD_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const PASSWORD_LEN: usize = 24;
+    const ADMIN_USERNAME: &str = "admin";
+    const TOKEN_NAME: &str = "installer";
+
+    let password: String =
+        (0..PASSWORD_LEN).map(|_| PASSWORD_ALPHABET[rand::random_range(0..PASSWORD_ALPHABET.len())] as char).collect();
+    let password_hash = hash(password.as_bytes(), DEFAULT_COST)?;
+
+    // One transaction: a failed token insert must not leave an admin whose password was never printed.
+    let mut tx = db.begin().await?;
+
+    // NOT EXISTS keeps the empty-users check atomic with the insert.
+    let user_id: Option<String> = sqlx::query_scalar(
+        r#"
+        INSERT INTO users (id, username, password_hash, email, is_admin, created_at, updated_at)
+        SELECT ?, ?, ?, NULL, 1, ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM users)
+        RETURNING id
+        "#,
+    )
+    .bind(crate::auth::backend::generate_id())
+    .bind(ADMIN_USERNAME)
+    .bind(&password_hash)
+    .bind(chrono::Utc::now().timestamp())
+    .bind(chrono::Utc::now().timestamp())
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(user_id) = user_id else {
+        tx.rollback().await?;
+        let user_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users").fetch_one(db).await?;
+        return Ok(AdminBootstrap::Exists { user_count });
+    };
+
+    // Same shape as POST /deploy-tokens: 32 random bytes as hex, stored as a SHA-256 hash.
+    let token = if with_token {
+        let token_bytes: [u8; 32] = rand::random();
+        let token = hex::encode(token_bytes);
+        sqlx::query(
+            "INSERT INTO deploy_tokens (id, user_id, project_id, token_hash, name, created_at, expires_at, scope) VALUES (?, ?, NULL, ?, ?, ?, NULL, 'admin')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&user_id)
+        .bind(hex::encode(Sha256::digest(token.as_bytes())))
+        .bind(TOKEN_NAME)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(&mut *tx)
+        .await?;
+        Some(token)
+    } else {
+        None
+    };
+
+    tx.commit().await?;
+
+    Ok(AdminBootstrap::Created(CreatedAdmin { username: ADMIN_USERNAME.to_string(), password, token }))
 }
 
 /// `set-domain <domain>` subcommand.

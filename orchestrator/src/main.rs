@@ -107,6 +107,19 @@ async fn main() -> anyhow::Result<()> {
     let first_arg = std::env::args().nth(1);
     match first_arg.as_deref() {
         Some("reset-password") => return cli::reset_password().await,
+        Some("create-admin") => {
+            let mut with_token = false;
+            for arg in std::env::args().skip(2) {
+                match arg.as_str() {
+                    "--token" => with_token = true,
+                    _ => {
+                        eprintln!("usage: litebin-orchestrator create-admin [--token]");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            return cli::create_admin(with_token).await;
+        }
         Some("set-domain") => {
             let domain = std::env::args().nth(2);
             match domain {
@@ -131,7 +144,7 @@ async fn main() -> anyhow::Result<()> {
         Some("dns") => return litebin_common::dns_server::run().await,
         Some(other) if !other.starts_with('-') => {
             eprintln!("unknown subcommand: {other}");
-            eprintln!("available subcommands: reset-password, set-domain, set-dashboard-subdomain, dns");
+            eprintln!("available subcommands: reset-password, create-admin, set-domain, set-dashboard-subdomain, dns");
             eprintln!("run with no arguments to start the orchestrator server");
             std::process::exit(2);
         }

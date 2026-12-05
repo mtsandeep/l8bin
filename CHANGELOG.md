@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Headless install** — `master --create-admin` creates the `admin` account with a generated password, and `--create-admin-token` also mints an `admin`-scope token; both are printed at the end and the install runs without prompts (Windows: `-CreateAdmin` / `-CreateAdminToken`). Backed by a new out-of-band `litebin-orchestrator create-admin [--token]` subcommand.
+
 ## [0.4.36] - 2026-11-30
 
 ### Changed

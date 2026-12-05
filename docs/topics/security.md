@@ -47,6 +47,12 @@ The command prompts for a username and a new password (hidden input), then write
 
 This matches the model used by other self-hosted tools (out-of-band CLI for password recovery).
 
+### Headless admin bootstrap
+
+`litebin-orchestrator create-admin [--token]` creates the initial admin account without opening the dashboard: username `admin` with a generated 24-character password, and with `--token` a global, non-expiring access token at `admin` scope. The plaintext values are printed once as `key=value` lines on stdout (human notes go to stderr); only a bcrypt hash and a SHA-256 token hash are stored. The installer wraps it: `curl -fsSL https://l8b.in | sudo bash -s master --create-admin --create-admin-token` (Windows: `-CreateAdmin -CreateAdminToken`).
+
+Same trust model as `reset-password` — argv-only, no route, requires `docker exec` on the box — plus the same rule as `/auth/register`: the `users` table must be empty. On a server that already has any user it reports `status=exists` and creates nothing, so a re-run can never add a second admin.
+
 ### Domain-expiry recovery
 
 The same out-of-band mechanism recovers the platform domain when it expires and the dashboard becomes unreachable: `litebin-orchestrator set-domain <domain>` persists a new domain into the settings DB (re-registering online agents best-effort) and a restart rebuilds all routing from it. The installer wraps it: `curl -fsSL https://l8b.in | sudo bash -s set-domain <new-domain>`. With the API still reachable, `l8b platform domain set <domain>` (admin scope) runs the full dashboard-equivalent job instead. Same trust model as `reset-password` — argv-only, no route, requires `docker exec` on the box.

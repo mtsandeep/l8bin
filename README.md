@@ -72,6 +72,15 @@ curl -fsSL https://l8b.in/v0.4.30-beta.1 | bash -s master
 
 Run the master on a Linux VPS as root — the installer sets up Docker if it's missing. The guided walkthrough (prompts, DNS, admin account, first deploy) lives at **[l8bin.com/quickstart](https://l8bin.com/quickstart)**.
 
+**No browser handy?** Add `--create-admin` to create the `admin` account with a generated password at the end of the install, and `--create-admin-token` to also mint an admin-scope access token — both are printed once, and the output ends with a ready-to-run `l8b config set` line. These flags make the install non-interactive (the domain defaults to an `<ip>.sslip.io` tryout unless you pass `--domain`):
+
+```bash
+curl -fsSL https://l8b.in | sudo bash -s master --create-admin --create-admin-token
+curl -fsSL https://l8b.in | sudo bash -s master --domain example.com --create-admin --create-admin-token
+```
+
+Without these flags the installer is unchanged: the first admin account is created in the dashboard.
+
 ## Deploying Apps
 
 - **CLI** — `l8b ship` builds on your machine and streams the image to the server. No registry needed; Dockerfile optional (Railpack auto-detects). ([CLI reference](docs/reference/cli.md))
@@ -154,6 +163,9 @@ On Windows with Docker Desktop, the installer script runs the full stack locally
 
 ```powershell
 iex (irm https://l8b.in/windows.ps1)   # add -Clean to tear it down
+
+# Non-interactive, with an admin account + admin token printed at the end
+iex "& { $(irm https://l8b.in/windows.ps1) } -CreateAdmin -CreateAdminToken"
 ```
 
 Caddy generates a self-signed cert for `*.localhost` — expect a browser warning.
