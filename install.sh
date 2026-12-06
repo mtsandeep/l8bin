@@ -983,7 +983,7 @@ _L8B_AUTO_DOMAIN=0
 _L8B_CREATE_ADMIN=0
 _L8B_ADMIN_SKIPPED=0
 ADMIN_STATUS="" ADMIN_USERNAME="" ADMIN_PASSWORD="" ADMIN_USERS=""
-SETUP_CODE=""
+SETUP_STATUS="" SETUP_CODE="" SETUP_ERROR=""
 
 parse_master_flags() {
   while [ $# -gt 0 ]; do
@@ -1042,24 +1042,49 @@ load_admin_credentials() {
   return 1
 }
 
-# Runs setup-code in the container; fills SETUP_CODE, empty when an admin exists.
-# Fails when the server gave no usable answer (a version from before the subcommand).
+# Asks setup-code in the container, retrying while the orchestrator settles after its start.
+# Fills SETUP_STATUS (issued | exists | error), SETUP_CODE and SETUP_ERROR.
 load_setup_code() {
-  local install_dir="$1"
-  local out line status=""
-  SETUP_CODE=""
-  out=$(cd "$install_dir" && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code 2>/dev/null) || return 1
-  while IFS= read -r line; do
-    case "$line" in
-      status=*)     status="${line#status=}" ;;
-      setup_code=*) SETUP_CODE="${line#setup_code=}" ;;
-    esac
-  done <<< "$out"
-  [ "$status" = exists ] || [ -n "$SETUP_CODE" ]
+  local install_dir="$1" out rc line attempt
+  SETUP_STATUS="error" SETUP_CODE="" SETUP_ERROR=""
+  for attempt in 1 2 3 4 5 6 7 8; do
+    rc=0
+    out=$(cd "$install_dir" && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code 2>&1) || rc=$?
+    SETUP_STATUS="error" SETUP_CODE=""
+    while IFS= read -r line; do
+      case "$line" in
+        status=*)     SETUP_STATUS="${line#status=}" ;;
+        setup_code=*) SETUP_CODE="${line#setup_code=}" ;;
+      esac
+    done <<< "$out"
+    if [ "$rc" -eq 0 ]; then
+      [ "$SETUP_STATUS" = exists ] && return 0
+      [ "$SETUP_STATUS" = issued ] && [ -n "$SETUP_CODE" ] && return 0
+    fi
+    # Anything that is not key=value is the server's reason: keep its last lines for the error.
+    SETUP_ERROR="$(printf '%s\n' "$out" | grep -v -E '^[a-z_]+=' | sed 's/^[[:space:]]*//' | grep -v '^$' | tail -2 | tr '\n' ' ' || true)"
+    SETUP_ERROR="${SETUP_ERROR% }"
+    SETUP_STATUS="error"
+    [ "$attempt" -lt 8 ] && sleep 3
+  done
+  return 1
+}
+
+# A horizontal rule in the closing summary: rule <character> <colour>.
+rule() {
+  echo -e "$2  $(printf '%*s' 60 '' | tr ' ' "$1")${NC}"
+}
+
+# The green block that holds the one thing to do next, two blank lines clear of the rest.
+print_next_step() {
+  echo ""
+  rule '=' "$GREEN"
+  echo -e "${GREEN}${BOLD}  Next step: $1${NC}"
+  rule '=' "$GREEN"
+  echo ""
 }
 
 print_admin_credentials() {
-  echo ""
   echo -e "  ${GREEN}${BOLD}Admin account created${NC} — save these now; they are shown once."
   echo ""
   echo "    Username:  ${ADMIN_USERNAME}"
@@ -1108,8 +1133,6 @@ install_master() {
       if [ "$_L8B_HEADLESS" = 1 ]; then
         echo ""
         warn "LiteBin is already installed at ${install_dir} — nothing to do."
-        echo "  No admin account yet? Print a setup code to enter at the dashboard:"
-        echo "    cd ${install_dir} && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code"
         echo ""
         info "To update instead:  curl -fsSL ${L8B_IN} | bash -s update"
         exit 0
@@ -1339,42 +1362,37 @@ EOF
   echo "$release_url" > "${install_dir}/.version"
 
   echo ""
+  rule '-' "$DIM"
   echo -e "${GREEN}${BOLD}  LiteBin is running!${NC}"
-  echo ""
-  echo -e "  Dashboard:  ${CYAN}${dashboard_url}${NC}"
-  echo -e "  API:        ${CYAN}${dashboard_url}${NC} (proxied via Caddy)"
-  echo ""
+  rule '-' "$DIM"
+  echo -e "    Dashboard:  ${CYAN}${dashboard_url}${NC}"
+  echo -e "    API:        ${CYAN}${dashboard_url}${NC} (proxied via Caddy)"
 
   if [ "$DOMAIN" != "localhost" ]; then
     local ip_display="${PUBLIC_IP:-<your server IP>}"
+    echo ""
     if echo "$DOMAIN" | grep -Eq '\.(sslip\.io|nip\.io)$'; then
-      echo -e "  ${YELLOW}Tryout DNS:${NC} no manual DNS needed for ${DOMAIN}."
-      echo "  TLS (Let's Encrypt) may fail on shared sslip/nip hosts — HTTP may still work."
-      echo "  When ready for production, set a real domain in Dashboard → Settings."
-      echo ""
+      echo -e "    ${YELLOW}Tryout DNS:${NC} no manual DNS needed for ${DOMAIN}."
+      echo "    TLS (Let's Encrypt) may fail on shared sslip/nip hosts — HTTP may still work."
+      echo "    When ready for production, set a real domain in Dashboard → Settings."
     else
-      echo "  DNS setup required:"
+      echo "    DNS setup required:"
       if [ "$routing_mode" = "cloudflare_dns" ]; then
         echo -e "    You chose ${BOLD}cloudflare_dns${NC} mode."
-        echo ""
         echo "    DNS records for dashboard and poke have been added automatically."
         echo "    Please verify in your Cloudflare dashboard that these A records exist:"
-        echo ""
         echo -e "      ${YELLOW}A${NC}  ${DASHBOARD_SUBDOMAIN}.${DOMAIN}  →  ${ip_display}"
         echo -e "      ${YELLOW}A${NC}  ${POKE_SUBDOMAIN}.${DOMAIN}  →  ${ip_display}"
-        echo ""
         echo "    All app subdomains are managed automatically via the Cloudflare API."
       else
-        echo "    You chose ${BOLD}master_proxy${NC} mode. Create this DNS record (DNS-only, grey cloud):"
-        echo ""
+        echo -e "    You chose ${BOLD}master_proxy${NC} mode. Create this DNS record (DNS-only, grey cloud):"
         echo -e "      ${YELLOW}*${NC}  .${DOMAIN}  →  ${ip_display}"
-        echo ""
         echo "    This wildcard record routes all subdomains (*.${DOMAIN}) to this server."
         echo "    Specific records (e.g. mail.${DOMAIN}) override the wildcard and can point elsewhere."
       fi
-      echo ""
     fi
   fi
+  rule '-' "$DIM"
 
   # -- Admin account ------------------------------------------------------
   if [ "$_L8B_CREATE_ADMIN" = 1 ]; then
@@ -1393,43 +1411,45 @@ EOF
     fi
   fi
 
-  echo "  Next steps:"
-  local next_step=1
+  # -- Next step ---------------------------------------------------------
+  echo ""
   case "$ADMIN_STATUS" in
     created)
       print_admin_credentials
-      echo "    ${next_step}. Log in at the dashboard with the admin account above"
-      next_step=$((next_step + 1))
+      echo ""
+      print_next_step "log in at the dashboard with the admin account above"
       ;;
     exists)
-      echo ""
-      warn "Admin account not created — this server already has ${ADMIN_USERS:-some} user(s)."
-      echo "    ${next_step}. Log in at the dashboard"
-      next_step=$((next_step + 1))
+      print_next_step "an admin account already exists — log in at the dashboard with it"
       ;;
     *)
-      if load_setup_code "$install_dir"; then
-        if [ -n "$SETUP_CODE" ]; then
-          echo "    ${next_step}. Create your admin account — open this one-time link:"
-          echo -e "       ${CYAN}${dashboard_url}/?setup_code=${SETUP_CODE}${NC}"
-          if [ "$_L8B_ADMIN_SKIPPED" = 1 ]; then
-            echo -e "       ${DIM}(--create-admin was skipped: it prints a password, so it only runs on a terminal)${NC}"
-          fi
-        else
-          echo "    ${next_step}. Log in at the dashboard"
-        fi
+      load_setup_code "$install_dir" \
+        || die "LiteBin is running, but the installer could not get a setup code${SETUP_ERROR:+ ($SETUP_ERROR)}. Check: cd ${install_dir} && docker compose logs orchestrator"
+      if [ "$SETUP_STATUS" = exists ]; then
+        print_next_step "an admin account already exists — log in at the dashboard with it"
       else
-        echo "    ${next_step}. Open the dashboard and create an admin account."
-        echo "       It asks for a setup code; print one with:"
-        echo -e "       ${DIM}cd ${install_dir} && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code${NC}"
+        echo ""
+        rule '=' "$GREEN"
+        echo -e "${GREEN}${BOLD}  Next step: create your admin account — open this one-time link${NC}"
+        echo ""
+        echo -e "    ${CYAN}${dashboard_url}/?setup_code=${SETUP_CODE}${NC}"
+        if [ "$_L8B_ADMIN_SKIPPED" = 1 ]; then
+          echo ""
+          echo -e "    ${DIM}(--create-admin was skipped: it prints a password, so it only runs on a terminal)${NC}"
+        fi
+        rule '=' "$GREEN"
+        echo ""
       fi
-      next_step=$((next_step + 1))
       ;;
   esac
-  echo "    ${next_step}. Deploy apps using any of these methods:"
-  echo "       a) GitHub Actions:  add a workflow that uses l8b-action"
-  echo "       b) CLI:        curl -fsSL ${L8B_IN} | bash -s cli  then  l8b ship"
-  echo "       c) Dashboard:  add from the web UI(only prebuilt images)"
+
+  echo ""
+  echo "  Then deploy apps with any of these:"
+  echo "       GitHub Actions:  add a workflow that uses l8b-action"
+  echo "       CLI:             curl -fsSL ${L8B_IN} | bash -s cli  then  l8b ship"
+  echo "       Dashboard:       add from the web UI (only prebuilt images)"
+  echo ""
+  echo "  Docs:  https://l8bin.com/docs"
   echo ""
 
   echo -e "  Manage LiteBin:  ${DIM}cd ${install_dir} && docker compose logs -f --tail 100 orchestrator${NC}"

@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Installer on an existing install** — a run with master flags now stops with "already installed" instead of entering the update flow.
+- **Installer's closing step** — prints the setup link, says when an admin account already exists (log in with it), or fails with the real error instead of telling the user to run `setup-code` by hand. That call is retried while the orchestrator starts, and the closing output is styled to make the next step stand out.
 
 ### Fixed
 

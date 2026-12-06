@@ -246,25 +246,47 @@ function Invoke-CreateAdmin([string]$Dir) {
     return $result
 }
 
-# Runs setup-code in the container: the code, "" when an admin exists, or $null when the server gave no usable answer.
+# Asks setup-code in the container, retrying while the orchestrator settles after its start.
+# Returns @{ Status = issued | exists | error; Code; Error }.
 function Invoke-SetupCode([string]$Dir) {
     # Same as Invoke-CreateAdmin: "Stop" would turn stderr into terminating errors.
     $ErrorActionPreference = "Continue"
-    Push-Location $Dir
-    try {
-        $out = @(docker compose exec -T orchestrator /app/litebin-orchestrator setup-code 2>$null | ForEach-Object { "$_" })
-        $exitCode = $LASTEXITCODE
-    } finally { Pop-Location }
+    for ($attempt = 1; $attempt -le 8; $attempt++) {
+        Push-Location $Dir
+        try {
+            $out = @(docker compose exec -T orchestrator /app/litebin-orchestrator setup-code 2>&1 | ForEach-Object { "$_" })
+            $exitCode = $LASTEXITCODE
+        } finally { Pop-Location }
 
-    $result = @{}
-    foreach ($line in $out) {
-        if ($line -match '^([a-z_]+)=(.*)$') { $result[$Matches[1]] = $Matches[2] }
+        $result = @{ Status = "error"; Code = ""; Error = "" }
+        foreach ($line in $out) {
+            if ($line -match '^status=(.*)$') { $result.Status = $Matches[1] }
+            elseif ($line -match '^setup_code=(.*)$') { $result.Code = $Matches[1] }
+        }
+        if ($exitCode -eq 0) {
+            if ($result.Status -eq "exists" -or ($result.Status -eq "issued" -and $result.Code)) { return $result }
+        }
+        # Anything that is not key=value is the server's reason: keep its last lines for the error.
+        $notes = @($out | Where-Object { $_ -notmatch '^([a-z_]+)=' -and $_.Trim() } | Select-Object -Last 2)
+        $result.Status = "error"
+        $result.Error = ($notes -join " ")
+        if ($attempt -lt 8) { Start-Sleep -Seconds 3 }
     }
-    if ($exitCode -ne 0) { return $null }
-    if ([string]$result["status"] -eq "exists") { return "" }
-    $code = [string]$result["setup_code"]
-    if ($code) { return $code }
-    return $null
+    return $result
+}
+
+# A horizontal rule in the closing summary: Write-Rule <character> <colour>.
+function Write-Rule([string]$Char, [string]$Color) {
+    Write-Host ("  " + ($Char * 60)) -ForegroundColor $Color
+}
+
+# The green block that holds the one thing to do next, two blank lines clear of the rest.
+function Write-NextStep([string]$Text) {
+    Write-Host ""
+    Write-Rule "=" Green
+    Write-Host "  Next step: $Text" -ForegroundColor Green
+    Write-Rule "=" Green
+    Write-Host ""
 }
 
 # -- Generated files -----------------------------------------------------------
@@ -613,12 +635,16 @@ ROUTING_MODE=master_proxy
     $LoginUrl = if ($isLocal) { "http://localhost:5080" } else { $DashboardUrl }
 
     Write-Host ""
+    Write-Rule "-" DarkGray
     Write-Host "  LiteBin is running!" -ForegroundColor Green
-    Write-Host ""
-    Write-Host "  Dashboard:  $DashboardUrl" -ForegroundColor Cyan
+    Write-Rule "-" DarkGray
+    Write-Host "    Dashboard:  $DashboardUrl" -ForegroundColor Cyan
     if ($isLocal) {
-        Write-Host "  API (direct fallback): http://localhost:5080" -ForegroundColor DarkGray
+        Write-Host "    API (direct fallback): http://localhost:5080" -ForegroundColor DarkGray
+    } else {
+        Write-Host "    API:        $DashboardUrl (proxied via Caddy)" -ForegroundColor Cyan
     }
+    Write-Rule "-" DarkGray
 
     # -- Admin account ----------------------------------------------------------
     $Admin = $null
@@ -642,45 +668,53 @@ ROUTING_MODE=master_proxy
         }
     }
 
+    # -- Next step --------------------------------------------------------------
     Write-Host ""
-    Write-Host "  Next steps:"
-    $step = 1
     $adminStatus = if ($Admin) { [string]$Admin["status"] } else { "" }
     if ($adminStatus -eq "created") {
         $adminUser = [string]$Admin["username"]
         $adminPassword = [string]$Admin["password"]
-        Write-Host ""
         Write-Host "  Admin account created - save these now; they are shown once." -ForegroundColor Green
         Write-Host ""
         Write-Host "    Username:  $adminUser"
         Write-Host "    Password:  $adminPassword"
         Write-Host ""
-        Write-Host "    $step. Log in at the dashboard with the admin account above"
-        $step++
+        Write-NextStep "log in at the dashboard with the admin account above"
     } elseif ($Admin) {
-        $adminUsers = [string]$Admin["users"]
-        Write-Warning "Admin account not created - this server already has $adminUsers user(s)."
-        Write-Host "    $step. Log in at the dashboard"
-        $step++
+        Write-NextStep "an admin account already exists - log in at the dashboard with it"
     } else {
-        $setupCode = Invoke-SetupCode $TargetDir
-        if ($setupCode) {
-            Write-Host "    $step. Create your admin account - open this one-time link:"
-            Write-Host "       $DashboardUrl/?setup_code=$setupCode" -ForegroundColor Cyan
-            if ($adminSkipped) {
-                Write-Host "       (-CreateAdmin was skipped: it prints a password, so it only runs on a console)" -ForegroundColor DarkGray
-            }
-        } elseif ($null -ne $setupCode) {
-            Write-Host "    $step. Log in at the dashboard"
-        } else {
-            Write-Host "    $step. Open the dashboard and create an admin account."
-            Write-Host "       It asks for a setup code; print one with:"
-            Write-Host "       cd $TargetDir && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code" -ForegroundColor DarkGray
+        $setup = Invoke-SetupCode $TargetDir
+        if ($setup.Status -eq "error") {
+            $detail = [string]$setup.Error
+            if ($detail) { $detail = " ($detail)" }
+            Write-Err "LiteBin is running, but the installer could not get a setup code$detail. Check: cd $TargetDir && docker compose logs orchestrator"
+            exit 1
         }
-        $step++
+        if ($setup.Status -eq "exists") {
+            Write-NextStep "an admin account already exists - log in at the dashboard with it"
+            } else {
+                Write-Host ""
+                Write-Rule "=" Green
+                Write-Host "  Next step: create your admin account - open this one-time link" -ForegroundColor Green
+                Write-Host ""
+                Write-Host "    $DashboardUrl/?setup_code=$($setup.Code)" -ForegroundColor Cyan
+                if ($adminSkipped) {
+                    Write-Host ""
+                    Write-Host "    (-CreateAdmin was skipped: it prints a password, so it only runs on a console)" -ForegroundColor DarkGray
+                }
+                Write-Rule "=" Green
+                Write-Host ""
+            }
     }
-    Write-Host "    $step. Login via CLI:"
-    Write-Host "       l8b login --server $LoginUrl" -ForegroundColor Cyan
+
+    Write-Host ""
+    Write-Host "  Then deploy apps with any of these:"
+    Write-Host "       GitHub Actions:  add a workflow that uses l8b-action"
+    Write-Host '       CLI:             iex "& { $(irm https://l8b.in/windows.ps1) } -Cli"  then  l8b ship'
+    Write-Host "       Dashboard:       add from the web UI (only prebuilt images)"
+    Write-Host "       CLI login:       l8b login --server $LoginUrl"
+    Write-Host ""
+    Write-Host "  Docs:  https://l8bin.com/docs"
     Write-Host ""
     Write-Host "  Manage: cd $TargetDir && docker compose logs -f --tail 100 orchestrator" -ForegroundColor DarkGray
     Write-Host ""
