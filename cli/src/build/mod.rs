@@ -12,6 +12,13 @@ pub use context::cleanup_build_artifacts;
 pub(crate) use context::gitignored_dirs;
 pub use detect::{ProjectInfo, detect_project};
 
+/// Docker bind-mount source for `project_dir`: absolute, forward slashes —
+/// a relative `-v` source parses as a named volume, blanking the build context.
+pub(crate) fn docker_host_path(dir: &Path) -> String {
+    let abs = dunce::canonicalize(dir).or_else(|_| std::path::absolute(dir)).unwrap_or_else(|_| dir.to_path_buf());
+    abs.to_string_lossy().replace('\\', "/")
+}
+
 use context::BuildContextGuard;
 use dockerbuild::build_with_docker;
 use railpack::{build_with_railpack_docker, build_with_railpack_native};
@@ -75,5 +82,17 @@ async fn build_project_inner(
         } else {
             build_with_railpack_native(project_dir, image_tag, &env_pairs, quiet, ci_mode, platform).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_host_path_is_absolute_with_forward_slashes() {
+        let p = docker_host_path(Path::new("landing"));
+        assert!(Path::new(&p).is_absolute(), "got {p}");
+        assert!(!p.contains('\\'), "got {p}");
     }
 }

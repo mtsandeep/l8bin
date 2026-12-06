@@ -357,7 +357,7 @@ fn railpack_docker_command(
         "run",
         "--rm",
         "-v",
-        &format!("{}:/app", project_dir.to_string_lossy()),
+        &format!("{}:/app", super::docker_host_path(project_dir)),
         "-v",
         "/var/run/docker.sock:/var/run/docker.sock",
         "-e",

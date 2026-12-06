@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Windows CLI builds with a relative `--path`** — `docker run -v <dir>` treated the relative path as a named volume (auto-created empty), so Railpack detected nothing and the build failed. Mount sources are now made absolute first.
 - **OpenAPI spec understated token access** — 90 operations that accept access tokens were declared session-only. Auth is now declared per route group, with a test keeping it in step with `app.rs`; `llms.txt` and the API reference no longer list token CRUD under `admin` scope.
 - **`setup` MCP tool picked up `L8B_SERVER` / `L8B_TOKEN` from the environment** — a plain status call could start pairing or bind the workspace where those are set.
 

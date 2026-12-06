@@ -2,7 +2,7 @@ use anyhow::Result;
 use std::path::Path;
 use std::process::Command;
 
-use super::gitignored_dirs;
+use super::{docker_host_path, gitignored_dirs};
 
 /// Detected project info from `railpack info`.
 pub struct ProjectInfo {
@@ -20,7 +20,7 @@ pub fn detect_project(project_dir: &Path) -> Result<ProjectInfo> {
 
     if cfg!(target_os = "windows") {
         let mut cmd = Command::new("docker");
-        cmd.args(["run", "--rm", "-v", &format!("{}:/app", project_dir_str)]);
+        cmd.args(["run", "--rm", "-v", &format!("{}:/app", docker_host_path(project_dir))]);
 
         // Mask gitignored directories to speed up the mount
         for dir in gitignored_dirs(project_dir) {
