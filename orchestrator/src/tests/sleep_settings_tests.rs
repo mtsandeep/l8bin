@@ -2,11 +2,14 @@ use axum::http::StatusCode;
 use serde_json::json;
 use std::path::PathBuf;
 
-use super::helpers::test_server_with_db;
+use super::helpers::{TEST_SETUP_CODE, test_server_with_db};
 
 async fn logged_in_server_with_db() -> (axum_test::TestServer, sqlx::SqlitePool) {
     let (server, db) = test_server_with_db().await;
-    server.post("/auth/register").json(&json!({"username": "sleepuser", "password": "pass"})).await;
+    server
+        .post("/auth/register")
+        .json(&json!({"username": "sleepuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
+        .await;
     server.post("/auth/login").json(&json!({"username": "sleepuser", "password": "pass"})).await;
     (server, db)
 }

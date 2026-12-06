@@ -976,12 +976,14 @@ install_cli() {
 }
 
 # -- Master flags -------------------------------------------------------------
-# --domain <domain> | --create-admin | --create-admin-token; any of them makes the install non-interactive.
+# --domain <domain> | --auto-domain | --create-admin; any of them makes the install non-interactive.
 _L8B_HEADLESS=0
 _L8B_DOMAIN_FLAG=""
+_L8B_AUTO_DOMAIN=0
 _L8B_CREATE_ADMIN=0
-_L8B_CREATE_ADMIN_TOKEN=0
-ADMIN_STATUS="" ADMIN_USERNAME="" ADMIN_PASSWORD="" ADMIN_TOKEN="" ADMIN_USERS=""
+_L8B_ADMIN_SKIPPED=0
+ADMIN_STATUS="" ADMIN_USERNAME="" ADMIN_PASSWORD="" ADMIN_USERS=""
+SETUP_CODE=""
 
 parse_master_flags() {
   while [ $# -gt 0 ]; do
@@ -991,29 +993,34 @@ parse_master_flags() {
         _L8B_DOMAIN_FLAG="$2"
         shift 2
         ;;
-      --create-admin)       _L8B_CREATE_ADMIN=1; shift ;;
-      --create-admin-token) _L8B_CREATE_ADMIN_TOKEN=1; shift ;;
+      --auto-domain)         _L8B_AUTO_DOMAIN=1; shift ;;
+      --create-admin)        _L8B_CREATE_ADMIN=1; shift ;;
       *) die "Unknown master option: $1 (see --help)" ;;
     esac
   done
-  # A token needs an owner: minting one bootstraps the admin account too.
-  if [ "$_L8B_CREATE_ADMIN_TOKEN" = 1 ]; then
-    _L8B_CREATE_ADMIN=1
-  fi
-  if [ -n "$_L8B_DOMAIN_FLAG" ] || [ "$_L8B_CREATE_ADMIN" = 1 ]; then
+  [ "$_L8B_AUTO_DOMAIN" = 1 ] && [ -n "$_L8B_DOMAIN_FLAG" ] && die "Pass either --domain or --auto-domain, not both."
+  if [ -n "$_L8B_DOMAIN_FLAG" ] || [ "$_L8B_AUTO_DOMAIN" = 1 ] || [ "$_L8B_CREATE_ADMIN" = 1 ]; then
     _L8B_HEADLESS=1
   fi
+}
+
+# Printed for the tryout domain (sslip.io uses dashed IPs: 1-2-3-4.sslip.io).
+tryout_notice() {
+  echo ""
+  echo -e "  ${YELLOW}Tryout mode:${NC} DOMAIN=${DOMAIN}"
+  echo "  Full LiteBin features work. Let's Encrypt may fail on shared sslip DNS."
+  echo "  Change to a real domain later in Dashboard → Settings, or pass --domain <domain>."
+  echo ""
 }
 
 # Runs create-admin in the container; loads its key=value stdout into ADMIN_*.
 load_admin_credentials() {
   local install_dir="$1"
-  local token_arg="" out line
-  ADMIN_STATUS="" ADMIN_USERNAME="" ADMIN_PASSWORD="" ADMIN_TOKEN="" ADMIN_USERS=""
-  [ "$_L8B_CREATE_ADMIN_TOKEN" = 1 ] && token_arg="--token"
+  local out line
+  ADMIN_STATUS="" ADMIN_USERNAME="" ADMIN_PASSWORD="" ADMIN_USERS=""
 
   info "Creating admin account..."
-  if ! out=$(cd "$install_dir" && docker compose exec -T orchestrator /app/litebin-orchestrator create-admin $token_arg 2>&1); then
+  if ! out=$(cd "$install_dir" && docker compose exec -T orchestrator /app/litebin-orchestrator create-admin 2>&1); then
     error "LiteBin is running, but the admin account was not created:"
     echo "$out" | tail -4 >&2
     return 1
@@ -1023,7 +1030,6 @@ load_admin_credentials() {
       status=*)   ADMIN_STATUS="${line#status=}" ;;
       username=*) ADMIN_USERNAME="${line#username=}" ;;
       password=*) ADMIN_PASSWORD="${line#password=}" ;;
-      token=*)    ADMIN_TOKEN="${line#token=}" ;;
       users=*)    ADMIN_USERS="${line#users=}" ;;
     esac
   done <<< "$out"
@@ -1036,28 +1042,40 @@ load_admin_credentials() {
   return 1
 }
 
-# Credentials block for --create-admin, or the reason nothing was created.
+# Runs setup-code in the container; fills SETUP_CODE, empty when an admin exists.
+# Fails when the server gave no usable answer (a version from before the subcommand).
+load_setup_code() {
+  local install_dir="$1"
+  local out line status=""
+  SETUP_CODE=""
+  out=$(cd "$install_dir" && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code 2>/dev/null) || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      status=*)     status="${line#status=}" ;;
+      setup_code=*) SETUP_CODE="${line#setup_code=}" ;;
+    esac
+  done <<< "$out"
+  [ "$status" = exists ] || [ -n "$SETUP_CODE" ]
+}
+
 print_admin_credentials() {
-  local dashboard_url="$1"
   echo ""
-  if [ "$ADMIN_STATUS" != created ]; then
-    warn "Admin account not created — this server already has ${ADMIN_USERS:-some} user(s)."
-    echo "  Manage accounts and access tokens in the dashboard: ${dashboard_url}"
-    return 0
-  fi
   echo -e "  ${GREEN}${BOLD}Admin account created${NC} — save these now; they are shown once."
   echo ""
   echo "    Username:  ${ADMIN_USERNAME}"
   echo "    Password:  ${ADMIN_PASSWORD}"
-  if [ -n "$ADMIN_TOKEN" ]; then
-    echo "    Token:     ${ADMIN_TOKEN}"
-    echo -e "    ${DIM}(scope: admin — revoke it any time in Dashboard → Settings → Access Tokens)${NC}"
-  fi
 }
 
 # -- Master Install ----------------------------------------------------------
 install_master() {
   parse_master_flags "$@"
+
+  # A generated password goes to a person at a terminal, never into captured
+  # output (agents, CI, logs). stdin is the curl pipe, so stdout is the test.
+  if [ "$_L8B_CREATE_ADMIN" = 1 ] && [ ! -t 1 ]; then
+    _L8B_CREATE_ADMIN=0
+    _L8B_ADMIN_SKIPPED=1
+  fi
 
   local platform arch
 
@@ -1086,13 +1104,14 @@ install_master() {
   # Check for existing installation → redirect to update
   if [ -f "${install_dir}/docker-compose.yml" ]; then
     if docker compose -f "${install_dir}/docker-compose.yml" ps --format '{{.Names}}' 2>/dev/null | grep -q "litebin"; then
-      # Admin flags only bootstrap a fresh server; don't drop an unattended run into the update prompts.
-      if [ "$_L8B_CREATE_ADMIN" = 1 ]; then
+      # Flags are for bootstrapping a fresh server; don't drop an unattended run into the update flow.
+      if [ "$_L8B_HEADLESS" = 1 ]; then
         echo ""
-        warn "Admin account not created — LiteBin is already installed at ${install_dir}."
-        echo "  Manage accounts and access tokens in the dashboard."
+        warn "LiteBin is already installed at ${install_dir} — nothing to do."
+        echo "  No admin account yet? Print a setup code to enter at the dashboard:"
+        echo "    cd ${install_dir} && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code"
         echo ""
-        info "Nothing to do. To update instead:  curl -fsSL ${L8B_IN} | bash -s update"
+        info "To update instead:  curl -fsSL ${L8B_IN} | bash -s update"
         exit 0
       fi
       update_master
@@ -1149,10 +1168,13 @@ install_master() {
   local tryout=0
   local domain_default="localhost"
   if [ "$_L8B_HEADLESS" = 1 ]; then
-    # --domain > L8B_INPUT_DOMAIN preset > sslip tryout (Linux) / localhost.
+    # --domain > --auto-domain > L8B_INPUT_DOMAIN preset > sslip tryout (Linux) / localhost.
     if [ -n "$_L8B_DOMAIN_FLAG" ]; then
       DOMAIN="$_L8B_DOMAIN_FLAG"
       info "Domain: ${DOMAIN} (--domain)"
+    elif [ "$_L8B_AUTO_DOMAIN" = 1 ]; then
+      [ -n "$PUBLIC_IP" ] || die "Could not detect a public IP for the tryout domain. Set up a domain and pass it: --domain <domain>"
+      DOMAIN="${PUBLIC_IP//./-}.sslip.io"
     elif [ -n "${L8B_INPUT_DOMAIN:-}" ]; then
       DOMAIN="$L8B_INPUT_DOMAIN"
       info "Domain: ${DOMAIN} (L8B_INPUT_DOMAIN)"
@@ -1162,15 +1184,11 @@ install_master() {
     elif [ -z "$PUBLIC_IP" ]; then
       die "Could not detect a public IP for the sslip tryout domain. Set up a domain and pass it: --domain <domain>"
     else
-      # sslip.io uses dashed IPs for hostnames (1-2-3-4.sslip.io)
       DOMAIN="${PUBLIC_IP//./-}.sslip.io"
-      tryout=1
-      echo ""
-      echo -e "  ${YELLOW}Tryout mode:${NC} DOMAIN=${DOMAIN}"
-      echo "  Full LiteBin features work. Let's Encrypt may fail on shared sslip DNS."
-      echo "  Change to a real domain later in Dashboard → Settings, or pass --domain <domain>."
-      echo ""
     fi
+    case "$DOMAIN" in
+      *.sslip.io|*.nip.io) tryout=1; tryout_notice ;;
+    esac
   elif is_linux; then
     domain_default=""
     echo "  Do you have a domain or subdomain ready for LiteBin?"
@@ -1194,11 +1212,7 @@ install_master() {
         sslip_host=$(echo "$PUBLIC_IP" | tr '.' '-')
         DOMAIN="${sslip_host}.sslip.io"
         tryout=1
-        echo ""
-        echo -e "  ${YELLOW}Tryout mode:${NC} DOMAIN=${DOMAIN}"
-        echo "  Full LiteBin features work. Let's Encrypt may fail on shared sslip DNS."
-        echo "  Change to a real domain later in Dashboard → Settings."
-        echo ""
+        tryout_notice
         ;;
     esac
   else
@@ -1324,13 +1338,6 @@ EOF
   # Save installed version
   echo "$release_url" > "${install_dir}/.version"
 
-  # -- Admin account (--create-admin / --create-admin-token) ------------
-  if [ "$_L8B_CREATE_ADMIN" = 1 ] && ! load_admin_credentials "$install_dir"; then
-    echo "" >&2
-    error "Create the admin account at the dashboard instead: ${dashboard_url}"
-    exit 1
-  fi
-
   echo ""
   echo -e "${GREEN}${BOLD}  LiteBin is running!${NC}"
   echo ""
@@ -1369,25 +1376,56 @@ EOF
     fi
   fi
 
+  # -- Admin account ------------------------------------------------------
+  if [ "$_L8B_CREATE_ADMIN" = 1 ]; then
+    load_admin_credentials "$install_dir" || warn "Admin account not created here — create it from the link below."
+  elif [ "$_L8B_HEADLESS" != 1 ] && [ -t 1 ]; then
+    echo ""
+    echo "  Admin account:"
+    echo "    1) Create it here (username 'admin', generated password shown once)"
+    echo "    2) Create it yourself in the browser (one-time link)"
+    local admin_choice=""
+    echo -ne "${CYAN}  Choose [1]: ${NC}"
+    # A closed input creates nothing: the server is already running.
+    _tty_read admin_choice || admin_choice=2
+    if [ "${admin_choice:-1}" != "2" ]; then
+      load_admin_credentials "$install_dir" || warn "Admin account not created here — create it from the link below."
+    fi
+  fi
+
   echo "  Next steps:"
   local next_step=1
-  if [ "$_L8B_CREATE_ADMIN" = 1 ]; then
-    print_admin_credentials "$dashboard_url"
-    if [ "$ADMIN_STATUS" = created ]; then
+  case "$ADMIN_STATUS" in
+    created)
+      print_admin_credentials
       echo "    ${next_step}. Log in at the dashboard with the admin account above"
-    else
-      echo "    ${next_step}. Log in at the dashboard"
-    fi
-    next_step=$((next_step + 1))
-    if [ -n "$ADMIN_TOKEN" ]; then
-      echo "    ${next_step}. Connect the CLI with the token (no browser needed):"
-      echo -e "       ${CYAN}l8b config set --server ${dashboard_url} --token ${ADMIN_TOKEN}${NC}"
       next_step=$((next_step + 1))
-    fi
-  else
-    echo "    ${next_step}. Open the dashboard and create an admin account"
-    next_step=$((next_step + 1))
-  fi
+      ;;
+    exists)
+      echo ""
+      warn "Admin account not created — this server already has ${ADMIN_USERS:-some} user(s)."
+      echo "    ${next_step}. Log in at the dashboard"
+      next_step=$((next_step + 1))
+      ;;
+    *)
+      if load_setup_code "$install_dir"; then
+        if [ -n "$SETUP_CODE" ]; then
+          echo "    ${next_step}. Create your admin account — open this one-time link:"
+          echo -e "       ${CYAN}${dashboard_url}/?setup_code=${SETUP_CODE}${NC}"
+          if [ "$_L8B_ADMIN_SKIPPED" = 1 ]; then
+            echo -e "       ${DIM}(--create-admin was skipped: it prints a password, so it only runs on a terminal)${NC}"
+          fi
+        else
+          echo "    ${next_step}. Log in at the dashboard"
+        fi
+      else
+        echo "    ${next_step}. Open the dashboard and create an admin account."
+        echo "       It asks for a setup code; print one with:"
+        echo -e "       ${DIM}cd ${install_dir} && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code${NC}"
+      fi
+      next_step=$((next_step + 1))
+      ;;
+  esac
   echo "    ${next_step}. Deploy apps using any of these methods:"
   echo "       a) GitHub Actions:  add a workflow that uses l8b-action"
   echo "       b) CLI:        curl -fsSL ${L8B_IN} | bash -s cli  then  l8b ship"
@@ -2171,14 +2209,17 @@ print_usage() {
   echo "  set-domain <domain|sslip>  Change the platform domain on-server (sslip auto-detects the IP)"
   echo ""
   echo "Master flags (any of them makes the install non-interactive):"
-  echo "  --domain <domain>        Use your own domain (default: tryout with <ip>.sslip.io)"
-  echo "  --create-admin           Create the 'admin' account with a generated password, printed at the end"
-  echo "  --create-admin-token     Also create an admin-scope access token, printed at the end"
+  echo "  --domain <domain>        Use your own domain"
+  echo "  --auto-domain            Tryout domain on this server's IP (<ip>.sslip.io; TLS may fail)"
+  echo "  --create-admin           Create the 'admin' account with a generated password, printed at the end."
+  echo "                           Only runs when the output is a terminal; otherwise it is skipped and a"
+  echo "                           one-time setup link is printed instead."
   echo ""
   echo "Examples:"
   echo "  curl -fsSL ${L8B_IN} | bash -s master"
-  echo "  curl -fsSL ${L8B_IN} | sudo bash -s master --create-admin --create-admin-token"
-  echo "  curl -fsSL ${L8B_IN} | sudo bash -s master --domain example.com --create-admin --create-admin-token"
+  echo "  curl -fsSL ${L8B_IN} | sudo bash -s master --auto-domain"
+  echo "  curl -fsSL ${L8B_IN} | sudo bash -s master --domain example.com"
+  echo "  curl -fsSL ${L8B_IN} | sudo bash -s master --domain example.com --create-admin"
   echo "  curl -fsSL ${L8B_IN} | bash -s agent"
   echo "  curl -fsSL ${L8B_IN} | bash -s cli"
   echo "  curl -fsSL ${L8B_IN} | bash -s update"

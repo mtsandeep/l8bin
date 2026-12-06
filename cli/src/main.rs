@@ -16,7 +16,7 @@ mod status;
 mod tls;
 mod upload;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -277,9 +277,11 @@ enum Commands {
     /// Configure LiteBin auth and bind the workspace (driven by the `setup` MCP tool)
     #[command(name = "__setup", hide = true)]
     McpSetup {
+        // `--server-url` / `--setup-code-stdin`, not the global `--server` / `--token`: clap
+        // copies a used global arg's value (L8B_SERVER / L8B_TOKEN included) into a same-id subcommand arg.
         /// LiteBin server URL
         #[arg(long)]
-        server: Option<String>,
+        server_url: Option<String>,
         /// Finish the pending pairing: poll for approval, store the credential, bind the workspace
         #[arg(long)]
         complete: bool,
@@ -289,6 +291,9 @@ enum Commands {
         /// Scope suggested when pairing (default manage; the approver decides)
         #[arg(long)]
         scope: Option<String>,
+        /// Read the setup code from stdin, for a server that has no admin account yet
+        #[arg(long)]
+        setup_code_stdin: bool,
     },
     /// First-run bootstrap: create the admin account and pair this machine
     Setup {
@@ -591,6 +596,14 @@ enum DestAction {
     },
 }
 
+/// Trimmed stdin, for secrets that must not travel in argv (readable from the process list).
+fn read_stdin() -> Result<String> {
+    use std::io::Read;
+    let mut buf = String::new();
+    std::io::stdin().read_to_string(&mut buf).context("failed to read from stdin")?;
+    Ok(buf.trim().to_string())
+}
+
 #[tokio::main]
 async fn main() {
     // --generate-markdown: print CLI docs and exit (for docs generation)
@@ -811,9 +824,13 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
         Commands::Mcp => {
             mcp::run().await?;
         }
-        Commands::McpSetup { server, complete, action, scope } => {
-            commands::mcp_setup::run(commands::mcp_setup::SetupToolArgs { server, complete, action, scope }, out)
-                .await?;
+        Commands::McpSetup { server_url, complete, action, scope, setup_code_stdin } => {
+            let setup_code = if setup_code_stdin { Some(read_stdin()?) } else { None };
+            commands::mcp_setup::run(
+                commands::mcp_setup::SetupToolArgs { server: server_url, complete, action, scope, setup_code },
+                out,
+            )
+            .await?;
         }
         Commands::Doctor => {
             commands::doctor::run(cli.server.as_deref(), cli.token.as_deref(), out).await?;
@@ -1068,4 +1085,34 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn name(arg: &clap::Arg) -> &str {
+        arg.get_long().unwrap_or_else(|| arg.get_id().as_str())
+    }
+
+    /// Clap copies a used global arg's value into any subcommand arg sharing its id.
+    #[test]
+    fn setup_args_do_not_share_an_id_or_long_with_global_credentials() {
+        let cmd = Cli::command();
+        let globals: Vec<_> = cmd.get_arguments().filter(|a| a.is_global_set()).collect();
+
+        for arg in cmd.find_subcommand("__setup").unwrap().get_arguments() {
+            for global in &globals {
+                assert_ne!(
+                    arg.get_id(),
+                    global.get_id(),
+                    "--{} on __setup shares its id with --{}",
+                    name(arg),
+                    name(global)
+                );
+                assert_ne!(arg.get_long(), global.get_long(), "--{} on __setup shadows --{}", name(arg), name(global));
+            }
+        }
+    }
 }

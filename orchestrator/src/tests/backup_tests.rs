@@ -4,11 +4,14 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::test_server;
+use super::helpers::{TEST_SETUP_CODE, test_server};
 
 async fn admin_server() -> (axum_test::TestServer, String) {
     let mut server = test_server().await;
-    server.post("/auth/register").json(&json!({"username": "root", "password": "pass"})).await;
+    server
+        .post("/auth/register")
+        .json(&json!({"username": "root", "password": "pass", "setup_code": TEST_SETUP_CODE}))
+        .await;
     server.post("/auth/login").json(&json!({"username": "root", "password": "pass"})).await;
     let resp = server.post("/deploy-tokens").json(&json!({"name": "t-admin", "scope": "admin"})).await;
     let token = resp.json::<Value>()["token"].as_str().expect("token").to_string();

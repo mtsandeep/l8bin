@@ -6,13 +6,15 @@ export default function LoginScreen() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  // Prefilled by the installer's setup link.
+  const [setupCode, setSetupCode] = useState(() => new URLSearchParams(window.location.search).get('setup_code') ?? '');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const { login, register, needsSetup, error, clearError } = useAuth();
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password.trim()) return;
-    if (needsSetup && password !== confirmPassword) {
+    if (needsSetup && (password !== confirmPassword || !setupCode.trim())) {
       // handled by disabled button, but double-check
       return;
     }
@@ -21,7 +23,7 @@ export default function LoginScreen() {
     try {
       const normalizedUsername = username.trim().toLowerCase();
       if (needsSetup) {
-        await register(normalizedUsername, password.trim());
+        await register(normalizedUsername, password.trim(), setupCode.trim());
       } else {
         await login(normalizedUsername, password.trim());
       }
@@ -53,6 +55,32 @@ export default function LoginScreen() {
           {!needsSetup && <div className="mb-5" />}
 
           <form onSubmit={handleSubmit} className="space-y-4">
+            {/* Setup code (first run only) */}
+            {needsSetup && (
+              <div>
+                <label htmlFor="login-setup-code" className="block text-xs font-medium text-slate-400 mb-1.5">
+                  Setup code
+                </label>
+                <input
+                  id="login-setup-code"
+                  type="text"
+                  value={setupCode}
+                  onChange={(e) => {
+                    setSetupCode(e.target.value);
+                    clearError();
+                  }}
+                  placeholder="Enter setup code"
+                  spellCheck={false}
+                  autoComplete="off"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-800/50 border border-slate-700/50 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-violet-500/50 focus:ring-1 focus:ring-violet-500/20 transition-colors"
+                  disabled={isSubmitting}
+                />
+                <p className="text-[11px] text-slate-500 mt-1.5">
+                  Printed at the end of the install, or by <span className="font-mono">setup-code</span> on the server.
+                </p>
+              </div>
+            )}
+
             {/* Username */}
             <div>
               <label htmlFor="login-username" className="block text-xs font-medium text-slate-400 mb-1.5">
@@ -123,7 +151,10 @@ export default function LoginScreen() {
             <button
               type="submit"
               disabled={
-                isSubmitting || !username.trim() || !password.trim() || (needsSetup && password !== confirmPassword)
+                isSubmitting ||
+                !username.trim() ||
+                !password.trim() ||
+                (needsSetup && (password !== confirmPassword || !setupCode.trim()))
               }
               className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-violet-600 text-white hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >

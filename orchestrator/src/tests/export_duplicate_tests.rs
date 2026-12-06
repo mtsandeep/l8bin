@@ -5,7 +5,7 @@ use axum_test::{TestServer, TestServerConfig};
 use sqlx::SqlitePool;
 use tokio::sync::Semaphore;
 
-use crate::tests::helpers::{build_router, build_test_state, test_config, test_server_with_db};
+use crate::tests::helpers::{TEST_SETUP_CODE, build_router, build_test_state, test_config, test_server_with_db};
 
 // Env-var-backed folders are process-global; tests that repoint them serialize.
 static EXPORTS_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -72,7 +72,9 @@ async fn login(server: &TestServer) {
     // Register (first user becomes admin) + login, so manage routes authorize.
     server
         .post("/auth/register")
-        .json(&serde_json::json!({"username": "tester", "password": "test-password-123"}))
+        .json(
+            &serde_json::json!({"username": "tester", "password": "test-password-123", "setup_code": TEST_SETUP_CODE}),
+        )
         .await;
     server.post("/auth/login").json(&serde_json::json!({"username": "tester", "password": "test-password-123"})).await;
 }

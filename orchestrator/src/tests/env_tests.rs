@@ -4,7 +4,7 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::test_server;
+use super::helpers::{TEST_SETUP_CODE, test_server};
 
 /// Unique per test: parallel tests share the `projects/` dir on disk.
 fn project_id(test: &str) -> String {
@@ -20,7 +20,10 @@ fn cleanup(project: &str) {
 }
 
 async fn login(server: &axum_test::TestServer, username: &str) {
-    server.post("/auth/register").json(&json!({"username": username, "password": "pass"})).await;
+    server
+        .post("/auth/register")
+        .json(&json!({"username": username, "password": "pass", "setup_code": TEST_SETUP_CODE}))
+        .await;
     server.post("/auth/login").json(&json!({"username": username, "password": "pass"})).await;
 }
 

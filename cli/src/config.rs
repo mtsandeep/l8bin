@@ -183,6 +183,9 @@ pub struct PairingSession {
     pub interval: u64,
     /// Unix seconds.
     pub expires_at: i64,
+    /// Setup code while the server has no admin; the approval link creates the account first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_code: Option<String>,
 }
 
 fn default_poll_interval() -> u64 {
@@ -218,6 +221,11 @@ impl PairingSession {
     }
 
     pub fn approval_url(&self) -> String {
-        format!("{}/connect?code={}", self.server.trim_end_matches('/'), self.user_code)
+        let mut url = format!("{}/connect?code={}", self.server.trim_end_matches('/'), self.user_code);
+        if let Some(code) = &self.setup_code {
+            url.push_str("&setup_code=");
+            url.push_str(code);
+        }
+        url
     }
 }

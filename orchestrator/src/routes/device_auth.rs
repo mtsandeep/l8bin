@@ -23,7 +23,7 @@ use crate::auth::backend::PasswordBackend;
 const CODE_TTL_SECS: i64 = 600;
 const POLL_INTERVAL_SECS: u64 = 3;
 /// Unambiguous alphabet (no 0/O/1/I).
-const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+pub(crate) const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()

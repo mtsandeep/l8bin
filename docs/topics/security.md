@@ -47,11 +47,16 @@ The command prompts for a username and a new password (hidden input), then write
 
 This matches the model used by other self-hosted tools (out-of-band CLI for password recovery).
 
-### Headless admin bootstrap
+### First-run setup
 
-`litebin-orchestrator create-admin [--token]` creates the initial admin account without opening the dashboard: username `admin` with a generated 24-character password, and with `--token` a global, non-expiring access token at `admin` scope. The plaintext values are printed once as `key=value` lines on stdout (human notes go to stderr); only a bcrypt hash and a SHA-256 token hash are stored. The installer wraps it: `curl -fsSL https://l8b.in | sudo bash -s master --create-admin --create-admin-token` (Windows: `-CreateAdmin -CreateAdminToken`).
+A fresh server has no admin account, and the first one can only be created with a one-time **setup code**: until an account exists, `POST /auth/register` answers `403` without it. A bot or a bystander that finds the dashboard cannot claim the server.
 
-Same trust model as `reset-password` — argv-only, no route, requires `docker exec` on the box — plus the same rule as `/auth/register`: the `users` table must be empty. On a server that already has any user it reports `status=exists` and creates nothing, so a re-run can never add a second admin.
+- **Issuing.** The orchestrator creates a code at startup when no account exists and logs it once (`docker compose logs orchestrator`). `litebin-orchestrator setup-code` prints a fresh one as `key=value` lines on stdout and invalidates the earlier code; once any account exists it issues nothing.
+- **Storage.** 20 characters (~99 bits) from an unambiguous alphabet, stored only as a SHA-256 hash in the `settings` table and deleted when the first account is created. It can be typed by hand and is matched case-insensitively.
+- **Setup link.** The installer ends every install with `https://l8bin.<domain>/?setup_code=<code>`. It opens the usual "create admin account" form with the code filled in, and the person picks their own username and password. The link only creates that one account and stops working once it exists.
+- **Agent-driven installs.** When the installer's output is captured, it prints no password and no token. The agent relays the link; the MCP `setup` tool folds the code into its approval link (`{"server", "setup_code"}`), so the owner creates the account and approves the agent in one browser visit. The agent ends up holding only the token the owner approved, at the scope shown on the approval page.
+
+**Creating the account from a terminal.** `litebin-orchestrator create-admin` makes an `admin` account with a generated 24-character password, printed once as `key=value` lines on stdout (human notes go to stderr); only a bcrypt hash is stored. Same trust model as `reset-password` — argv-only, no route, requires `docker exec` on the box — plus the same rule as `/auth/register`: the `users` table must be empty, so a re-run reports `status=exists` and never adds a second admin. The installer wraps it for a person at a terminal: `--create-admin` (`-CreateAdmin` on Windows), or the closing question of an interactive install. Because it prints a password it only runs when the output is a terminal; with captured output (agents, CI, logs) it is skipped and the setup link is printed instead. That check guards against accidents — it is not a boundary: anyone who can run it already has root on the box and can reset any password.
 
 ### Domain-expiry recovery
 

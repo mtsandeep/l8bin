@@ -28,6 +28,8 @@ pub(crate) async fn run(server: &str, ci_mode: &CiMode, out: &Out) -> Result<()>
             ));
         }
         out.note("No admin account exists yet — creating one now.");
+        let setup_code: String =
+            dialoguer::Input::new().with_prompt("Setup code (from the installer's setup link)").interact_text()?;
         let username: String = dialoguer::Input::new().with_prompt("Admin username").interact_text()?;
         let password = dialoguer::Password::new().with_prompt("Admin password").interact()?;
         let confirm = dialoguer::Password::new().with_prompt("Confirm password").interact()?;
@@ -37,13 +39,13 @@ pub(crate) async fn run(server: &str, ci_mode: &CiMode, out: &Out) -> Result<()>
 
         let resp = client
             .post(format!("{server}/auth/register"))
-            .json(&serde_json::json!({"username": username, "password": password}))
+            .json(&serde_json::json!({"username": username, "password": password, "setup_code": setup_code.trim()}))
             .send()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            bail!("admin creation failed ({status}): {body}");
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            bail!("admin creation failed ({status}): {}", body["error"].as_str().unwrap_or("rejected"));
         }
         println!("  {} Admin created.", "✓".green());
     } else {

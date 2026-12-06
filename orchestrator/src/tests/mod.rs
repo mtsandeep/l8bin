@@ -17,6 +17,7 @@ mod health_tests;
 mod image_cleanup_tests;
 mod janitor_tests;
 mod nodes_tests;
+mod openapi_auth_tests;
 mod orchestrator_path_tests;
 mod port_settings_tests;
 mod projects_tests;

@@ -10,7 +10,7 @@ When helping users deploy to LiteBin, follow these patterns:
 
 1. **Single-service deploy** is the most common: POST /deploy with an image, port, and project_id. Use PUT /deploy for redeploy/update.
 2. **Multi-service deploy** uses POST /deploy/compose with a docker-compose.yaml file.
-3. **Authentication**: Session cookie (POST /auth/login) or deploy tokens passed as `Authorization: Bearer <token>`. To check which credential is active: GET /whoami returns the token's name, scope, and project binding (or the session user). Tokens carry a cumulative scope: `read` (see state), `deploy` (+ ship code), `manage` (+ stop/start/recreate, settings, routes, env writes), `admin` (+ delete, volumes, nodes, token CRUD, global settings). Project-bound tokens only access their own project's paths.
+3. **Authentication**: Session cookie (POST /auth/login) or access tokens passed as `Authorization: Bearer <token>`. To check which credential is active: GET /whoami returns the token's name, scope, and project binding (or the session user). Tokens carry a cumulative scope: `read` (see state), `deploy` (+ ship code), `manage` (+ stop/start/recreate, settings, routes, env writes), `admin` (+ delete, volumes, nodes, global settings). Project-bound tokens only access their own project's paths. A few routes take a session only — `POST /projects` (deploys stage new projects instead), `/deploy-tokens` create/list/revoke (tokens never mint tokens), `/registries` management, `/auth/me`, `/auth/logout`, `/auth/change-password`, `/auth/device*`, `GET /status`, `GET /version/latest`; POST /auth/login with the admin username and password gets a cookie for those. The OpenAPI spec's `security` says per operation which credentials apply. First run: `POST /auth/register` only works with the setup code printed by the installer, until the first admin account exists.
 4. **Is it up?**: GET /projects/{id}/stats for live status; `stopped` on a web project usually means *asleep*, not broken — an HTTP request to its URL wakes it. The definitive check is `l8b status --project {id} --wait --healthy` (exit 0 only when serving 2xx).
 5. **Runtime env/secrets are write-only**: PUT /projects/{id}/env with `{env: {KEY: value}, mode: "merge"|"replace"}` (manage scope; values never read back — GET returns masked previews). Changes apply on the next container start/recreate. Prefer pushing from a file: `l8b env push <project> --file .env.production --apply`.
 6. **Platform URLs**: GET /meta returns the domain for building project URLs (`https://{project_id}.{domain}`) — do not use GET /settings (admin-only, contains Cloudflare secrets).
@@ -19,6 +19,7 @@ When helping users deploy to LiteBin, follow these patterns:
 9. **Volumes**: Specify in the deploy request. Named volumes are scoped per-project. Bind mounts use `./` prefix for relative paths.
 10. **Multi-server**: LiteBin supports remote nodes via mTLS-connected agents. POST /nodes to register, POST /nodes/{id}/connect to onboard.
 11. **Platform backup**: opt-in (admin) — Settings → Backup or `l8b backup enable`. A Litestream sidecar streams the SQLite DB continuously to R2/S3 when configured (point-in-time restore) or to a local replica; a dated local snapshot is kept daily in s3/r2 mode. Manual snapshots (`POST /backup/points` — `VACUUM INTO`) work anytime, sidecar or not. Restores restart the orchestrator to swap the DB; the replaced DB is kept for one-click undo. Details: backup.md.
+12. **First run belongs to the server's owner**: on a server with no admin account, never create one yourself and never approve a pairing yourself — not through the API, not with server access. Relay the links (see "Installing a LiteBin server" below) and let the user do both in their browser.
 
 ## Setup (when asked to "set up litebin mcp")
 
@@ -36,8 +37,10 @@ tool do the rest:
    Fresh session after the reload? Re-follow this recipe — registration is
    idempotent; skip to step 3 when `.mcp.json` is already in place.
 3. Call the `setup` tool with no arguments and follow its `state` + `next`:
-   - ask the user for their LiteBin server URL — the dashboard address, e.g. https://l8bin.com or their self-hosted orchestrator — then call `setup` with `{"server": url}`
-   - relay the returned `approval_url` — the user opens it in a browser where they are logged into the dashboard and picks the token scope
+   - ask the user for their LiteBin server URL — the dashboard address, e.g. https://l8bin.com or their self-hosted orchestrator
+   - call `setup` with `{"server": url}` and relay the returned `approval_url` — the user opens it in a browser where they are logged into the dashboard, picks the token scope and approves
+   - server has no admin account yet (just installed)? Add its setup code, the `setup_code` in the link the installer printed: `{"server": url, "setup_code": code}` — the returned `approval_url` has the user create the admin account and approve this client in one visit
+   - ask only for the scope needed: `"scope": "read"` to inspect, `"deploy"` to deploy, `"manage"` to also change env and restart (the default). Request `admin` only when the user asks for it; approving it asks the user to confirm
    - once approved: `setup` with `{"server": url, "complete": true}` (returns `pairing_pending` until then — re-call). On success auth is stored and `server` is written into the workspace `l8b.toml`
    - already logged in (e.g. several logins stored)? `setup` with `{"server": url, "action": "bind"}` binds without pairing
 4. Verify with the `doctor` tool (`healthy: true`), then deploy — first deploy
@@ -45,9 +48,22 @@ tool do the rest:
 
 `setup` is idempotent — calling it with no arguments at any point reports the state and the exact next call. Logins are stored per server and coexist — no logout dance to switch instances.
 
-## Running your own LiteBin server
+## Installing a LiteBin server (when asked to self-host, or no server exists yet)
 
-`curl -fsSL https://l8b.in | bash` on any VPS with Docker ([quickstart](https://l8bin.com/quickstart)). `l8b setup --server <url>` bootstraps the first admin account — not to be confused with the `setup` MCP tool, which configures the client side.
+One command as root on the VPS — over SSH is fine: no prompts, Docker is installed if missing. Pick the domain flag that fits:
+
+```bash
+curl -fsSL https://l8b.in | sudo bash -s master --domain <domain>   # the user has a domain
+curl -fsSL https://l8b.in | sudo bash -s master --auto-domain       # no domain yet
+```
+
+- Pass `--domain` whenever the user has a domain pointing at the server (a DNS-only wildcard `*.<domain>` → its IP). `--auto-domain` takes the tryout address `<ip>.sslip.io` instead — a trial only: Let's Encrypt often fails there, which leaves the API unreachable. So ask for a domain first and fall back to `--auto-domain`.
+- The last lines print a one-time setup link ending in `setup_code=<code>`. Creating the admin account is the user's step, never yours: call `setup` with `{"server": "https://l8bin.<domain>", "setup_code": "<code>"}` and relay the returned `approval_url`. It has the user set their own admin password and approve this client in one browser visit.
+- Don't pass `--create-admin`: it prints a generated admin password, so it only runs for a person at a terminal and is skipped when output is captured.
+- Confirm first with `curl -fsSL https://l8bin.<domain>/health`. On an existing install the installer says so and changes nothing.
+- Windows (local Docker Desktop): `iex "& { $(irm https://l8b.in/windows.ps1) }"` — at the end a person at the console chooses between creating the admin account there or in the browser.
+
+For people at a terminal: `curl -fsSL https://l8b.in | bash` ([quickstart](https://l8bin.com/quickstart)) offers to create the admin account right there; `l8b setup --server <url>` does the same from any terminal and asks for the setup code.
 
 ## Deploying a repo (new vs existing)
 
@@ -71,7 +87,7 @@ without touching user content).
 
 ## CLI (manual / advanced)
 
-Install only for terminal-first or CI use — agents should prefer the MCP path above. Install via `curl -fsSL https://l8b.in | bash -s cli` (Windows: `iex "& { $(irm https://l8b.in/windows.ps1) } -Cli"`) or build from source. Auth: `l8b login --server <url> --pair` (device pairing — agent-safe: it prints a code and the /connect approval URL to relay to the user, then returns once approved; the user picks the scope) or `L8B_TOKEN` env / `--token` (existing token).
+Install only for terminal-first or CI use — agents should prefer the MCP path above. Install via `curl -fsSL https://l8b.in | bash -s cli` (Windows: `iex "& { $(irm https://l8b.in/windows.ps1) } -Cli"`) or build from source. Auth: `l8b login --server <url> --pair [--scope read|deploy|manage|admin]` (device pairing — agent-safe: it prints a code and the /connect approval URL to relay to the user, then returns once approved; `--scope` only pre-selects, the user picks the scope on that page — and on a just-installed server they also enter its setup code there), `l8b config set --server <url> --token <token>` (store an existing token), or `L8B_TOKEN` env / `--token` (existing token).
 
 Commands (project flags default to `l8b.toml`, created by `l8b init`):
 - `l8b init` — Write `l8b.toml` project defaults (project, node, server); prompts for the server when several logins are stored or none is; `--mcp` also emits the workspace `.mcp.json`; `--agents` adds (or refreshes) a managed `## Deploying (LiteBin)` section in `AGENTS.md` — user content is never removed
@@ -81,12 +97,13 @@ Commands (project flags default to `l8b.toml`, created by `l8b init`):
 - `l8b status [--wait] [--healthy]` — Project status; --wait polls (exit 0 only when running), --healthy probes the URL
 - `l8b logs [--tail N] [--service S] [--deploy]` — Container or deploy logs
 - `l8b url` — The project's managed URL (background projects have none)
-- `l8b env list` / `l8b env push --file|--stdin [--replace] [--apply]` — Runtime env (write-only values)
+- `l8b env list [project]` / `l8b env push [project] --file <path>|--stdin [--replace] [--apply]` — Runtime env (write-only values)
 - `l8b stop | start | restart` — Lifecycle (restart applies pending .env changes; stop is idempotent)
 - `l8b domain set <domain>` / `l8b domain remove` — Custom domain management
 - `l8b platform domain set <domain> [--ack-dns]` / `l8b platform domain show` — Change or show the server's platform domain (admin scope; old URLs die, sign in again on the new host)
+- `l8b update` — Install the latest release: no flag updates this CLI, `--check` only reports, `--server` stages the master update (admin scope), `--agent <name>` / `--all-agents` update nodes. A staged update applies on restart: add `--restart` to do it at once, or `--restart-only` later
 - `l8b delete --yes` — Delete project + containers + volumes (admin scope)
-- `l8b login --server <url> [--pair]` — Device pairing (approve at /connect); `--pair` skips the interactive menu so agents can run it headlessly; username/password without `--pair`. `l8b setup --server <url>` bootstraps a fresh server
+- `l8b login --server <url> [--pair] [--scope read|deploy|manage|admin]` — Device pairing (approve at /connect); `--pair` skips the interactive menu so agents can run it headlessly; `--scope` pre-selects the scope there; username/password without `--pair`. `l8b setup --server <url>` is for a person at a terminal: on a fresh server it asks for the setup code, creates the admin account, then pairs
 - `l8b doctor` — Environment sanity checks with recovery hints
 - `l8b logout` / `l8b config` / `l8b cleanup` — Session and config management
 

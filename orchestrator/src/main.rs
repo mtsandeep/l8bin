@@ -19,6 +19,7 @@ mod platform;
 mod rate_limit;
 mod routes;
 mod routing_helpers;
+mod setup_code;
 mod sleep;
 mod status;
 mod validation;
@@ -107,19 +108,8 @@ async fn main() -> anyhow::Result<()> {
     let first_arg = std::env::args().nth(1);
     match first_arg.as_deref() {
         Some("reset-password") => return cli::reset_password().await,
-        Some("create-admin") => {
-            let mut with_token = false;
-            for arg in std::env::args().skip(2) {
-                match arg.as_str() {
-                    "--token" => with_token = true,
-                    _ => {
-                        eprintln!("usage: litebin-orchestrator create-admin [--token]");
-                        std::process::exit(2);
-                    }
-                }
-            }
-            return cli::create_admin(with_token).await;
-        }
+        Some("create-admin") => return cli::create_admin().await,
+        Some("setup-code") => return cli::setup_code().await,
         Some("set-domain") => {
             let domain = std::env::args().nth(2);
             match domain {
@@ -144,7 +134,9 @@ async fn main() -> anyhow::Result<()> {
         Some("dns") => return litebin_common::dns_server::run().await,
         Some(other) if !other.starts_with('-') => {
             eprintln!("unknown subcommand: {other}");
-            eprintln!("available subcommands: reset-password, create-admin, set-domain, set-dashboard-subdomain, dns");
+            eprintln!(
+                "available subcommands: reset-password, create-admin, setup-code, set-domain, set-dashboard-subdomain, dns"
+            );
             eprintln!("run with no arguments to start the orchestrator server");
             std::process::exit(2);
         }
@@ -225,6 +217,11 @@ async fn main() -> anyhow::Result<()> {
     .bind(&config.poke_subdomain)
     .execute(&db)
     .await?;
+
+    // A server with no admin can only be claimed with a setup code.
+    if let Some(notice) = setup_code::startup_notice(&db).await? {
+        tracing::info!("{notice}");
+    }
 
     // Platform hostname settings: seed from env once, then prefer DB
     let platform = platform::load_platform_settings(&db, &config).await?;

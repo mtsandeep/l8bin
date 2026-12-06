@@ -47,7 +47,7 @@ Flip **Temporary mode** in the wizard, or run:
 l8b platform domain sslip
 ```
 
-The server computes `{ip-with-dashes}.sslip.io` from its public IP and switches to master proxy — no domain or DNS needed (sslip.io hostnames resolve globally). Use it when a domain expires or to run LiteBin before deciding on a domain; switch to a real domain later through the same wizard. Let's Encrypt rate limits make sslip domains unsuitable for production traffic.
+The server computes `{ip-with-dashes}.sslip.io` from its public IP and switches to master proxy — no domain or DNS needed (sslip.io hostnames resolve globally). Use it when a domain expires or to run LiteBin before deciding on a domain; switch to a real domain later through the same wizard. Let's Encrypt rate limits make sslip domains unsuitable for production traffic. A fresh install can start here too: `curl -fsSL https://l8b.in | sudo bash -s master --auto-domain`.
 
 On the server itself (SSH, no dashboard or CLI login needed):
 

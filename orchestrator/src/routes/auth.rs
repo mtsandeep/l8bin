@@ -103,16 +103,24 @@ pub struct RegisterRequest {
     pub username: String,
     pub password: String,
     pub email: Option<String>,
+    /// Setup code printed by the installer, or by `litebin-orchestrator setup-code`.
+    pub setup_code: String,
+}
+
+type RegisterError = (StatusCode, Json<serde_json::Value>);
+
+fn register_error(status: StatusCode, message: &str) -> RegisterError {
+    (status, Json(serde_json::json!({ "error": message })))
 }
 
 #[utoipa::path(
     post,
     path = "/auth/register",
     request_body = RegisterRequest,
-    description = "Create the initial admin user. Only allowed while no users exist.",
+    description = "Create the initial admin user. Only allowed while no users exist, and requires the setup code printed by the installer.",
     responses(
         (status = 200, description = "Registration successful", body = LoginResponse),
-        (status = 403, description = "Registration forbidden"),
+        (status = 403, description = "An account already exists, or the setup code is wrong"),
         (status = 500, description = "Internal server error"),
     ),
     tag = "auth",
@@ -121,15 +129,19 @@ pub async fn register(
     mut auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Json(req): Json<RegisterRequest>,
-) -> Result<Json<LoginResponse>, StatusCode> {
+) -> Result<Json<LoginResponse>, RegisterError> {
     // Only allow registration when no users exist (initial admin setup)
-    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let user_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.db).await.map_err(internal_error)?;
 
     if user_count > 0 {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(register_error(StatusCode::FORBIDDEN, "an admin account already exists"));
+    }
+
+    // The code stops anyone but the installer's operator from claiming a fresh server.
+    let code_ok = crate::setup_code::verify(&state.db, &req.setup_code).await.map_err(internal_error)?;
+    if !code_ok {
+        return Err(register_error(StatusCode::FORBIDDEN, "invalid setup code"));
     }
 
     let backend = PasswordBackend::new(state.db.clone());
@@ -138,17 +150,24 @@ pub async fn register(
         Ok(u) => u,
         Err(e) => {
             tracing::error!("Register create user error: {:?}", e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(internal_error(e));
         }
     };
 
     // Auto-login after registration
     if auth_session.login(&user).await.is_err() {
         tracing::error!("Failed to create session after registration");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        return Err(register_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to create session"));
     }
 
+    crate::setup_code::consume(&state.db).await;
+
     Ok(Json(LoginResponse { user: user.into() }))
+}
+
+fn internal_error<E: std::fmt::Debug>(e: E) -> RegisterError {
+    tracing::error!("Registration failed: {:?}", e);
+    register_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]

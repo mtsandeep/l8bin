@@ -35,11 +35,12 @@ fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "setup",
-            description: "One-time LiteBin configuration: authenticate and bind this workspace to a server. Call with no arguments first — the result reports `state` (unconfigured | needs_binding | ambiguous | misconfigured | pairing_pending | configured) plus a `next` instruction to follow. {\"server\": url} starts device pairing (returns approval_url — have the user open it; they pick the token scope); {\"server\": url, \"complete\": true} finishes after approval (polls up to 60s; re-call while pairing_pending); {\"server\": url, \"action\": \"bind\"} binds an existing login. Idempotent.",
+            description: "One-time LiteBin configuration: authenticate and bind this workspace to a server. Call with no arguments first — the result reports `state` (unconfigured | needs_binding | ambiguous | misconfigured | pairing_pending | configured) plus a `next` instruction to follow. {\"server\": url} starts device pairing (returns approval_url — have the user open it; they pick the token scope). On a server that has no admin account yet (just installed) also pass its setup code: {\"server\": url, \"setup_code\": code} — the approval_url then creates the admin account and shows the approval in one visit. {\"server\": url, \"complete\": true} finishes after approval (polls up to 60s; re-call while pairing_pending); {\"server\": url, \"action\": \"bind\"} binds an existing login. Idempotent.",
             schema: json!({
                 "type": "object",
                 "properties": {
                     "server": {"type": "string", "description": "LiteBin server URL, e.g. https://l8bin.com or a self-hosted orchestrator"},
+                    "setup_code": {"type": "string", "description": "Setup code from the installer's setup link — only for a server that has no admin account yet"},
                     "complete": {"type": "boolean", "description": "Finish pairing: poll for approval, store the credential, write `server` into l8b.toml"},
                     "action": {"type": "string", "enum": ["status", "bind"], "description": "status: same as no arguments; bind: bind an existing login without pairing"},
                     "scope": {"type": "string", "enum": ["read", "deploy", "manage", "admin"], "description": "Scope suggested when pairing (default manage; the approver decides)"}
@@ -47,8 +48,13 @@ fn tools() -> Vec<Tool> {
             }),
             invoke: |a| {
                 let mut argv = vec!["__setup".into(), "--json".into()];
+                // The setup code goes on stdin: argv is readable from the process list.
+                let stdin = a["setup_code"].as_str().map(str::to_string);
                 if let Some(v) = a["server"].as_str() {
-                    argv.push(format!("--server={v}"));
+                    argv.push(format!("--server-url={v}"));
+                }
+                if stdin.is_some() {
+                    argv.push("--setup-code-stdin".into());
                 }
                 if a["complete"].as_bool() == Some(true) {
                     argv.push("--complete".into());
@@ -59,7 +65,7 @@ fn tools() -> Vec<Tool> {
                 if let Some(v) = a["scope"].as_str() {
                     argv.push(format!("--scope={v}"));
                 }
-                (argv, None)
+                (argv, stdin)
             },
         },
         Tool {
@@ -490,8 +496,21 @@ mod tests {
             (tool.invoke)(&json!({"server": "https://a.io", "complete": true, "action": "bind", "scope": "read"}));
         assert_eq!(
             argv,
-            vec!["__setup", "--json", "--server=https://a.io", "--complete", "--action=bind", "--scope=read"]
+            vec!["__setup", "--json", "--server-url=https://a.io", "--complete", "--action=bind", "--scope=read"]
         );
+
+        let secret = "9f3c-secret-value";
+        let (argv, stdin) = (tool.invoke)(&json!({"server": "https://a.io", "setup_code": secret}));
+        assert_eq!(argv, vec!["__setup", "--json", "--server-url=https://a.io", "--setup-code-stdin"]);
+        assert_eq!(stdin.as_deref(), Some(secret));
+        assert!(!argv.iter().any(|arg| arg.contains(secret)), "the setup code leaked into argv: {argv:?}");
+
+        // Unknown inputs such as "token" are ignored.
+        let (_, stdin) = (tool.invoke)(&json!({"server": "https://a.io"}));
+        assert_eq!(stdin, None);
+        let (argv, stdin) = (tool.invoke)(&json!({"server": "https://a.io", "token": secret}));
+        assert_eq!(argv, vec!["__setup", "--json", "--server-url=https://a.io"]);
+        assert_eq!(stdin, None);
 
         // setup is advertised first — agents skim tools/list top-down
         assert_eq!(all.first().unwrap().name, "setup");

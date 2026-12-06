@@ -12,9 +12,9 @@
 #   -DashboardSub <sub>      Dashboard subdomain (default: l8bin)
 #   -InstallDir <path>       Install directory (default: ~/litebin)
 #   -Clean                   Remove installed containers and files
-#   -CreateAdmin             Create the 'admin' account with a generated password, printed at the end
-#   -CreateAdminToken        Also create an admin-scope access token, printed at the end (implies -CreateAdmin)
-#   -CreateAdmin / -CreateAdminToken make the install non-interactive and only bootstrap a fresh server.
+#   -CreateAdmin             Create the 'admin' account with a generated password. Console output only;
+#                            otherwise skipped and a one-time setup link is printed. Non-interactive,
+#                            and only bootstraps a fresh server.
 #
 #   L8B_VERSION=v0.x.x (env var) pins the release instead of latest (any mode).
 #
@@ -35,8 +35,7 @@ param(
     [switch]$Certs,
     [switch]$Update,
     [switch]$SkipHosts,
-    [switch]$CreateAdmin,
-    [switch]$CreateAdminToken
+    [switch]$CreateAdmin
 )
 
 if ($Cli) { $Component = "cli" }
@@ -44,9 +43,6 @@ elseif ($Master) { $Component = "master" }
 elseif ($Agent) { $Component = "agent" }
 elseif ($Certs) { $Component = "certs" }
 elseif ($Update) { $Component = "update" }
-
-# A token needs an owner: minting one bootstraps the admin account too.
-if ($CreateAdminToken) { $CreateAdmin = $true }
 
 $ErrorActionPreference = "Stop"
 $Repo = "mtsandeep/l8bin"
@@ -212,10 +208,14 @@ function Invoke-ComposeUp([string]$Dir) {
     } finally { Pop-Location }
 }
 
+# True when output goes to a person's console: the only place a generated password may be printed.
+function Test-ConsoleOutput {
+    try { return -not [Console]::IsOutputRedirected } catch { return $false }
+}
+
 # Runs create-admin in the container; returns its key=value stdout, or $null on failure.
-function Invoke-CreateAdmin([string]$Dir, [bool]$WithToken) {
+function Invoke-CreateAdmin([string]$Dir) {
     $orchArgs = @("/app/litebin-orchestrator", "create-admin")
-    if ($WithToken) { $orchArgs += "--token" }
 
     Write-Info "Creating admin account..."
     # stderr output would become terminating errors under "Stop" in Windows PowerShell.
@@ -244,6 +244,27 @@ function Invoke-CreateAdmin([string]$Dir, [bool]$WithToken) {
         return $null
     }
     return $result
+}
+
+# Runs setup-code in the container: the code, "" when an admin exists, or $null when the server gave no usable answer.
+function Invoke-SetupCode([string]$Dir) {
+    # Same as Invoke-CreateAdmin: "Stop" would turn stderr into terminating errors.
+    $ErrorActionPreference = "Continue"
+    Push-Location $Dir
+    try {
+        $out = @(docker compose exec -T orchestrator /app/litebin-orchestrator setup-code 2>$null | ForEach-Object { "$_" })
+        $exitCode = $LASTEXITCODE
+    } finally { Pop-Location }
+
+    $result = @{}
+    foreach ($line in $out) {
+        if ($line -match '^([a-z_]+)=(.*)$') { $result[$Matches[1]] = $Matches[2] }
+    }
+    if ($exitCode -ne 0) { return $null }
+    if ([string]$result["status"] -eq "exists") { return "" }
+    $code = [string]$result["setup_code"]
+    if ($code) { return $code }
+    return $null
 }
 
 # -- Generated files -----------------------------------------------------------
@@ -591,16 +612,6 @@ ROUTING_MODE=master_proxy
     $DashboardUrl = if ($isLocal) { "http://${DashboardSub}.localhost" } else { "https://${DashboardSub}.${Domain}" }
     $LoginUrl = if ($isLocal) { "http://localhost:5080" } else { $DashboardUrl }
 
-    # -- Admin account (-CreateAdmin / -CreateAdminToken) ------------------------
-    $Admin = $null
-    if ($CreateAdmin) {
-        $Admin = Invoke-CreateAdmin $TargetDir ([bool]$CreateAdminToken)
-        if (-not $Admin) {
-            Write-Err "Create the admin account at the dashboard instead: $DashboardUrl"
-            exit 1
-        }
-    }
-
     Write-Host ""
     Write-Host "  LiteBin is running!" -ForegroundColor Green
     Write-Host ""
@@ -608,41 +619,64 @@ ROUTING_MODE=master_proxy
     if ($isLocal) {
         Write-Host "  API (direct fallback): http://localhost:5080" -ForegroundColor DarkGray
     }
+
+    # -- Admin account ----------------------------------------------------------
+    $Admin = $null
+    $adminSkipped = $false
+    if ($CreateAdmin) {
+        if (Test-ConsoleOutput) {
+            $Admin = Invoke-CreateAdmin $TargetDir
+            if (-not $Admin) { Write-Warning "Admin account not created here - create it from the link below." }
+        } else {
+            $adminSkipped = $true
+        }
+    } elseif (Test-ConsoleOutput) {
+        Write-Host ""
+        Write-Host "  Admin account:"
+        Write-Host "    1) Create it here (username 'admin', generated password shown once)"
+        Write-Host "    2) Create it yourself in the browser (one-time link)"
+        $adminChoice = Read-Host "  Choose [1]"
+        if ($adminChoice -ne "2") {
+            $Admin = Invoke-CreateAdmin $TargetDir
+            if (-not $Admin) { Write-Warning "Admin account not created here - create it from the link below." }
+        }
+    }
+
     Write-Host ""
     Write-Host "  Next steps:"
     $step = 1
-    if ($CreateAdmin) {
-        $adminStatus = [string]$Admin["status"]
+    $adminStatus = if ($Admin) { [string]$Admin["status"] } else { "" }
+    if ($adminStatus -eq "created") {
         $adminUser = [string]$Admin["username"]
         $adminPassword = [string]$Admin["password"]
-        $adminToken = [string]$Admin["token"]
-        $adminUsers = [string]$Admin["users"]
         Write-Host ""
-        if ($adminStatus -eq "created") {
-            Write-Host "  Admin account created - save these now; they are shown once." -ForegroundColor Green
-            Write-Host ""
-            Write-Host "    Username:  $adminUser"
-            Write-Host "    Password:  $adminPassword"
-            if ($adminToken) {
-                Write-Host "    Token:     $adminToken"
-                Write-Host "    (scope: admin - revoke it any time in Dashboard > Settings > Access Tokens)" -ForegroundColor DarkGray
-            }
-            Write-Host ""
-            Write-Host "    $step. Log in at the dashboard with the admin account above"
-        } else {
-            Write-Warning "Admin account not created - this server already has $adminUsers user(s)."
-            Write-Host "  Manage accounts and access tokens in the dashboard: $DashboardUrl"
-            Write-Host ""
-            Write-Host "    $step. Log in at the dashboard"
-        }
+        Write-Host "  Admin account created - save these now; they are shown once." -ForegroundColor Green
+        Write-Host ""
+        Write-Host "    Username:  $adminUser"
+        Write-Host "    Password:  $adminPassword"
+        Write-Host ""
+        Write-Host "    $step. Log in at the dashboard with the admin account above"
         $step++
-        if ($adminToken) {
-            Write-Host "    $step. Connect the CLI with the token (no browser needed):"
-            Write-Host "       l8b config set --server $LoginUrl --token $adminToken" -ForegroundColor Cyan
-            $step++
-        }
+    } elseif ($Admin) {
+        $adminUsers = [string]$Admin["users"]
+        Write-Warning "Admin account not created - this server already has $adminUsers user(s)."
+        Write-Host "    $step. Log in at the dashboard"
+        $step++
     } else {
-        Write-Host "    $step. Open the dashboard and create an admin account"
+        $setupCode = Invoke-SetupCode $TargetDir
+        if ($setupCode) {
+            Write-Host "    $step. Create your admin account - open this one-time link:"
+            Write-Host "       $DashboardUrl/?setup_code=$setupCode" -ForegroundColor Cyan
+            if ($adminSkipped) {
+                Write-Host "       (-CreateAdmin was skipped: it prints a password, so it only runs on a console)" -ForegroundColor DarkGray
+            }
+        } elseif ($null -ne $setupCode) {
+            Write-Host "    $step. Log in at the dashboard"
+        } else {
+            Write-Host "    $step. Open the dashboard and create an admin account."
+            Write-Host "       It asks for a setup code; print one with:"
+            Write-Host "       cd $TargetDir && docker compose exec -T orchestrator /app/litebin-orchestrator setup-code" -ForegroundColor DarkGray
+        }
         $step++
     }
     Write-Host "    $step. Login via CLI:"

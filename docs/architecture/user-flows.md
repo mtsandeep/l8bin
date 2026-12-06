@@ -96,8 +96,11 @@ Polling + webhook flip the connection back to the "install" state automatically.
 
 ## AI Agent Flows
 
+### AG0. First run
+Agent installs the server (`master --domain <domain>`, or `--auto-domain` for the sslip tryout) and relays the one-time setup link → the owner opens it, creates the admin account with their own password and approves the agent's pairing in one browser visit → the agent receives its token. Nothing reusable passes through the agent during the install.
+
 ### AG1. Device-flow pairing
-Agent (`l8b login` or MCP `setup`) gets a short-lived code → user approves at `/connect` in an authenticated browser, choosing scope (and optional project binding) → the agent's next poll receives the token exactly once. Multiple pairings coexist; codes expire.
+Agent (`l8b login` or MCP `setup`) gets a short-lived code → user approves at `/connect` in an authenticated browser, the scope asked for is pre-selected, with optional project binding (approving `admin` needs an explicit confirm) → the agent's next poll receives the token exactly once. Multiple pairings coexist; codes expire.
 
 ### AG2. Agent deploy loop
 `deploy` → `status --wait --healthy` (exit 0 only when serving 2xx) → `logs` → `env push --apply` → `restart`. Every step is non-interactive and machine-readable (`--json`); failures carry a recovery hint.

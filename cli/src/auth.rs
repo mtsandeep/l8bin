@@ -756,15 +756,22 @@ mod target_tests {
             user_code: "L8B-ABC123".into(),
             interval: 5,
             expires_at: crate::config::unix_now() + 600,
+            setup_code: Some("SETUPCODE".into()),
         };
         let text = toml::to_string_pretty(&session).unwrap();
         let parsed: crate::config::PairingSession = toml::from_str(&text).unwrap();
         assert_eq!(parsed.device_code, "dc-1");
-        assert_eq!(parsed.approval_url(), "https://a.io/connect?code=L8B-ABC123");
+        assert_eq!(parsed.approval_url(), "https://a.io/connect?code=L8B-ABC123&setup_code=SETUPCODE");
         assert!(!parsed.expired());
 
         let expired = crate::config::PairingSession { expires_at: crate::config::unix_now() - 1, ..session };
         assert!(expired.expired());
+
+        // A session file from before setup codes: no code, plain approval link.
+        let stripped = text.replace("setup_code = \"SETUPCODE\"\n", "");
+        let parsed: crate::config::PairingSession = toml::from_str(&stripped).unwrap();
+        assert_eq!(parsed.setup_code, None);
+        assert_eq!(parsed.approval_url(), "https://a.io/connect?code=L8B-ABC123");
 
         // interval falls back when absent (older file)
         let stripped = text.replace("interval = 5\n", "");

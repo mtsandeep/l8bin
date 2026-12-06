@@ -13,7 +13,7 @@ use sqlx::SqlitePool;
 
 use crate::AppState;
 use crate::copy_engine::{self, NodeRef};
-use crate::tests::helpers::{build_router, build_test_state, test_config};
+use crate::tests::helpers::{TEST_SETUP_CODE, build_router, build_test_state, test_config};
 
 const COMPOSE: &str = "services:\n  web:\n    image: nginx:1.27\n";
 
@@ -148,7 +148,9 @@ async fn register_agent(state: &AppState, db: &SqlitePool, port: u16) -> String 
 async fn insert_remote_compose_project(server: &TestServer, db: &SqlitePool, id: &str, node_id: &str) {
     server
         .post("/auth/register")
-        .json(&serde_json::json!({"username": "tester", "password": "test-password-123"}))
+        .json(
+            &serde_json::json!({"username": "tester", "password": "test-password-123", "setup_code": TEST_SETUP_CODE}),
+        )
         .await;
     server.post("/auth/login").json(&serde_json::json!({"username": "tester", "password": "test-password-123"})).await;
     let user_id: String = sqlx::query_scalar("SELECT id FROM users LIMIT 1").fetch_one(db).await.unwrap();

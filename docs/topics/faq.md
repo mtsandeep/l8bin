@@ -291,7 +291,7 @@ cd /opt/litebin && docker compose up -d --force-recreate
 
 ### 4. Domain — enter it manually at install
 
-The installer's tryout domain auto-detection reads an IPv4 address (on IPv6-only hosts behind NAT64 it picks the gateway's IP). Skip the tryout prompt and enter either a real domain or the dashed-IPv6 sslip form of your address:
+The installer's tryout domain auto-detection reads an IPv4 address (on IPv6-only hosts behind NAT64 it picks the gateway's IP). Skip the tryout (answer "Yes" at the prompt; unattended, avoid `--auto-domain`) and pass either a real domain or the dashed-IPv6 sslip form of your address with `--domain`:
 
 ```bash
 IP6=$(curl -6 -s https://api64.ipify.org)

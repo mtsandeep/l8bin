@@ -18,6 +18,9 @@ use crate::platform::{PlatformHandle, PlatformSettings};
 use litebin_common::docker::DockerManager;
 use litebin_common::routing::{MasterProxyRouter, RoutingProvider};
 
+/// Registration demands a setup code until the first user exists; tests share a fixed one.
+pub(crate) const TEST_SETUP_CODE: &str = "TESTSETUPCODE2345";
+
 /// Spin up an in-memory DB, run migrations, and return both the TestServer and the DB pool.
 /// Use this when tests need to insert rows directly (e.g. to set up project fixtures).
 pub async fn test_server_with_db() -> (TestServer, SqlitePool) {
@@ -44,6 +47,11 @@ pub(crate) async fn test_server_with_db_config(config: Config) -> (TestServer, S
 pub(crate) async fn build_test_state(config: Config) -> (AppState, SqlitePool) {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
     sqlx::migrate!("src/db/migrations").run(&db).await.unwrap();
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('setup_code_hash', ?)")
+        .bind(crate::setup_code::hash(TEST_SETUP_CODE))
+        .execute(&db)
+        .await
+        .unwrap();
 
     // Register local node so select_node works
     let now = chrono::Utc::now().timestamp();
@@ -133,6 +141,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/caddy/ask", get(routes::caddy::ask))
         .route("/auth/login", post(routes::auth::login))
         .route("/auth/register", post(routes::auth::register))
+        .route("/auth/setup", get(routes::auth::setup_check))
         .route("/auth/device/start", post(routes::device_auth::start_device_flow))
         .route("/auth/device/token", post(routes::device_auth::poll_device_token));
 

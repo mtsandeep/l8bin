@@ -6,7 +6,19 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- **Headless install** — `master --create-admin` creates the `admin` account with a generated password, and `--create-admin-token` also mints an `admin`-scope token; both are printed at the end and the install runs without prompts (Windows: `-CreateAdmin` / `-CreateAdminToken`). Backed by a new out-of-band `litebin-orchestrator create-admin [--token]` subcommand.
+- **First-run setup code** — a fresh server can only be claimed with a one-time code: `POST /auth/register` answers 403 without it until the first admin exists. The installer ends with a setup link, `litebin-orchestrator setup-code` prints a new code, and only a hash is stored.
+- **Headless install** — `master --domain <domain>` (or `--auto-domain` for the sslip.io tryout) installs without prompts and ends with the setup link, so an agent can install a server and the owner creates the admin account and approves the agent from one link. `--create-admin` creates the `admin` account with a generated password on a terminal only; an interactive install asks whether to create it there or in the browser (Windows: `-CreateAdmin`).
+- **Pairing approval warnings** — the connect page pre-selects the scope the client asked for; approving `admin` needs a confirm, and `manage` gets a short notice.
+- **`setup` MCP tool takes a setup code** — `{"server": url, "setup_code": code}` returns an approval link that creates the admin account and then shows the approval.
+
+### Changed
+
+- **Installer on an existing install** — a run with master flags now stops with "already installed" instead of entering the update flow.
+
+### Fixed
+
+- **OpenAPI spec understated token access** — 90 operations that accept access tokens were declared session-only. Auth is now declared per route group, with a test keeping it in step with `app.rs`; `llms.txt` and the API reference no longer list token CRUD under `admin` scope.
+- **`setup` MCP tool picked up `L8B_SERVER` / `L8B_TOKEN` from the environment** — a plain status call could start pairing or bind the workspace where those are set.
 
 ## [0.4.36] - 2026-11-30
 

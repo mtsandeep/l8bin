@@ -1,11 +1,14 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::test_server;
+use super::helpers::{TEST_SETUP_CODE, test_server};
 
 async fn logged_in_server() -> axum_test::TestServer {
     let server = test_server().await;
-    server.post("/auth/register").json(&json!({"username": "admin", "password": "pass"})).await;
+    server
+        .post("/auth/register")
+        .json(&json!({"username": "admin", "password": "pass", "setup_code": TEST_SETUP_CODE}))
+        .await;
     server.post("/auth/login").json(&json!({"username": "admin", "password": "pass"})).await;
     server
 }

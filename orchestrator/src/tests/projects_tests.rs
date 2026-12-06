@@ -1,12 +1,15 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::{test_server, test_server_with_db};
+use super::helpers::{TEST_SETUP_CODE, test_server, test_server_with_db};
 
 /// Register + login, return the server (session cookie is preserved by TestServer).
 async fn logged_in_server() -> axum_test::TestServer {
     let server = test_server().await;
-    server.post("/auth/register").json(&json!({"username": "testuser", "password": "pass"})).await;
+    server
+        .post("/auth/register")
+        .json(&json!({"username": "testuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
+        .await;
     server.post("/auth/login").json(&json!({"username": "testuser", "password": "pass"})).await;
     server
 }
@@ -66,7 +69,10 @@ async fn project_lifecycle_via_db() {
 /// Register + login using the server that also exposes the DB pool.
 async fn logged_in_server_with_db() -> (axum_test::TestServer, sqlx::SqlitePool) {
     let (server, db) = test_server_with_db().await;
-    server.post("/auth/register").json(&json!({"username": "testuser", "password": "pass"})).await;
+    server
+        .post("/auth/register")
+        .json(&json!({"username": "testuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
+        .await;
     server.post("/auth/login").json(&json!({"username": "testuser", "password": "pass"})).await;
     (server, db)
 }

@@ -26,6 +26,7 @@ export default function ConnectPage() {
   const cellRefs = useRef<(HTMLInputElement | null)[]>([]);
   const [phase, setPhase] = useState<Phase>({ kind: 'entry' });
   const [scope, setScope] = useState<ScopeId>('deploy');
+  const [adminConfirmed, setAdminConfirmed] = useState(false);
   const [projects, setProjects] = useState<{ id: string; name: string | null }[]>([]);
   const [projectId, setProjectId] = useState('');
 
@@ -88,6 +89,7 @@ export default function ConnectPage() {
     try {
       const request = await lookupDeviceRequest(`L8B-${chars.join('')}`);
       setScope(request.suggested_scope);
+      setAdminConfirmed(false);
       setPhase({ kind: 'review', request });
     } catch (err) {
       setPhase({ kind: 'error', message: err instanceof Error ? err.message : 'Lookup failed' });
@@ -109,6 +111,7 @@ export default function ConnectPage() {
 
   const decide = async (approve: boolean) => {
     if (phase.kind !== 'review') return;
+    if (approve && scope === 'admin' && !adminConfirmed) return;
     setPhase({ kind: 'submitting', request: phase.request });
     try {
       await approveDeviceRequest({
@@ -240,6 +243,31 @@ export default function ConnectPage() {
                 ))}
               </div>
 
+              {scope === 'admin' && (
+                <label className="flex items-start gap-2.5 mb-4 px-3 py-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={adminConfirmed}
+                    onChange={(e) => setAdminConfirmed(e.target.checked)}
+                    disabled={phase.kind === 'submitting'}
+                    className="mt-0.5 accent-rose-500"
+                  />
+                  <span className="text-xs text-rose-300">
+                    Admin can delete projects, manage nodes, run backups and restores, and change platform settings. I
+                    want this client to have that access.
+                  </span>
+                </label>
+              )}
+
+              {scope === 'manage' && (
+                <div className="flex items-start gap-2 mb-4 px-3 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/20">
+                  <AlertTriangle size={14} className="text-amber-400 shrink-0 mt-0.5" />
+                  <p className="text-xs text-slate-400">
+                    Manage can read and change every project's environment variables and deploy code to this server.
+                  </p>
+                </div>
+              )}
+
               <div className="mb-5">
                 <label htmlFor="connect-project" className="block text-xs font-medium text-slate-400 mb-1.5">
                   Restrict to project (optional)
@@ -275,7 +303,7 @@ export default function ConnectPage() {
                 <button
                   type="button"
                   onClick={() => decide(true)}
-                  disabled={phase.kind === 'submitting'}
+                  disabled={phase.kind === 'submitting' || (scope === 'admin' && !adminConfirmed)}
                   className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-violet-600 text-white hover:bg-violet-500 disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   {phase.kind === 'submitting' ? <Loader2 size={14} className="animate-spin" /> : null}

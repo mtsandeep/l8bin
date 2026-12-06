@@ -5,12 +5,14 @@ use axum::http::StatusCode;
 use axum_test::TestServer;
 use sqlx::SqlitePool;
 
-use crate::tests::helpers::test_server_with_db;
+use crate::tests::helpers::{TEST_SETUP_CODE, test_server_with_db};
 
 async fn login(server: &TestServer) {
     server
         .post("/auth/register")
-        .json(&serde_json::json!({"username": "tester", "password": "test-password-123"}))
+        .json(
+            &serde_json::json!({"username": "tester", "password": "test-password-123", "setup_code": TEST_SETUP_CODE}),
+        )
         .await;
     server.post("/auth/login").json(&serde_json::json!({"username": "tester", "password": "test-password-123"})).await;
 }

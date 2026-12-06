@@ -1,14 +1,14 @@
 # AI-Native LiteBin
 
-LiteBin is fully operable by a coding agent: deploy → verify → troubleshoot → set env → restart runs end-to-end with no dashboard visits and no SSH. The recurring loop is 100% agent; one-time trust anchors stay human.
+LiteBin is fully operable by a coding agent: deploy → verify → troubleshoot → set env → restart runs end-to-end with no dashboard visits and no SSH. Given root SSH to a fresh VPS it installs the server too ([llms.txt](../../llms.txt), "Installing a LiteBin server"); the owner then sets the admin password and approves the agent in a single browser visit. The recurring loop is 100% agent; one-time trust anchors stay human.
 
-| Done by agent (every deploy) | Done by human (once per server lifetime) |
+| Done by agent | Done by human |
 |---|---|
-| Build, deploy, verify healthy | Install server (installer), DNS records |
-| Read logs, diagnose failures | Create admin account |
-| Set/update runtime env | Approve agent pairing (device flow) |
-| Restart/stop/start | Hold secrets (env files / sops keys) |
-| Domains (`l8b domain set`) | Custom-domain DNS (master_proxy mode — LiteBin can't touch arbitrary DNS providers) |
+| Build, deploy, verify healthy | Granting root SSH to a fresh server |
+| Install server (`master --domain <domain>`, or `--auto-domain` for the sslip tryout), relay the one-time setup link | Create the admin account (own password) from that link |
+| Read logs, diagnose failures | Approve agent pairing (device flow — the page shows the scope asked for) |
+| Set/update runtime env | DNS records (platform domain; custom domains — master_proxy mode can't touch arbitrary DNS providers) |
+| Restart/stop/start, domains (`l8b domain set`) | Hold secrets (env files / sops keys) |
 
 Entry points: [agents.md](../topics/agents.md) (drop-in AGENTS.md template + MCP wiring), [cli-reference.md](../reference/cli-reference.md) (verbs + flags), [api-reference.md](../reference/api-reference.md) (HTTP surface + scopes).
 
@@ -27,10 +27,10 @@ Route groups in [`orchestrator/src/app.rs`](../../orchestrator/src/app.rs) — s
 
 Rules:
 
-- Token CRUD is session-only — tokens must not mint tokens. `admin` tokens are minted only via a dashboard session (pairing approval shows an explicit warning).
+- Token CRUD is session-only — tokens must not mint tokens. `admin` tokens are minted only via a dashboard session, and approving `admin` on the pairing page takes an explicit confirm.
 - `GET /settings` is admin-only and carries Cloudflare secrets; `GET /meta` (read) is the safe URL-computation endpoint (`domain`, `dashboard_subdomain`, `poke_subdomain`, `routing_mode`, `version`).
 - `POST /projects` binds a session user; deploy endpoints stage projects instead, so token deploys never need it.
-- Sessions pass everything (dashboard back-compat). Session-only groups redirect to login (307); agents only touch the scope-guarded groups, which are 401-JSON clean.
+- Sessions pass everything (dashboard back-compat). Session-only groups redirect to login (307); agents only touch the scope-guarded groups, which are 401-JSON clean. The OpenAPI spec mirrors this per operation (`security`: session-only, session-or-token, or public).
 
 ## Machine output contract
 
@@ -60,13 +60,27 @@ Threat model: transit, read-back, scope abuse, filesystem perms, and audit are d
 
 GitHub-CLI-style device flow ([`orchestrator/src/routes/device_auth.rs`](../../orchestrator/src/routes/device_auth.rs), [`cli/src/auth.rs`](../../cli/src/auth.rs)):
 
-1. CLI posts `/auth/device/start` → prints `{server}/connect?code=L8B-XXXXXX` (122-bit device code, 600 s TTL).
-2. User opens the URL in a browser that already has the dashboard session; the connect page shows scope radio + project binding and "only approve codes you initiated".
-3. CLI polls `/auth/device/token` until approved, stores the token.
+1. Client posts `/auth/device/start` (optionally with the scope it wants) → prints `{server}/connect?code=L8B-XXXXXX` (122-bit device code, 600 s TTL).
+2. User opens the URL in a browser where they are logged into the dashboard; the connect page shows the client name and the scope it asked for, a scope selector, optional project binding, and "only approve codes you initiated". The scope asked for is pre-selected; `manage` carries a short notice, and approving `admin` takes a confirm checkbox.
+3. Client polls `/auth/device/token` until approved, stores the token.
 
-Logins are stored per server and coexist — no logout dance to switch instances; `server` in `l8b.toml` binds the workspace. CI keeps `L8B_SERVER` + `L8B_TOKEN` env vars. `l8b setup --server <url>` bootstraps the first admin then pairs (refuses in CI mode — trust boundary stays human).
+Logins are stored per server and coexist — no logout dance to switch instances; `server` in `l8b.toml` binds the workspace. CI keeps `L8B_SERVER` + `L8B_TOKEN` env vars. On a server with no admin yet the approval link also carries the setup code, so the same visit creates the account (next section).
 
 Brute-force/spam defenses ([`orchestrator/src/rate_limit.rs`](../../orchestrator/src/rate_limit.rs)): per-IP fixed-window limits — login 10/min, device/start 5/min, device/token 30/min — plus a 100-cap on pending codes; keyed on the last XFF hop (spoof-proof). Guessing is not the threat (122-bit codes, 256-bit tokens); spam is.
+
+## First run: who becomes admin
+
+A fresh server can only be claimed with a one-time setup code, so the first visitor is not the owner by default. The code is 20 characters (~99 bits), stored only as a SHA-256 hash in `settings.setup_code_hash`, and retired as soon as an account exists ([`orchestrator/src/setup_code.rs`](../../orchestrator/src/setup_code.rs)).
+
+| Step | Who | Where |
+|---|---|---|
+| Issue the code | Orchestrator at startup, or `litebin-orchestrator setup-code` (replaces it) | out-of-band subcommand, no route |
+| Print the one-time link `…/?setup_code=<code>` | Installer, at the end of every install | `install.sh`, `install-windows.ps1` |
+| Create the admin account with their own username and password | Human, in the browser | `POST /auth/register` — 403 without the code |
+| Create `admin` with a generated password | Human at a terminal only: `--create-admin`, or the installer's closing question. Skipped when output is captured | `litebin-orchestrator create-admin` |
+| Get an access token | Agent, through pairing the human approves | device flow above |
+
+The MCP `setup` tool folds the code into its approval link: `{"server": url, "setup_code": code}` returns one URL that creates the account and then shows the approval. Nothing reusable ever passes through the agent: no password, no installer-minted token. The terminal check is a guardrail, not a boundary — root on the box can always reset a password.
 
 ## `l8b.toml` + `init`
 

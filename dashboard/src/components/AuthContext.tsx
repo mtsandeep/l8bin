@@ -12,7 +12,7 @@ interface AuthContextType {
   loading: boolean;
   needsSetup: boolean;
   login: (username: string, password: string) => Promise<void>;
-  register: (username: string, password: string, email?: string) => Promise<void>;
+  register: (username: string, password: string, setupCode: string, email?: string) => Promise<void>;
   logout: () => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   error: string | null;
@@ -79,14 +79,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const register = async (username: string, password: string, email?: string) => {
+  const register = async (username: string, password: string, setupCode: string, email?: string) => {
     setError(null);
     try {
       const response = await fetch(`${API_BASE}/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ username, password, email }),
+        body: JSON.stringify({ username, password, setup_code: setupCode, email }),
       });
 
       if (!response.ok) {

@@ -328,7 +328,7 @@ use utoipa::OpenApi;
             crate::routes::github::runs::BulkStatus,
         )
     ),
-    modifiers(&SecurityAddon),
+    modifiers(&SecurityAddon, &RouteAuthAddon),
 )]
 pub struct ApiDoc;
 
@@ -351,11 +351,93 @@ impl utoipa::Modify for SecurityAddon {
                 SecurityScheme::Http(
                     HttpBuilder::new()
                         .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("deploy token")
-                        .description(Some("Deploy token (CI/CD auth)"))
+                        .bearer_format("access token")
+                        .description(Some(
+                            "Access token: `Authorization: Bearer <token>`. Cumulative scope read < deploy < manage < admin; GET /whoami reports the active one.",
+                        ))
                         .build(),
                 ),
             );
+        }
+    }
+}
+
+/// Who may call a route. Declared here for every operation — the `security(...)`
+/// on handlers predates token scopes and is overwritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAuth {
+    Public,
+    SessionOnly,
+    SessionOrToken,
+}
+
+/// Tokens are rejected here even at `admin` scope. Mirrors the `login_required!`
+/// groups in `app.rs`; `tests/openapi_auth_tests.rs` checks the two agree.
+pub(crate) const SESSION_ONLY: &[&str] = &[
+    "POST /projects",
+    "GET /status",
+    "GET /version/latest",
+    "POST /auth/logout",
+    "GET /auth/me",
+    "POST /auth/change-password",
+    "GET /auth/device",
+    "POST /auth/device/approve",
+    "POST /deploy-tokens",
+    "GET /deploy-tokens",
+    "DELETE /deploy-tokens/{id}",
+    "GET /registries",
+    "POST /registries",
+    "PUT /registries/{id}",
+    "DELETE /registries/{id}",
+    "POST /registries/{id}/test",
+];
+
+/// Routes with no auth at all.
+pub(crate) const PUBLIC: &[&str] = &[
+    "POST /auth/login",
+    "POST /auth/register",
+    "GET /auth/setup",
+    "POST /auth/device/start",
+    "POST /auth/device/token",
+    "GET /health",
+];
+
+pub fn route_auth(method: &str, path: &str) -> RouteAuth {
+    let route = format!("{method} {path}");
+    if SESSION_ONLY.contains(&route.as_str()) {
+        RouteAuth::SessionOnly
+    } else if PUBLIC.contains(&route.as_str()) {
+        RouteAuth::Public
+    } else {
+        RouteAuth::SessionOrToken
+    }
+}
+
+struct RouteAuthAddon;
+
+impl utoipa::Modify for RouteAuthAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::security::SecurityRequirement;
+
+        fn requirement(scheme: &str) -> SecurityRequirement {
+            SecurityRequirement::new(scheme, Vec::<String>::new())
+        }
+
+        for (path, item) in openapi.paths.paths.iter_mut() {
+            for (method, op) in [
+                ("GET", &mut item.get),
+                ("POST", &mut item.post),
+                ("PUT", &mut item.put),
+                ("PATCH", &mut item.patch),
+                ("DELETE", &mut item.delete),
+            ] {
+                let Some(op) = op else { continue };
+                op.security = Some(match route_auth(method, path) {
+                    RouteAuth::Public => Vec::new(),
+                    RouteAuth::SessionOnly => vec![requirement("session_auth")],
+                    RouteAuth::SessionOrToken => vec![requirement("session_auth"), requirement("bearer_token")],
+                });
+            }
         }
     }
 }

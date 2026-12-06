@@ -72,14 +72,16 @@ curl -fsSL https://l8b.in/v0.4.30-beta.1 | bash -s master
 
 Run the master on a Linux VPS as root — the installer sets up Docker if it's missing. The guided walkthrough (prompts, DNS, admin account, first deploy) lives at **[l8bin.com/quickstart](https://l8bin.com/quickstart)**.
 
-**No browser handy?** Add `--create-admin` to create the `admin` account with a generated password at the end of the install, and `--create-admin-token` to also mint an admin-scope access token — both are printed once, and the output ends with a ready-to-run `l8b config set` line. These flags make the install non-interactive (the domain defaults to an `<ip>.sslip.io` tryout unless you pass `--domain`):
+The install ends with a one-time **setup link**: open it to create your admin account with your own username and password. The dashboard's first-run form asks for that setup code, so nobody who merely finds the URL can claim your server. At a terminal the installer also offers to create the account for you (`admin` with a generated password), so you can skip the browser.
+
+**Unattended?** Flags make the install non-interactive — pass your own domain, or `--auto-domain` for the `<ip>.sslip.io` tryout:
 
 ```bash
-curl -fsSL https://l8b.in | sudo bash -s master --create-admin --create-admin-token
-curl -fsSL https://l8b.in | sudo bash -s master --domain example.com --create-admin --create-admin-token
+curl -fsSL https://l8b.in | sudo bash -s master --domain example.com
+curl -fsSL https://l8b.in | sudo bash -s master --auto-domain
 ```
 
-Without these flags the installer is unchanged: the first admin account is created in the dashboard.
+The last line is still the setup link, so an agent can install the server for you and hand you that one link: you set the admin password and approve the agent's access in the same browser visit. `--create-admin` creates the `admin` account with a generated password, but only when the output is a terminal — with captured output (an agent, CI, a log) it is skipped, since a password never goes into captured output.
 
 ## Deploying Apps
 
@@ -159,13 +161,15 @@ cargo check
 docker compose --profile master up -d --build
 ```
 
+The first run has no admin account. The orchestrator logs a one-time setup code (`docker compose logs orchestrator | grep "first-run setup"`) that the dashboard's create-admin form asks for.
+
 On Windows with Docker Desktop, the installer script runs the full stack locally:
 
 ```powershell
 iex (irm https://l8b.in/windows.ps1)   # add -Clean to tear it down
 
-# Non-interactive, with an admin account + admin token printed at the end
-iex "& { $(irm https://l8b.in/windows.ps1) } -CreateAdmin -CreateAdminToken"
+# Non-interactive, with an admin account printed at the end (only on a real console)
+iex "& { $(irm https://l8b.in/windows.ps1) } -CreateAdmin"
 ```
 
 Caddy generates a self-signed cert for `*.localhost` — expect a browser warning.
