@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.37] - 2026-12-07
+
 ### Added
 
 - **First-run setup code** — a fresh server can only be claimed with a one-time code: `POST /auth/register` answers 403 without it until the first admin exists. The installer ends with a setup link, `litebin-orchestrator setup-code` prints a new code, and only a hash is stored.
