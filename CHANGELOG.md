@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stopped compose services restarted on a host reboot** — `restart: unless-stopped` was mapped to Docker's `always`; it now maps correctly, so a stopped or slept service stays stopped. Existing containers pick it up when recreated.
+
 ## [0.4.38] - 2026-12-10
 
 ### Added

@@ -77,12 +77,14 @@ impl ComposeService {
             host_config.cap_drop = Some(caps.clone());
         }
 
-        // Restart policy
+        // Restart policy. `unless-stopped` keeps a manual stop (LiteBin sleep)
+        // sticky across daemon restarts, unlike `always`.
         if let Some(ref policy) = self.restart {
             host_config.restart_policy = match policy.as_str() {
                 "no" => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..Default::default() }),
-                "always" | "unless-stopped" => {
-                    Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ALWAYS), ..Default::default() })
+                "always" => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ALWAYS), ..Default::default() }),
+                "unless-stopped" => {
+                    Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..Default::default() })
                 }
                 _ => None,
             };
@@ -255,6 +257,28 @@ mod tests {
         let config = svc.to_bollard_config(&BollardMappingOptions::default());
         assert_eq!(config.host_config.memory, Some(512 * 1024 * 1024));
         assert_eq!(config.host_config.nano_cpus, Some(1_500_000_000_i64));
+    }
+
+    #[test]
+    fn restart_policy_preserves_docker_semantics() {
+        let policy = |value: &str| {
+            let svc = ComposeService {
+                image: Some("app".to_string()),
+                restart: Some(value.to_string()),
+                ..Default::default()
+            };
+            svc.to_bollard_config(&BollardMappingOptions::default())
+                .host_config
+                .restart_policy
+                .and_then(|policy| policy.name)
+        };
+
+        assert_eq!(policy("no"), Some(RestartPolicyNameEnum::NO));
+        assert_eq!(policy("always"), Some(RestartPolicyNameEnum::ALWAYS));
+        assert_eq!(policy("unless-stopped"), Some(RestartPolicyNameEnum::UNLESS_STOPPED));
+
+        let absent = ComposeService { image: Some("app".to_string()), ..Default::default() };
+        assert!(absent.to_bollard_config(&BollardMappingOptions::default()).host_config.restart_policy.is_none());
     }
 
     #[test]
