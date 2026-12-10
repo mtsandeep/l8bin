@@ -21,6 +21,7 @@ export default defineConfig({
       '/scan': { target: 'http://localhost:5080', changeOrigin: true },
       '/status': { target: 'http://localhost:5080', changeOrigin: true },
       '/github': { target: 'http://localhost:5080', changeOrigin: true },
+      '/updates': { target: 'http://localhost:5080', changeOrigin: true },
     },
   },
 });

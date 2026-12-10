@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
   Circle,
   Copy,
@@ -11,7 +12,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
+  checkUpdates,
   cleanupDnsRecords,
   type DomainJob,
   type DomainJobStep,
@@ -29,6 +32,7 @@ import {
   type SplitDnsStatus,
   sslipDomainPreview,
   syncDnsRecords,
+  type UpdateCheckResponse,
   updateGlobalSettings,
   updateSplitDns,
   validateCloudflare,
@@ -130,6 +134,7 @@ export default function GeneralPanel() {
   const [cfValidation, setCfValidation] = useState<{ ok: boolean; zone_name?: string | null; errors: string[] } | null>(
     null,
   );
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
   const { showToast } = useToast();
 
   useEffect(() => {
@@ -151,6 +156,9 @@ export default function GeneralPanel() {
       .catch(() => {
         /* non-fatal */
       });
+    checkUpdates(false, false)
+      .then(setUpdateInfo)
+      .catch(() => {});
   }, []);
 
   const toggleSplitDns = (enabled: boolean) => {
@@ -454,6 +462,21 @@ export default function GeneralPanel() {
     <div className="space-y-5">
       {error && (
         <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded px-3 py-2">{error}</div>
+      )}
+
+      {updateInfo?.update_available && (
+        <div className="flex items-center gap-2 rounded-md border border-amber-500/25 bg-amber-500/10 px-3 py-2">
+          <ArrowUpCircle size={13} className="shrink-0 text-amber-300" />
+          <p className="text-xs text-amber-200/90">
+            LiteBin <span className="font-mono">v{updateInfo.latest_version}</span> is available
+          </p>
+          <Link
+            to="/settings/about"
+            className="ml-auto shrink-0 text-xs font-medium text-amber-300 hover:text-amber-200 transition-colors"
+          >
+            View update
+          </Link>
+        </div>
       )}
 
       {settings.tryout && (

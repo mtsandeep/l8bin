@@ -26,6 +26,9 @@ static LATEST_CACHE: LazyLock<RwLock<Option<(Instant, LatestRelease)>>> = LazyLo
 pub struct CheckUpdatesQuery {
     #[serde(default)]
     pub force: bool,
+    /// Set false to skip probing agents (footer/settings badge just needs the release version).
+    #[serde(default)]
+    pub agents: Option<bool>,
 }
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
@@ -77,7 +80,10 @@ async fn cached_latest_release(force: bool) -> Result<LatestRelease, String> {
 #[utoipa::path(
     get,
     path = "/updates",
-    params(("force" = Option<bool>, Query, description = "Bypass 1h GitHub release cache")),
+    params(
+        ("force" = Option<bool>, Query, description = "Bypass 1h GitHub release cache"),
+        ("agents" = Option<bool>, Query, description = "Set false to skip agent update probes (version badge only)"),
+    ),
     description = "Check for stable LiteBin updates for master and registered agents.",
     responses((status = 200, body = UpdateCheckResponse)),
     tag = "updates",
@@ -103,7 +109,7 @@ pub async fn check_updates(State(state): State<AppState>, Query(query): Query<Ch
     };
 
     let target_ref = latest_version.as_deref().unwrap_or(&current_version);
-    let nodes = nodes.unwrap_or_default();
+    let nodes = if query.agents.unwrap_or(true) { nodes.unwrap_or_default() } else { Vec::new() };
     let agent_statuses = join_all(nodes.iter().map(|n| {
         let state = state.clone();
         async move {

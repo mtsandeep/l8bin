@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 
 - **Architecture-matched GitHub runners** — linked projects on arm64 nodes render `runs-on: ubuntu-24.04-arm` for native arm builds (x64 keeps `ubuntu-latest`). Re-link or toggle auto-deploy to update existing workflows.
 - **Target platform logging** — CLI deploy logs now print the target platform, node, and whether the build is native or cross-arch.
+- **Update prompts where you are** — Settings → General shows an update bar and the footer a small `vX.Y.Z available` badge, both linking to About. Backed by a cached `/updates` check that skips agent probing.
 
 ### Changed
 

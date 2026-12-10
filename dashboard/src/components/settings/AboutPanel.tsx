@@ -276,7 +276,7 @@ export default function AboutPanel() {
 
       <SettingsCard
         icon={RefreshCw}
-        title="Upgrade"
+        title="Update"
         actions={
           <button
             type="button"

@@ -1252,10 +1252,24 @@ export interface UpdateCheckResponse {
   agents: AgentUpdateInfo[];
 }
 
-export async function checkUpdates(force = false): Promise<UpdateCheckResponse> {
-  const res = await fetch(`${API_BASE}/updates${force ? '?force=true' : ''}`, { credentials: 'include' });
+const UPDATE_CHECK_TTL = 5 * 60_000;
+const updateChecks = new Map<string, { at: number; value: UpdateCheckResponse }>();
+
+export async function checkUpdates(force = false, agents = true): Promise<UpdateCheckResponse> {
+  const key = agents ? 'agents' : 'version';
+  if (!force) {
+    const hit = updateChecks.get(key);
+    if (hit && Date.now() - hit.at < UPDATE_CHECK_TTL) return hit.value;
+  }
+  const params = new URLSearchParams();
+  if (force) params.set('force', 'true');
+  if (!agents) params.set('agents', 'false');
+  const qs = params.toString();
+  const res = await fetch(`${API_BASE}/updates${qs ? `?${qs}` : ''}`, { credentials: 'include' });
   if (!res.ok) throw new Error('Failed to check for updates');
-  return res.json();
+  const data: UpdateCheckResponse = await res.json();
+  updateChecks.set(key, { at: Date.now(), value: data });
+  return data;
 }
 
 export async function triggerMasterUpdate(): Promise<{ status: string }> {
