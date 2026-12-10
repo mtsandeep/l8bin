@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 
 - **Repo list is newest-first** — org installs page `/orgs/{org}/repos?sort=pushed` (GitHub sorts); other installs read GitHub's pages and sort by last push, up to 1,000. 100 repos per response.
 - **Repo picker pages 10 at a time** — **Prev / Next** over each batch, fetching the next 100 on demand; searching pulls the remaining pages (capped at 1,000) instead of only the loaded ones.
+- **UI copy and layout polish** — clearer labels and messages in export/import flow, and the "Upload bundle" button no longer wraps in narrow windows.
 
 ### Fixed
 

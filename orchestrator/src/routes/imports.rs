@@ -324,7 +324,10 @@ pub async fn import_bundle(
         };
         if candidate.suffixed {
             let original = requested.clone().unwrap_or_else(|| base.clone());
-            warnings.push(format!("'{original}' was taken"));
+            warnings.push(format!(
+                "project id '{original}' is already used by another project, so this import was created as '{}'",
+                candidate.id
+            ));
         }
         match insert_from_manifest(
             &state,
@@ -536,7 +539,7 @@ async fn insert_from_manifest(
             let project_taken: Option<String> =
                 sqlx::query_scalar("SELECT id FROM projects WHERE id = ?").bind(sub).fetch_optional(&state.db).await?;
             if alias_taken.is_some() || project_taken.is_some() {
-                warnings.push(format!("alias '{sub}' is taken on this master; skipped"));
+                warnings.push(format!("subdomain alias '{sub}' is already used by another project, so it was skipped"));
                 continue;
             }
         }

@@ -271,6 +271,18 @@ async fn run_export(
     // Before the restart: `start_project` takes the same operation lock.
     drop(source_hold);
 
+    // Publish the job result before the project status moves: pollers must never
+    // see the project settled while its export job still claims to be running.
+    let size = std::fs::metadata(&out).map(|m| m.len()).ok();
+    let artifact = out.file_name().map(|n| n.to_string_lossy().into_owned());
+    logs(state, project_id, &format!("export complete: {}", artifact.as_deref().unwrap_or_default()));
+    if let Some(mut job) = state.export_jobs.get_mut(job_id) {
+        job.status = "completed".into();
+        job.artifact = artifact;
+        job.size_bytes = size;
+        job.finished_at = Some(chrono::Utc::now().timestamp());
+    }
+
     // 4. Restart the source if it was running.
     if was_running || stopped_any {
         logs(state, project_id, "restarting source");
@@ -291,16 +303,6 @@ async fn run_export(
         .await;
     }
 
-    let size = std::fs::metadata(&out).map(|m| m.len()).ok();
-    let artifact = out.file_name().map(|n| n.to_string_lossy().into_owned());
-    logs(state, project_id, &format!("export complete: {}", artifact.as_deref().unwrap_or_default()));
-
-    if let Some(mut job) = state.export_jobs.get_mut(job_id) {
-        job.status = "completed".into();
-        job.artifact = artifact;
-        job.size_bytes = size;
-        job.finished_at = Some(chrono::Utc::now().timestamp());
-    }
     Ok(())
 }
 

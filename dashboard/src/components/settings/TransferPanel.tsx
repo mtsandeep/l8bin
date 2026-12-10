@@ -247,7 +247,6 @@ export default function TransferPanel() {
                 className="accent-violet-500"
               />
               .env secrets
-              {includeEnv && <span className="text-amber-400/70 text-[10px]">(bundle = secret)</span>}
             </label>
             <button
               type="button"
@@ -259,6 +258,12 @@ export default function TransferPanel() {
               {exportingNow ? `Exporting ${exportingNow}…` : 'Export selected'}
             </button>
           </div>
+
+          {includeEnv && (
+            <p className="text-[11px] text-amber-300/90">
+              The bundle will contain your environment secrets — store and share it carefully.
+            </p>
+          )}
 
           <div className="flex items-center justify-between gap-2 rounded-md border border-slate-700/40 px-3 py-2">
             <p className="text-xs text-slate-400 truncate">
@@ -388,7 +393,7 @@ export default function TransferPanel() {
           warnings={outcome.warnings}
           onClose={(done) => {
             if (!done) {
-              showToast('Import continues in the background — watch its card on the home page');
+              showToast('Import continues in the background — watch its card on the home page', 'info');
             }
             setOutcome(null);
           }}
@@ -402,7 +407,7 @@ export default function TransferPanel() {
       >
         <div className="space-y-3">
           <div className="flex items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700/60 transition-colors cursor-pointer">
+            <label className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700/60 transition-colors cursor-pointer">
               {uploading ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}
               Upload bundle
               <input
@@ -424,7 +429,7 @@ export default function TransferPanel() {
             <button
               type="button"
               onClick={refreshArchives}
-              className="ml-auto p-1 rounded text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer"
+              className="ml-auto shrink-0 p-1 rounded text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer"
             >
               {archivesLoading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
             </button>
@@ -478,13 +483,14 @@ export default function TransferPanel() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="transfer-new-id" className="block text-[11px] text-slate-400 mb-1">
-                    new id <span className="text-slate-600">(blank = original)</span>
+                    project id
                   </label>
                   <input
                     id="transfer-new-id"
                     type="text"
                     value={newId}
                     onChange={(e) => setNewId(e.target.value.toLowerCase())}
+                    placeholder="leave empty to keep original"
                     className={`w-full px-2.5 py-1.5 rounded text-xs font-mono bg-slate-800/60 border ${
                       !idValid ? 'border-red-500/50 text-red-300' : 'border-slate-700/60 text-slate-200'
                     } focus:outline-none focus:border-violet-500/50`}
