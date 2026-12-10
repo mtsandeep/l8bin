@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.38] - 2026-12-10
+
 ### Added
 
 - **Architecture-matched GitHub runners** — linked projects on arm64 nodes render `runs-on: ubuntu-24.04-arm` for native arm builds (x64 keeps `ubuntu-latest`). Re-link or toggle auto-deploy to update existing workflows.
