@@ -17,6 +17,8 @@ pub struct WorkflowSpec {
     pub memory_mb: Option<i64>,
     pub cpu: Option<f64>,
     pub node_id: Option<String>,
+    /// Runner label for `runs-on` (`None` = `ubuntu-latest`).
+    pub runner: Option<String>,
     /// Subdirectory of the repo the app lives in (None = repo root).
     pub path: Option<String>,
     /// Compose mode: target services (empty = all).
@@ -34,6 +36,14 @@ pub const ACTION_REF: &str = "mtsandeep/l8bin-action@v1";
 pub const WORKFLOW_NAME: &str = "LiteBin Deploy";
 /// Repo-level secret shared by every project linked to the repo.
 pub const SERVER_SECRET: &str = "L8B_SERVER";
+
+/// Map a node's `uname -m` architecture to a GitHub-hosted runner (`None` = `ubuntu-latest`).
+pub fn runner_for_arch(arch: Option<&str>) -> Option<String> {
+    match arch {
+        Some("aarch64" | "arm64") => Some("ubuntu-24.04-arm".to_string()),
+        _ => None,
+    }
+}
 
 /// Bare filename (dispatch/runs endpoints) — one workflow per project per repo.
 pub fn workflow_file(project_id: &str) -> String {
@@ -79,7 +89,7 @@ impl WorkflowSpec {
         y.push_str("  contents: read\n");
         y.push_str("\njobs:\n");
         y.push_str("  deploy:\n");
-        y.push_str("    runs-on: ubuntu-latest\n");
+        y.push_str(&format!("    runs-on: {}\n", self.runner.as_deref().unwrap_or("ubuntu-latest")));
         y.push_str("    steps:\n");
         y.push_str("      - uses: actions/checkout@v4\n");
         y.push_str("      - name: Deploy to LiteBin\n");
@@ -141,6 +151,7 @@ mod tests {
             memory_mb: Some(512),
             cpu: Some(0.5),
             node_id: None,
+            runner: None,
             path: None,
             compose_services: vec![],
         }
@@ -227,5 +238,22 @@ mod tests {
         s.project_id = "we\"ird".into();
         let y = s.render();
         assert!(y.contains("project_id: \"we\\\"ird\""));
+    }
+
+    #[test]
+    fn default_runner_is_x64() {
+        assert!(spec().render().contains("runs-on: ubuntu-latest"));
+        assert_eq!(runner_for_arch(None), None);
+        assert_eq!(runner_for_arch(Some("x86_64")), None);
+    }
+
+    #[test]
+    fn arm_node_gets_native_arm_runner() {
+        let mut s = spec();
+        s.runner = runner_for_arch(Some("aarch64"));
+        let y = s.render();
+        assert!(y.contains("runs-on: ubuntu-24.04-arm"));
+        assert!(!y.contains("runs-on: ubuntu-latest"));
+        assert_eq!(runner_for_arch(Some("arm64")).as_deref(), Some("ubuntu-24.04-arm"));
     }
 }

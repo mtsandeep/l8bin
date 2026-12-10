@@ -38,6 +38,23 @@ async fn new_project_starts_pending() {
 }
 
 #[tokio::test]
+async fn project_reports_target_node_and_architecture() {
+    let (server, db) = test_server_with_db().await;
+    server
+        .post("/auth/register")
+        .json(&json!({"username": "testuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
+        .await;
+    server.post("/auth/login").json(&json!({"username": "testuser", "password": "pass"})).await;
+    sqlx::query("UPDATE nodes SET architecture = 'aarch64' WHERE id = 'local'").execute(&db).await.unwrap();
+
+    server.post("/projects").json(&json!({"id": "arch-app"})).await;
+
+    let body: Value = server.get("/projects/arch-app").await.json();
+    assert_eq!(body["target_node"], "local");
+    assert_eq!(body["target_architecture"], "aarch64");
+}
+
+#[tokio::test]
 async fn delete_nonexistent_project_returns_404() {
     let server = logged_in_server().await;
     server.delete("/projects/does-not-exist").await.assert_status(StatusCode::NOT_FOUND);

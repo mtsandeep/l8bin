@@ -28,6 +28,16 @@ PAT fallback (LAN instances): Settings → GitHub → "Use a personal access tok
 paste a classic PAT with `repo`+`workflow` scopes (or a fine-grained token with
 Contents/Workflows write). Same downstream flow.
 
+## Runner Architecture
+
+The generated workflow picks `runs-on: ubuntu-24.04-arm` for arm64 nodes
+(native builds) and `ubuntu-latest` for x64. Re-link (or toggle auto-deploy)
+after moving a project to a node with a different architecture.
+
+On GitHub Actions, cross-arch builds still work via QEMU emulation (slower)
+if a workflow predates the move, and the CLI logs `target: linux/<arch> on node '<id>'`
+(failing fast if the target architecture cannot be determined).
+
 ## Connection Modes
 
 | | GitHub App (primary) | PAT (fallback) |

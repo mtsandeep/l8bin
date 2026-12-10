@@ -63,6 +63,10 @@ async fn build_project_inner(
     ci_mode: bool,
     platform: Option<&str>,
 ) -> Result<SavedImage> {
+    if let Some(p) = platform {
+        ensure_cross_arch_support(p);
+    }
+
     let has_dockerfile =
         if let Some(df) = dockerfile { project_dir.join(df).exists() } else { project_dir.join("Dockerfile").exists() };
 
@@ -85,10 +89,36 @@ async fn build_project_inner(
     }
 }
 
+/// Register QEMU binfmt handlers on GitHub Actions when cross-building.
+fn ensure_cross_arch_support(platform: &str) {
+    let target = platform.rsplit('/').next().unwrap_or(platform);
+    let host = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        _ => return,
+    };
+    if target == host || !std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true") {
+        return;
+    }
+    eprintln!("  cross-building {platform} on linux/{host}: registering QEMU emulation…");
+    let registered = std::process::Command::new("docker")
+        .args(["run", "--privileged", "--rm", "tonistiigi/binfmt", "--install", target])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if registered {
+        eprintln!("  emulation ready for {target} (running in QEMU emulator — not a native {target} runner)");
+    } else {
+        eprintln!(
+            "  warning: could not register {target} emulation — if the build fails with \
+             'exec format error', re-link the project so the workflow uses a native {target} runner"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn docker_host_path_is_absolute_with_forward_slashes() {
         let p = docker_host_path(Path::new("landing"));

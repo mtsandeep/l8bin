@@ -21,6 +21,9 @@ pub struct ProjectResponse {
     /// True when deployment artifacts are ready for a staged project to start.
     pub is_staged: bool,
     pub node_id: Option<String>,
+    /// Node the next deploy will land on and its `uname -m` architecture.
+    pub target_node: Option<String>,
+    pub target_architecture: Option<String>,
     pub status: String,
     pub last_active_at: Option<i64>,
     pub auto_stop_enabled: bool,
@@ -106,8 +109,28 @@ type PublicServiceRow = (
     Option<f64>,
 );
 
+/// Resolve the next deploy's target node and architecture (`None` if unknown).
+async fn target_node_arch(project: &Project, state: &crate::AppState) -> (Option<String>, Option<String>) {
+    let node_id =
+        match crate::nodes::selector::select_node_for_sticky(&state.db, project.node_id.as_deref(), None).await {
+            Ok(id) => id,
+            Err(_) => return (None, None),
+        };
+    let arch: Option<String> =
+        match sqlx::query_scalar::<_, Option<String>>("SELECT architecture FROM nodes WHERE id = ?")
+            .bind(&node_id)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(Some(arch)) => arch,
+            _ => None,
+        };
+    (Some(node_id), arch)
+}
+
 pub(super) async fn to_project_response(project: &Project, state: &crate::AppState) -> ProjectResponse {
     let db = &state.db;
+    let (target_node, target_architecture) = target_node_arch(project, state).await;
     let demo_mode: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM demo_config WHERE project_id = ?)")
         .bind(&project.id)
         .fetch_one(db)
@@ -192,6 +215,8 @@ pub(super) async fn to_project_response(project: &Project, state: &crate::AppSta
         is_background: project.is_background,
         is_staged: crate::routes::manage::helpers::project_is_staged(project),
         node_id: project.node_id.clone(),
+        target_node,
+        target_architecture,
         status: project.status.to_string(),
         last_active_at: project.last_active_at,
         auto_stop_enabled: project.auto_stop_enabled,

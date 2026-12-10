@@ -228,6 +228,15 @@ pub(super) fn load_compose_files(project_dir: &Path, names: &[String]) -> Result
     merged.ok_or_else(|| anyhow::anyhow!("no compose files given"))
 }
 
+/// Docker platform string for a node's `uname -m` architecture.
+pub fn platform_for_arch(arch: &str) -> String {
+    match arch {
+        "aarch64" => "linux/arm64".to_string(),
+        "x86_64" => "linux/amd64".to_string(),
+        other => format!("linux/{other}"),
+    }
+}
+
 /// Resolve the target Docker platform string from a list of nodes.
 pub fn resolve_platform(nodes: &[crate::auth::NodeInfo], node_id: Option<&str>) -> Option<String> {
     let arch = match node_id {
@@ -237,11 +246,7 @@ pub fn resolve_platform(nodes: &[crate::auth::NodeInfo], node_id: Option<&str>) 
             nodes.iter().find(|n| n.id == "local").or_else(|| nodes.first()).and_then(|n| n.architecture.as_deref())
         }
     };
-    arch.map(|a| match a {
-        "aarch64" => "linux/arm64".to_string(),
-        "x86_64" => "linux/amd64".to_string(),
-        other => format!("linux/{}", other),
-    })
+    arch.map(platform_for_arch)
 }
 
 #[cfg(test)]
@@ -329,5 +334,12 @@ mod tests {
     fn unspecified_node_builds_for_master_not_recommended() {
         let nodes = vec![node("armbox", Some("aarch64"), true), node("local", Some("x86_64"), false)];
         assert_eq!(resolve_platform(&nodes, None).as_deref(), Some("linux/amd64"));
+    }
+
+    #[test]
+    fn arch_maps_to_docker_platform() {
+        assert_eq!(platform_for_arch("aarch64"), "linux/arm64");
+        assert_eq!(platform_for_arch("x86_64"), "linux/amd64");
+        assert_eq!(platform_for_arch("armv7l"), "linux/armv7l");
     }
 }

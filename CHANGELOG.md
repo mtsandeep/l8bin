@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Architecture-matched GitHub runners** — linked projects on arm64 nodes render `runs-on: ubuntu-24.04-arm` for native arm builds (x64 keeps `ubuntu-latest`). Re-link or toggle auto-deploy to update existing workflows.
+- **Target platform logging** — CLI deploy logs now print the target platform, node, and whether the build is native or cross-arch.
+
+### Fixed
+
+- **GitHub deploys to arm64 nodes shipped amd64 images** — `GET /projects/{id}` now reports `target_node` and `target_architecture` so project-scoped deploy tokens (which cannot read `/nodes`) build for the right platform, failing fast if unknown.
+- **Cross-arch builds on x64 GitHub runners** — registers QEMU binfmt emulation automatically on GitHub Actions when the target platform differs from the runner.
+
 ## [0.4.37] - 2026-12-07
 
 ### Added

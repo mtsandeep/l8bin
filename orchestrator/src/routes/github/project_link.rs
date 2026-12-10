@@ -186,7 +186,7 @@ async fn load_project(state: &AppState, project_id: &str) -> Result<String, (Sta
     ))
 }
 
-fn spec_from(row: &LinkRow, inputs: &WorkflowInputs, auto_deploy: bool) -> WorkflowSpec {
+fn spec_from(row: &LinkRow, inputs: &WorkflowInputs, auto_deploy: bool, runner: Option<String>) -> WorkflowSpec {
     WorkflowSpec {
         project_id: row.project_id.clone(),
         branch: row.branch.clone(),
@@ -198,8 +198,31 @@ fn spec_from(row: &LinkRow, inputs: &WorkflowInputs, auto_deploy: bool) -> Workf
         memory_mb: inputs.memory_limit_mb,
         cpu: inputs.cpu_limit,
         node_id: inputs.node_id.clone(),
+        runner,
         path: inputs.path.clone(),
         compose_services: inputs.compose_services.clone(),
+    }
+}
+
+/// Architecture of the node the next deploy lands on (`None` if unknown).
+async fn target_arch(state: &AppState, project_id: &str, override_node: Option<&str>) -> Option<String> {
+    let sticky: Option<String> = sqlx::query_scalar("SELECT node_id FROM projects WHERE id = ?")
+        .bind(project_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    let node_id =
+        crate::nodes::selector::select_node_for_sticky(&state.db, sticky.as_deref(), override_node.map(str::to_string))
+            .await
+            .ok()?;
+    match sqlx::query_scalar::<_, Option<String>>("SELECT architecture FROM nodes WHERE id = ?")
+        .bind(&node_id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(arch)) => arch,
+        _ => None,
     }
 }
 
@@ -320,6 +343,7 @@ pub async fn put_config(
         memory_mb: inputs.memory_limit_mb,
         cpu: inputs.cpu_limit,
         node_id: inputs.node_id.clone(),
+        runner: workflow::runner_for_arch(target_arch(&state, &project_id, inputs.node_id.as_deref()).await.as_deref()),
         path: inputs.path.clone(),
         compose_services: inputs.compose_services.clone(),
     };
@@ -478,7 +502,17 @@ pub async fn patch_config(
     let inputs: WorkflowInputs =
         row.workflow_inputs.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
 
-    if let Err(e) = rewrite_workflow(&client, &owner, &repo, &row, &inputs, body.auto_deploy).await {
+    if let Err(e) = rewrite_workflow(
+        &client,
+        &owner,
+        &repo,
+        &row,
+        &inputs,
+        body.auto_deploy,
+        workflow::runner_for_arch(target_arch(&state, &project_id, inputs.node_id.as_deref()).await.as_deref()),
+    )
+    .await
+    {
         return gh_error_degraded(&state, connection_for_error, e).await.into_response();
     }
 
@@ -505,8 +539,9 @@ async fn rewrite_workflow(
     row: &LinkRow,
     inputs: &WorkflowInputs,
     auto_deploy: bool,
+    runner: Option<String>,
 ) -> Result<(), GitHubApiError> {
-    let spec = spec_from(row, inputs, auto_deploy);
+    let spec = spec_from(row, inputs, auto_deploy, runner);
     let rendered = spec.render();
     // Skip no-op commits on auto-deploy toggles back to the same state.
     if client.file_content(owner, repo, &row.workflow_path, &row.branch).await?.as_deref() == Some(rendered.as_str()) {

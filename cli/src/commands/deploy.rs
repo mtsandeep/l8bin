@@ -74,6 +74,62 @@ fn finish_deploy(
     Ok(())
 }
 
+/// Docker platform string for the current host.
+fn host_platform() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "linux/arm64",
+        _ => "linux/amd64",
+    }
+}
+
+/// Log target vs. host platform so cross-arch builds are visible in CI logs.
+fn announce_platform(platform: Option<&str>, node: Option<&str>) {
+    let host = host_platform();
+    match platform {
+        Some(p) => {
+            let on_node = node.map(|n| format!(" on node '{n}'")).unwrap_or_default();
+            if p == host {
+                eprintln!("  target: {p}{on_node} (native build)");
+            } else {
+                eprintln!("  target: {p}{on_node} — building on {host} (cross-arch)");
+            }
+        }
+        None => {
+            eprintln!("  warning: target architecture unknown — building for {host}; the image may not run on the node")
+        }
+    }
+}
+
+/// Resolve target platform from `GET /projects/{id}` when it agrees with `--node`.
+fn platform_from_project(
+    project: Option<&serde_json::Value>,
+    effective_node: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let project = project?;
+    let arch = project.get("target_architecture").and_then(|v| v.as_str())?;
+    let target_node = project.get("target_node").and_then(|v| v.as_str());
+    let agrees = match (target_node, effective_node) {
+        (_, None) => true,
+        (Some(target), Some(wanted)) => target == wanted,
+        (None, Some(_)) => false,
+    };
+    agrees.then(|| (ship::platform_for_arch(arch), target_node.map(str::to_string)))
+}
+
+/// Resolve target platform from the project response, falling back to `/nodes`.
+async fn resolve_target_platform(
+    client: &reqwest::Client,
+    server: &str,
+    project: Option<&serde_json::Value>,
+    effective_node: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if let Some(target) = platform_from_project(project, effective_node) {
+        return (Some(target.0), target.1);
+    }
+    let nodes = auth::fetch_online_nodes(client, server).await;
+    (ship::resolve_platform(&nodes, effective_node), effective_node.map(str::to_string))
+}
+
 pub(crate) struct DeployArgs {
     pub project: String,
     pub port: Option<u16>,
@@ -195,9 +251,10 @@ pub(crate) async fn run(
             }
         }
 
-        // Resolve target platform from node architecture
-        let nodes = auth::fetch_online_nodes(&client, &server).await;
-        let platform = ship::resolve_platform(&nodes, effective_node.as_deref());
+        // Resolve target platform from the node the deploy will land on.
+        let (platform, platform_node) =
+            resolve_target_platform(&client, &server, existing_project.as_ref(), effective_node.as_deref()).await;
+        announce_platform(platform.as_deref(), platform_node.as_deref().or(effective_node.as_deref()));
 
         let outcome = ship::deploy_compose_noninteractive(
             &client,
@@ -291,9 +348,18 @@ pub(crate) async fn run(
                 format!("{}/{}:latest", config::IMAGE_PREFIX, project)
             };
 
-            // Resolve target platform from node architecture
-            let nodes = auth::fetch_online_nodes(&client, &server).await;
-            let platform = ship::resolve_platform(&nodes, effective_node.as_deref());
+            // Resolve target platform from the node the deploy will land on.
+            let (platform, platform_node) =
+                resolve_target_platform(&client, &server, existing_project.as_ref(), effective_node.as_deref()).await;
+            // Fail fast rather than building for the runner's arch.
+            let Some(platform) = platform else {
+                return Err(crate::out::fail(
+                    "cannot determine the target node architecture",
+                    "the server did not report it and /nodes is not readable with a project-scoped deploy token \
+                     — upgrade the server, re-link the repo, or deploy with a session login",
+                ));
+            };
+            announce_platform(Some(&platform), platform_node.as_deref().or(effective_node.as_deref()));
 
             let env_files = ship::resolve_env_files(&path, &env_source, false, ci_mode.enabled)?;
             let build_env = build::BuildEnv { context_files: env_files, external_files: Vec::new() };
@@ -303,7 +369,7 @@ pub(crate) async fn run(
                 &image_tag,
                 build_env,
                 ci_mode.enabled,
-                platform.as_deref(),
+                Some(platform.as_str()),
             )
             .await?;
 
@@ -438,4 +504,30 @@ async fn apply_env_file(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::platform_from_project;
+    use serde_json::json;
+
+    #[test]
+    fn platform_from_project_uses_server_target() {
+        let p = json!({"target_node": "vps", "target_architecture": "aarch64"});
+        assert_eq!(platform_from_project(Some(&p), None).map(|(p, _)| p).as_deref(), Some("linux/arm64"));
+        assert_eq!(platform_from_project(Some(&p), Some("vps")).map(|(p, _)| p).as_deref(), Some("linux/arm64"));
+    }
+
+    #[test]
+    fn platform_from_project_defers_to_nodes_on_node_override() {
+        let p = json!({"target_node": "vps", "target_architecture": "aarch64"});
+        assert!(platform_from_project(Some(&p), Some("other")).is_none());
+    }
+
+    #[test]
+    fn platform_from_project_needs_an_architecture() {
+        let p = json!({"target_node": "vps", "target_architecture": null});
+        assert!(platform_from_project(Some(&p), None).is_none());
+        assert!(platform_from_project(None, None).is_none());
+    }
 }

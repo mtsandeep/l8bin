@@ -82,6 +82,15 @@ pub(super) async fn build_and_upload_services(
     // First concrete node the broker placed an image on; the compose submit pins to it.
     let mut resolved_node: Option<String> = None;
 
+    // Fail fast when target arch is unknown (project tokens cannot read /nodes).
+    if platform.is_none() && !build_infos.is_empty() {
+        return Err(crate::out::fail(
+            "cannot determine the target node architecture",
+            "the server did not report it and /nodes is not readable with a project-scoped deploy token \
+             — upgrade the server, re-link the repo, or deploy with a session login",
+        ));
+    }
+
     let push_reg = if matches!(mode, crate::upload::UploadMode::Auto) {
         crate::commands::build::fetch_push_default(client, server).await
     } else {
