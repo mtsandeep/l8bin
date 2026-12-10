@@ -44,12 +44,41 @@ pub async fn list_repos(State(state): State<AppState>, Query(params): Query<Repo
         Ok(c) => c,
         Err(e) => return gh_error(e).into_response(),
     };
-    // Installations return the envelope endpoint; PATs the bare array one.
-    let result = if params.installation_id.is_some() {
-        client.list_installation_repos(page).await
-    } else {
-        client.list_repos(page).await
+
+    // Org installs with "all repositories" can be sorted by GitHub directly.
+    let org: Option<(String,)> = match params.installation_id {
+        Some(inst_id) => match sqlx::query_as(
+            "SELECT account_login FROM github_installations \
+             WHERE id = ? AND account_type = 'Organization' AND repository_selection = 'all'",
+        )
+        .bind(inst_id)
+        .fetch_optional(&state.db)
+        .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                return gh_error(github::GitHubApiError::Api { status: 500, message: e.to_string() }).into_response();
+            }
+        },
+        None => None,
     };
+
+    let result = match org {
+        Some((login,)) => match client.list_org_repos(&login, page).await {
+            Ok(page) => Ok(page),
+            Err(err) => {
+                // Sorting is an optimisation: fall back to the page walk if this org can't serve it.
+                if matches!(err, github::GitHubApiError::AuthExpired | github::GitHubApiError::RateLimited) {
+                    Err(err)
+                } else {
+                    client.list_installation_repos(page).await
+                }
+            }
+        },
+        None if params.installation_id.is_some() => client.list_installation_repos(page).await,
+        None => client.list_repos(page).await,
+    };
+
     match result {
         Ok(page) => (StatusCode::OK, Json(page)).into_response(),
         Err(e) => gh_error(e).into_response(),

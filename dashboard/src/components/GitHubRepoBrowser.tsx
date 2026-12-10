@@ -1,9 +1,13 @@
-import { Loader2, Lock, Search, X } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { ChevronLeft, ChevronRight, Loader2, Lock, Search, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { type GitHubConnectionSummary, type GitHubRepo, listGithubConnections, listGithubRepos } from '../api';
 import GitHubDeployForm from './GitHubDeployForm';
 import GithubMark from './GithubMark';
+
+const PAGE_SIZE = 10;
+/** Search scans at most 10 server pages (100 repos each, so 1,000 repos) to bound API use. */
+const SEARCH_MAX_PAGES = 10;
 
 interface Props {
   domain: string;
@@ -25,6 +29,7 @@ function timeAgoStr(iso: string | null): string {
 export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onLinked }: Props) {
   const [repos, setRepos] = useState<GitHubRepo[]>([]);
   const [page, setPage] = useState(1);
+  const [viewPage, setViewPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,6 +38,7 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
   type Pick = { installationId?: number; connectionId?: number };
   const [connections, setConnections] = useState<GitHubConnectionSummary[] | null | undefined>(undefined);
   const [pick, setPick] = useState<Pick>({});
+  const listRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
 
   const entries: Array<Pick & { key: string; label: string }> = [];
@@ -55,7 +61,7 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
 
   useEffect(reloadConnections, []);
 
-  const load = async (targetPage: number, replace: boolean) => {
+  const load = async (targetPage: number, replace: boolean): Promise<number | null> => {
     setLoading(true);
     setError(null);
     try {
@@ -63,9 +69,12 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
       setRepos((prev) => (replace ? res.repos : [...prev, ...res.repos]));
       setHasMore(res.repos.length === 100);
       setPage(targetPage);
+      if (replace) setViewPage(1);
+      return res.repos.length;
     } catch (e) {
       setError((e as Error).message);
       if (replace) setRepos([]);
+      return null;
     } finally {
       setLoading(false);
     }
@@ -92,6 +101,37 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
     );
   }, [repos, query]);
 
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const current = Math.min(viewPage, pageCount);
+  const visible = filtered.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
+  const canGoNext = current < pageCount || hasMore;
+  const searching = query.trim().length > 0;
+  const searchScanning = searching && hasMore && page < SEARCH_MAX_PAGES;
+
+  // While searching, pull the remaining pages so matches aren't limited to what's loaded.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: page/hasMore/loading drive the next fetch
+  useEffect(() => {
+    if (!searchScanning || loading || error) return;
+    const id = setTimeout(() => void load(page + 1, false), 250);
+    return () => clearTimeout(id);
+  }, [searchScanning, loading, error, page]);
+
+  const showPage = (next: number) => {
+    setViewPage(next);
+    listRef.current?.scrollTo({ top: 0 });
+  };
+
+  const goNext = async () => {
+    if (loading) return;
+    if (current < pageCount) {
+      showPage(current + 1);
+      return;
+    }
+    if (!hasMore) return;
+    const added = await load(page + 1, false);
+    if (added) showPage(current + 1);
+  };
+
   if (selected) {
     return (
       <GitHubDeployForm
@@ -111,8 +151,8 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-lg mx-4 shadow-2xl max-h-[85vh] flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm p-4">
+      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-md shadow-2xl mt-[4vh] h-[calc(94vh-2rem)] max-h-[44rem] flex flex-col">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-700/50 shrink-0">
           <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
             <GithubMark size={14} />
@@ -177,7 +217,10 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
                 <input
                   type="text"
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setViewPage(1);
+                  }}
                   placeholder="Search repositories…"
                   className="w-full pl-8 pr-3 py-2 bg-slate-900/50 border border-slate-700/50 rounded-md text-sm text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500/50 focus:ring-1 focus:ring-violet-500/25 transition-colors"
                 />
@@ -207,7 +250,7 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
               </div>
             )}
 
-            <div className="overflow-y-auto flex-1">
+            <div ref={listRef} className="overflow-y-auto flex-1">
               {error && (
                 <div className="px-5 py-8 text-center">
                   <p className="text-xs text-red-400">{error}</p>
@@ -227,12 +270,12 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
                 </div>
               )}
 
-              {filtered.map((repo) => (
+              {visible.map((repo) => (
                 <button
                   key={repo.id}
                   type="button"
                   onClick={() => setSelected(repo)}
-                  className="w-full text-left px-5 py-3 hover:bg-slate-700/30 transition-colors cursor-pointer border-b border-slate-700/30"
+                  className="w-full text-left px-5 py-2 hover:bg-slate-700/30 transition-colors cursor-pointer border-b border-slate-700/30"
                 >
                   <div className="flex items-center gap-2">
                     {repo.private && <Lock size={11} className="text-slate-500 shrink-0" />}
@@ -245,21 +288,39 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
 
               {!error && !loading && filtered.length === 0 && (
                 <p className="px-5 py-8 text-center text-xs text-slate-500">
-                  {query ? 'No repositories match your search.' : 'No repositories found.'}
+                  {searchScanning
+                    ? 'Searching all repositories…'
+                    : query
+                      ? 'No repositories match your search.'
+                      : 'No repositories found.'}
                 </p>
               )}
             </div>
 
-            {!query && hasMore && !error && (
-              <div className="px-5 py-3 border-t border-slate-700/50 shrink-0">
+            {!error && filtered.length > 0 && (
+              <div className="px-5 py-2.5 border-t border-slate-700/50 shrink-0 flex items-center justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => load(page + 1, false)}
-                  disabled={loading}
-                  className="w-full py-2 rounded-md border border-slate-700/50 hover:border-slate-600 text-xs text-slate-300 transition-colors cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
+                  onClick={() => showPage(Math.max(1, current - 1))}
+                  disabled={current <= 1 || loading}
+                  className="flex items-center gap-1 px-2 py-1 rounded-md border border-slate-700/50 text-xs text-slate-300 hover:border-slate-600 transition-colors cursor-pointer disabled:opacity-40"
+                >
+                  <ChevronLeft size={12} />
+                  Prev
+                </button>
+                <span className="text-xs text-slate-500 tabular-nums">
+                  {(current - 1) * PAGE_SIZE + 1}–{Math.min(current * PAGE_SIZE, filtered.length)} of {filtered.length}
+                  {hasMore ? '+' : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={goNext}
+                  disabled={!canGoNext || loading}
+                  className="flex items-center gap-1 px-2 py-1 rounded-md border border-slate-700/50 text-xs text-slate-300 hover:border-slate-600 transition-colors cursor-pointer disabled:opacity-40"
                 >
                   {loading && <Loader2 size={12} className="animate-spin" />}
-                  Load more
+                  Next
+                  <ChevronRight size={12} />
                 </button>
               </div>
             )}

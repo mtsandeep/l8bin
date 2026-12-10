@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, ExternalLink, Loader2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ExternalLink, Image as ImageIcon, Loader2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { exchangeGithubManifest, listGithubConnections, listGithubInstallations } from '../../api';
@@ -82,19 +82,9 @@ export default function GithubCallbackPage() {
               </h2>
             </div>
 
-            <p className="text-xs text-slate-400">Next: install it on the GitHub account where your repos live.</p>
-
-            {/* Screenshot of GitHub's install screen so it looks familiar. */}
-            <div className="space-y-2">
-              <img
-                src="/github-app-install.png"
-                alt="GitHub app install screen: choose all or select repositories, then press Install"
-                className="w-full rounded-md shadow-lg shadow-black/40 ring-1 ring-slate-700/60"
-              />
-              <p className="text-xs text-slate-500">
-                Pick which repositories it may see, then press <span className="text-slate-300">Install</span>.
-              </p>
-            </div>
+            <p className="text-xs text-slate-400">
+              Next: install it on the GitHub account where your repos live. It opens in a new tab.
+            </p>
 
             {installUrl && (
               <a
@@ -107,6 +97,29 @@ export default function GithubCallbackPage() {
                 <ExternalLink size={11} />
               </a>
             )}
+
+            {/* Preview of GitHub's install screen, not a live form. */}
+            <figure className="space-y-2 rounded-md border border-slate-700/40 bg-slate-950/40 p-2.5">
+              <span className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                <ImageIcon size={11} className="shrink-0" />
+                Preview — the screen that opens
+              </span>
+
+              <div className="overflow-hidden rounded border border-slate-700/40">
+                <img
+                  src="/github-app-install.png"
+                  alt="Preview of GitHub's install screen: choose all repositories or select specific ones, then press Install"
+                  draggable={false}
+                  className="pointer-events-none w-full select-none"
+                />
+              </div>
+
+              <figcaption className="text-xs text-slate-500">
+                Choose the repositories it may see, then press the <span className="text-slate-300">Install</span>{' '}
+                button on that screen. This page updates on its own once it is done.
+              </figcaption>
+            </figure>
+
             {manageUrl && (
               <a
                 href={manageUrl}

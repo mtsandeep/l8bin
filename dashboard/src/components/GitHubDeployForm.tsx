@@ -210,8 +210,8 @@ export default function GitHubDeployForm({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-md mx-4 shadow-2xl max-h-[85vh] flex flex-col">
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm p-4">
+      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-md shadow-2xl mt-[4vh] h-[calc(94vh-2rem)] max-h-[44rem] flex flex-col">
         <div className="flex items-center gap-2 px-5 py-4 border-b border-slate-700/50 shrink-0">
           <button
             type="button"
@@ -235,7 +235,7 @@ export default function GitHubDeployForm({
         </div>
 
         {loading ? (
-          <div className="p-8 flex justify-center">
+          <div className="flex-1 flex items-center justify-center p-8">
             <Loader2 size={16} className="animate-spin text-slate-500" />
           </div>
         ) : !confirming ? (
@@ -244,7 +244,7 @@ export default function GitHubDeployForm({
               e.preventDefault();
               setConfirming(true);
             }}
-            className="p-5 space-y-4 overflow-y-auto"
+            className="flex-1 min-h-0 p-5 space-y-4 overflow-y-auto"
           >
             <div>
               <label htmlFor="gh-project-id" className="block text-xs font-medium text-slate-400 mb-1.5">
@@ -441,7 +441,7 @@ export default function GitHubDeployForm({
               e.preventDefault();
               submit();
             }}
-            className="p-5 space-y-4 overflow-y-auto bg-slate-900/40"
+            className="flex-1 min-h-0 p-5 space-y-4 overflow-y-auto bg-slate-900/40"
           >
             <div className="flex items-center justify-between">
               <span className="text-xs uppercase tracking-wide text-violet-300">Review</span>

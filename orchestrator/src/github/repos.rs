@@ -27,7 +27,7 @@ struct GhOwner {
 }
 
 /// Dashboard-facing repo list item.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct RepoSummary {
     pub id: i64,
     pub full_name: String,
@@ -38,6 +38,22 @@ pub struct RepoSummary {
     pub html_url: String,
     pub owner_login: String,
     pub owner_avatar: Option<String>,
+}
+
+impl From<GhRepo> for RepoSummary {
+    fn from(r: GhRepo) -> Self {
+        Self {
+            id: r.id,
+            full_name: r.full_name,
+            description: r.description,
+            private: r.private,
+            default_branch: r.default_branch,
+            pushed_at: r.pushed_at.or(r.updated_at),
+            html_url: r.html_url,
+            owner_login: r.owner.login,
+            owner_avatar: r.owner.avatar_url,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -84,56 +100,65 @@ fn join_path(folder: &str, file: &str) -> String {
     if folder.is_empty() { file.to_string() } else { format!("{folder}/{file}") }
 }
 
+/// Sort by last push (newest first) and slice out one page.
+fn page_by_pushed_desc(mut repos: Vec<RepoSummary>, page: u32, per_page: u32) -> Vec<RepoSummary> {
+    repos.sort_by(|a, b| b.pushed_at.cmp(&a.pushed_at));
+    let start = ((page.max(1) - 1) * per_page) as usize;
+    repos.into_iter().skip(start).take(per_page as usize).collect()
+}
+
 impl GitHubClient {
     /// PAT mode: bare-array endpoint, most recently pushed first.
     pub async fn list_repos(&self, page: u32) -> Result<RepoPage, GitHubApiError> {
         let list: Vec<GhRepo> = self
             .json(self.get(&format!("/user/repos?per_page=100&page={page}&sort=pushed&affiliation=owner,collaborator")))
             .await?;
-        let repos = list
-            .into_iter()
-            .map(|r| RepoSummary {
-                id: r.id,
-                full_name: r.full_name,
-                description: r.description,
-                private: r.private,
-                default_branch: r.default_branch,
-                pushed_at: r.pushed_at.or(r.updated_at),
-                html_url: r.html_url,
-                owner_login: r.owner.login,
-                owner_avatar: r.owner.avatar_url,
-            })
-            .collect();
+        let repos = list.into_iter().map(RepoSummary::from).collect();
         Ok(RepoPage { repos, total_count: None, page })
     }
 
-    /// App mode: envelope endpoint ({total_count, repositories}).
+    /// App mode: envelope endpoint, reordered by last push (GitHub returns creation order).
     pub async fn list_installation_repos(&self, page: u32) -> Result<RepoPage, GitHubApiError> {
         #[derive(Deserialize)]
         struct Envelope {
             total_count: Option<i64>,
             repositories: Option<Vec<GhRepo>>,
         }
-        let list: Envelope =
-            self.json(self.get(&format!("/installation/repositories?per_page=100&page={page}&sort=pushed"))).await?;
-        let total_count = list.total_count;
-        let repos = list
-            .repositories
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| RepoSummary {
-                id: r.id,
-                full_name: r.full_name,
-                description: r.description,
-                private: r.private,
-                default_branch: r.default_branch,
-                pushed_at: r.pushed_at.or(r.updated_at),
-                html_url: r.html_url,
-                owner_login: r.owner.login,
-                owner_avatar: r.owner.avatar_url,
-            })
-            .collect();
-        Ok(RepoPage { repos, total_count, page })
+
+        const PER_PAGE: u32 = 100;
+        const MAX_PAGES: u32 = 10;
+
+        let fetch = |page: u32| async move {
+            self.json::<Envelope>(self.get(&format!("/installation/repositories?per_page={PER_PAGE}&page={page}")))
+                .await
+        };
+
+        let first = fetch(1).await?;
+        let total_count = first.total_count;
+        let mut raw = first.repositories.unwrap_or_default();
+
+        let pages = total_count
+            .map(|total| (total.max(0) as u64).div_ceil(PER_PAGE as u64) as u32)
+            .unwrap_or(1)
+            .clamp(1, MAX_PAGES);
+        if pages > 1 {
+            for item in futures_util::future::join_all((2..=pages).map(fetch)).await {
+                raw.extend(item?.repositories.unwrap_or_default());
+            }
+        }
+
+        let repos: Vec<RepoSummary> = raw.into_iter().map(RepoSummary::from).collect();
+        let slice = page_by_pushed_desc(repos, page, PER_PAGE);
+        Ok(RepoPage { repos: slice, total_count, page })
+    }
+
+    /// Org fast path: GitHub sorts `/orgs/{org}/repos` itself, so no page walk is needed.
+    pub async fn list_org_repos(&self, org: &str, page: u32) -> Result<RepoPage, GitHubApiError> {
+        let list: Vec<GhRepo> = self
+            .json(self.get(&format!("/orgs/{org}/repos?per_page=100&page={page}&sort=pushed&direction=desc&type=all")))
+            .await?;
+        let repos = list.into_iter().map(RepoSummary::from).collect();
+        Ok(RepoPage { repos, total_count: None, page })
     }
 
     /// Repo metadata + compose/Dockerfile detection at the given folder.
@@ -273,5 +298,50 @@ impl GitHubClient {
         });
         self.empty(self.send(reqwest::Method::DELETE, &format!("/repos/{owner}/{repo}/contents/{path}")).json(&body))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(id: i64, pushed_at: Option<String>) -> RepoSummary {
+        RepoSummary {
+            id,
+            full_name: format!("acme/repo-{id}"),
+            description: None,
+            private: false,
+            default_branch: "main".into(),
+            pushed_at,
+            html_url: String::new(),
+            owner_login: "acme".into(),
+            owner_avatar: None,
+        }
+    }
+
+    fn pushed(day: i64) -> Option<String> {
+        Some(format!("2025-01-{day:02}T00:00:00Z"))
+    }
+
+    #[test]
+    fn newest_push_first_and_missing_push_last() {
+        let repos = vec![
+            repo(1, Some("2024-01-01T00:00:00Z".into())),
+            repo(2, Some("2025-06-01T00:00:00Z".into())),
+            repo(3, None),
+            repo(4, Some("2023-03-01T00:00:00Z".into())),
+            repo(5, Some("2025-06-02T00:00:00Z".into())),
+        ];
+        let ordered: Vec<i64> = page_by_pushed_desc(repos, 1, 100).iter().map(|r| r.id).collect();
+        assert_eq!(ordered, vec![5, 2, 1, 4, 3]);
+    }
+
+    #[test]
+    fn pages_slice_the_sorted_list() {
+        let first: Vec<i64> =
+            page_by_pushed_desc((1..=5).map(|id| repo(id, pushed(id))).collect(), 1, 2).iter().map(|r| r.id).collect();
+        assert_eq!(first, vec![5, 4]);
+        let last = page_by_pushed_desc((1..=5).map(|id| repo(id, pushed(id))).collect(), 3, 2);
+        assert_eq!(last.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1]);
     }
 }

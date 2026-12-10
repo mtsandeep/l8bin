@@ -108,7 +108,7 @@ POST      /github/manifest/exchange      admin   {code} -> app credentials store
 POST      /github/pat                    admin   {token} -> validated, stored
 POST      /github/app                    admin   attach an existing app (App ID + .pem)
 GET       /github/installations          manage  list + sync installations
-GET       /github/repos?installation_id= manage  repo list (installation or PAT scoped)
+GET       /github/repos?installation_id= manage  repo list, newest push first (installation or PAT scoped)
 GET       /github/repos/{owner}/{repo}   manage  detail + compose/Dockerfile detection
 GET       /github/repos/{o}/{r}/branches manage  branch picker
 GET/PUT/PATCH/DELETE /projects/{id}/github/config  read/manage  link CRUD
