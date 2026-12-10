@@ -41,6 +41,7 @@ use utoipa::OpenApi;
         // Projects
         crate::routes::projects::create_project,
         crate::routes::projects::get_project,
+        crate::routes::projects::get_project_compose,
         crate::routes::projects::list_projects,
         crate::routes::projects::list_routes,
         crate::routes::projects::create_route,

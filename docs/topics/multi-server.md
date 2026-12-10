@@ -105,6 +105,17 @@ After initial registration and config push from the orchestrator, an agent can o
 | Deploy new apps | No (needs orchestrator API) |
 | Manage custom domains | No (needs dashboard) |
 
+## Where Project Files Live (Master vs Node)
+
+Every project has a directory on the master at `projects/<id>/`, containing `compose.yaml`, `.env` for local projects, and any project files. The **master's `compose.yaml` is the source of truth**:
+
+- Deploy and redeploy write the resolved compose file to the master (`Remove host ports` rewrites it to container-only mappings before saving).
+- On a remote node, start and recreate send that file to the agent, which writes it into the node's project directory before starting containers.
+- Import, migrate, duplicate, and export carry the compose file along, so the master keeps its copy.
+- The dashboard's compose viewer reads the master copy, with structured secret values redacted.
+
+Edits made only on a node are therefore overwritten on the next start/recreate. `.env` files are node-local; the dashboard's **Environment** view reads them from the node (values write-only).
+
 ## Communication Paths
 
 ```

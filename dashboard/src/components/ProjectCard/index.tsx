@@ -45,6 +45,7 @@ import LogViewer from '../LogViewer';
 import StatusBadge from '../StatusBadge';
 import { useToast } from '../ToastContext';
 import AppSettingsPopover from './AppSettingsPopover';
+import ComposeModal from './ComposeModal';
 import DeleteConfirmModal from './DeleteConfirmModal';
 import DemoSessionsModal from './DemoSessionsModal';
 import DemoSettingsPopover from './DemoSettingsPopover';
@@ -96,6 +97,7 @@ export default function ProjectCard({
   const [showExport, setShowExport] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [showEnv, setShowEnv] = useState(false);
+  const [showCompose, setShowCompose] = useState(false);
   const [showGithubRuns, setShowGithubRuns] = useState(false);
   const [showGithubLink, setShowGithubLink] = useState(false);
   const [showActions, setShowActions] = useState(false);
@@ -546,6 +548,10 @@ export default function ProjectCard({
                 onRefresh={onRefresh}
                 onClose={() => setOpenPopover(null)}
                 onViewServices={() => setShowServicesModal(true)}
+                onViewCompose={() => {
+                  setOpenPopover(null);
+                  setShowCompose(true);
+                }}
               />
             ) : (
               <button
@@ -956,6 +962,15 @@ export default function ProjectCard({
       {/* Read-only details modal (used when the node is offline) */}
       {showDetailsModal && (
         <ProjectDetailsModal project={project} nodes={nodes} onClose={() => setShowDetailsModal(false)} />
+      )}
+
+      {/* Read-only compose file (master copy, redacted) */}
+      {showCompose && (
+        <ComposeModal
+          projectId={project.id}
+          projectName={project.name || project.id}
+          onClose={() => setShowCompose(false)}
+        />
       )}
 
       {/* Redeploy modal from actions dropdown (uses project values) */}

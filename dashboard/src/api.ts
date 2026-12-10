@@ -1936,6 +1936,23 @@ export async function fetchProjectEnv(projectId: string): Promise<ProjectEnv> {
   return res.json();
 }
 
+export interface ProjectCompose {
+  project_id: string;
+  filename: string;
+  compose_path: string;
+  content: string;
+  redacted: boolean;
+}
+
+export async function fetchProjectCompose(projectId: string): Promise<ProjectCompose> {
+  const res = await fetch(`/projects/${projectId}/compose`, { credentials: 'include' });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to load compose file');
+  }
+  return res.json();
+}
+
 export async function updateProjectEnv(
   projectId: string,
   payload: { env: Record<string, string>; delete?: string[]; mode?: 'merge' | 'replace' },

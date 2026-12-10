@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Read-only compose viewer** — the App settings popover shows the master's stored `compose.yaml` (comments and formatting preserved) with `environment`, `build.args`, and sensitive `labels` values redacted, plus the host path for SSH edits. Also available to read-scoped tokens via `GET /projects/{id}/compose`.
+
+
 ### Fixed
 
 - **Stopped compose services restarted on a host reboot** — `restart: unless-stopped` was mapped to Docker's `always`; it now maps correctly, so a stopped or slept service stays stopped. Existing containers pick it up when recreated.

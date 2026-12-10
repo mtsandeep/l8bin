@@ -378,6 +378,16 @@ l8b deploy --project myapp
 l8b deploy --project myapp --service api --service worker
 ```
 
+### Can I view my compose file from the dashboard?
+
+Yes. Open the project's **App** settings popover and click **View** next to **Docker Compose**. The modal shows the master's stored `compose.yaml` — the file LiteBin actually uses to start the project — with comments and formatting preserved, plus the host-side path so you can edit it over SSH. Values under `environment`, `build.args`, and sensitive `labels` are replaced with `**redacted**`; `${VAR}` references stay visible, and `.env` values are never shown (use **Environment** for those keys).
+
+The view is read-only and is not a diff against your original upload: redeploys replace the stored file, and *Remove host ports* rewrites it to container-only mappings before saving.
+
+### I edited compose.yaml on the node — why didn't it apply?
+
+The master's copy is authoritative. On a remote node, every start/recreate sends the master's `compose.yaml` and overwrites the node's copy, so edits made only on the node are lost. Change the file in your repo (or through the deploy flow) and redeploy. See [Multi-Server → Where Project Files Live](multi-server.md#where-project-files-live-master-vs-node).
+
 ### Why is my deploy asking for raw-ports (host ports)?
 
 Compose files shared by projects are written for local `docker compose up`, where `ports: - "8080:8080"` is how you reach the app on localhost. On LiteBin that mapping means "publish host port 8080 on the node" — which needs the **raw-ports** capability and a free port on the host. In most stacks nothing outside the project needs it: services reach each other over the managed Docker network by service name, and the public service gets a managed URL automatically.

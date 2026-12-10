@@ -1,3 +1,4 @@
+mod compose_view;
 mod custom_routes;
 mod response;
 
@@ -13,6 +14,7 @@ use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::db::models::Project;
 
+pub use compose_view::*;
 pub use custom_routes::*;
 use response::to_project_response;
 pub use response::*;

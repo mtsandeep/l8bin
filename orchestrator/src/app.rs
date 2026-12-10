@@ -57,6 +57,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/projects/{id}/deploy-logs", get(crate::routes::stats::deploy_logs))
         .route("/projects/{id}/disk-usage", get(crate::routes::stats::project_disk_usage))
         .route("/projects/{id}/env", get(crate::routes::env::get_project_env))
+        .route("/projects/{id}/compose", get(crate::routes::projects::get_project_compose))
         .route("/nodes", get(crate::routes::nodes::list_nodes))
         .route("/nodes/image-stats", get(crate::routes::nodes::node_image_stats))
         .route("/meta", get(crate::routes::meta::get_meta))

@@ -11,6 +11,7 @@ interface AppSettingsPopoverProps {
   onRefresh: () => void;
   onClose: () => void;
   onViewServices?: () => void;
+  onViewCompose?: () => void;
 }
 
 export default function AppSettingsPopover({
@@ -20,6 +21,7 @@ export default function AppSettingsPopover({
   onRefresh,
   onClose,
   onViewServices,
+  onViewCompose,
 }: AppSettingsPopoverProps) {
   const ps = service ?? project.public_stats;
   const isCompose = project.deploy_type === DeployType.Compose;
@@ -153,8 +155,8 @@ export default function AppSettingsPopover({
           </div>
         )}
         {isCompose && (
-          <div>
-            <span className="text-xs text-slate-400 flex items-center gap-1.5 mb-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-slate-400 flex items-center gap-1.5">
               <FileCode size={11} />
               Docker Compose
               {project.service_count != null && project.service_count > 0 && (
@@ -163,6 +165,15 @@ export default function AppSettingsPopover({
                 </span>
               )}
             </span>
+            {onViewCompose && (
+              <button
+                type="button"
+                onClick={onViewCompose}
+                className="text-[10px] text-violet-400 hover:text-violet-300 transition-colors cursor-pointer shrink-0"
+              >
+                View
+              </button>
+            )}
           </div>
         )}
         <div>
