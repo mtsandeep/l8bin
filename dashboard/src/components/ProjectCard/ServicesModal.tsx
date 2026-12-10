@@ -2,6 +2,7 @@ import { Cpu, Database, HardDrive, Loader2, MemoryStick, Play, RotateCcw, Settin
 import { useState } from 'react';
 import type { Project, ServiceInfo } from '../../api';
 import { formatBytes, ProjectStatus, restartService, startService, stopService } from '../../api';
+import { MODAL_NARROW, MODAL_OVERLAY_TOP } from '../modalStyles';
 import ServiceSettingsPopover from './ServiceSettingsPopover';
 
 interface ServicesModalProps {
@@ -36,8 +37,10 @@ export default function ServicesModal({ project, services, onClose, onRefresh }:
   const longRunningCount = services.length - completedCount;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-8">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-lg mx-4 shadow-2xl min-h-[60vh] max-h-[85vh] flex flex-col">
+    <div className={MODAL_OVERLAY_TOP}>
+      <div
+        className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg shadow-2xl min-h-[60vh] max-h-[85vh] flex flex-col`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-700/50">
           <div className="flex items-center gap-2">

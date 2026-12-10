@@ -1,6 +1,7 @@
 import { DatabaseBackup } from 'lucide-react';
 import { useState } from 'react';
 import { type BackupStatus, createBackupPoint } from '../../../api';
+import { MODAL_NARROW, MODAL_OVERLAY_HIGH } from '../../modalStyles';
 import { useToast } from '../../ToastContext';
 import type { Busy, RunFn } from './helpers';
 import { inputCls } from './helpers';
@@ -63,8 +64,8 @@ export default function ManualBackupButton({ busy, run, onStatus }: Props) {
       </button>
 
       {open && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm">
-          <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-sm mx-4 p-5 shadow-2xl">
+        <div className={MODAL_OVERLAY_HIGH}>
+          <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg p-5 shadow-2xl`}>
             <div className="flex items-center gap-2 mb-3">
               <DatabaseBackup size={16} className="text-violet-400" />
               <h3 className="text-sm font-semibold text-slate-100">Create manual backup</h3>

@@ -10,6 +10,7 @@ import {
   startProject,
   stopProject,
 } from '../../api';
+import { MODAL_NARROW, MODAL_OVERLAY, MODAL_OVERLAY_HIGH } from '../modalStyles';
 import { useToast } from '../ToastContext';
 
 function minsLeft(ts: number): number {
@@ -112,12 +113,12 @@ export default function DemoSessionsModal({
     // biome-ignore lint/a11y/noStaticElementInteractions: full-screen backdrop — click outside dismisses
     // biome-ignore lint/a11y/useKeyWithClickEvents: Escape is handled by the window-level keydown listener
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      className={MODAL_OVERLAY}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-lg bg-slate-800 border border-slate-700/70 rounded-lg shadow-2xl">
+      <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/70 rounded-lg shadow-2xl`}>
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700/50">
           <h2 className="text-sm font-medium text-slate-200">
             Demo instances{' '}
@@ -439,12 +440,12 @@ function VisitorDetailModal({
     // biome-ignore lint/a11y/noStaticElementInteractions: full-screen backdrop — click outside dismisses
     // biome-ignore lint/a11y/useKeyWithClickEvents: Escape bubbles to the parent modal's window listener
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4"
+      className={MODAL_OVERLAY_HIGH}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-md bg-slate-800 border border-slate-700/70 rounded-lg shadow-2xl">
+      <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/70 rounded-lg shadow-2xl`}>
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700/50">
           <h3 className="text-sm font-medium text-slate-200 truncate">
             {title} <span className="font-mono text-slate-500 font-normal">{subtitle}</span>

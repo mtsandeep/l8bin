@@ -15,6 +15,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { fetchMasterUpdateLogs, fetchVersion, triggerMasterRestart } from '../../api';
 import GithubMark from '../GithubMark';
+import { MODAL_WIDE } from '../modalStyles';
 import { cleanLogLine, estimateUpdateProgress } from './updateUtils';
 
 const REPO_URL = 'https://github.com/mtsandeep/l8bin';
@@ -177,8 +178,8 @@ export default function MasterUpdateModal({
   const showProgressAndLogs = phase === 'updating' || phase === 'staged' || phase === 'restarting' || phase === 'error';
 
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-start justify-center pt-[26vh] bg-slate-950/95 backdrop-blur-md p-6 overflow-hidden">
-      <div className="w-full max-w-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/95 backdrop-blur-md p-6 overflow-hidden">
+      <div className={MODAL_WIDE}>
         {/* Welcome / Done state — replaces progress and logs */}
         {phase === 'done' && (
           <div className="text-center space-y-6">

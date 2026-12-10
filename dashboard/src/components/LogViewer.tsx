@@ -2,6 +2,7 @@ import { ArrowDown, Loader2, RefreshCw, Rocket, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchDeployLogs, fetchLogs, ProjectStatus, type ServiceInfo } from '../api';
 import { useIntervalWhileVisible } from '../hooks/useIntervalWhileVisible';
+import { MODAL_OVERLAY_TOP, MODAL_WIDE } from './modalStyles';
 
 /** Strip ANSI / CSI escape sequences so colored terminal logs render as plain text. */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: the ESC control char is the thing being matched
@@ -152,8 +153,10 @@ export default function LogViewer({ projectId, services = [], status, onClose }:
   }, [autoScroll, currentLines.length, lastLine]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-8">
-      <div className="bg-slate-900 border border-slate-700/50 rounded-lg w-full max-w-3xl mx-4 shadow-2xl flex flex-col max-h-[80vh]">
+    <div className={MODAL_OVERLAY_TOP}>
+      <div
+        className={`${MODAL_WIDE} bg-slate-900 border border-slate-700/50 rounded-lg shadow-2xl flex flex-col max-h-[80vh]`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700/50 flex-shrink-0">
           <div className="flex items-center gap-2 min-w-0">

@@ -1,6 +1,7 @@
 import { AlertTriangle, Folder, FolderTree, HardDrive } from 'lucide-react';
 import { useState } from 'react';
 import type { Project, ServiceVolumeInfo } from '../../api';
+import { MODAL_NARROW, MODAL_OVERLAY } from '../modalStyles';
 
 interface DeleteConfirmModalProps {
   project: Project;
@@ -33,8 +34,8 @@ export default function DeleteConfirmModal({
   const hasAnyVolumes = namedVolumes.length > 0 || relativeBinds.length > 0 || absoluteBinds.length > 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-md mx-4 shadow-2xl">
+    <div className={MODAL_OVERLAY}>
+      <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg shadow-2xl`}>
         {/* Header */}
         <div className="flex items-center gap-2 px-5 py-4 border-b border-slate-700/50">
           <AlertTriangle size={16} className="text-red-400 shrink-0" />

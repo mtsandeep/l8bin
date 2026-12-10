@@ -1,6 +1,7 @@
 import { AlertTriangle, Cloud, CloudBackup, DatabaseBackup, HardDrive, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { addBackupS3, type BackupStatus, formatBytes, removeBackupS3, timeAgo } from '../../../api';
+import { MODAL_NARROW, MODAL_OVERLAY_HIGH } from '../../modalStyles';
 import { useToast } from '../../ToastContext';
 import SettingsCard from '../SettingsCard';
 import type { Busy, DerivedBackup, RunFn } from './helpers';
@@ -285,8 +286,8 @@ export default function DestinationsCard({ status, derived, busy, run, onStatus 
 
       {/* Destination already holds files */}
       {existingNotice && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm">
-          <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-sm mx-4 p-5 shadow-2xl">
+        <div className={MODAL_OVERLAY_HIGH}>
+          <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg p-5 shadow-2xl`}>
             <div className="flex items-center gap-2 mb-3">
               <Cloud size={16} className="text-cyan-300" />
               <h3 className="text-sm font-semibold text-slate-100">Destination contains existing files</h3>

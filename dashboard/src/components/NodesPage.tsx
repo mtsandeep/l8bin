@@ -40,6 +40,7 @@ import {
 } from '../api';
 import { useIntervalWhileVisible } from '../hooks/useIntervalWhileVisible';
 import AgentUpdateModal from './AgentUpdateModal';
+import { MODAL_NARROW, MODAL_OVERLAY } from './modalStyles';
 
 function statusColor(status: NodeStatus) {
   if (status === NodeStatus.Online) return 'text-emerald-400';
@@ -163,8 +164,8 @@ function AddAgentWizard({ onClose, onAdded }: AddAgentWizardProps) {
   }
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className="bg-slate-900 border border-slate-700/60 rounded-xl w-full max-w-lg shadow-2xl">
+    <div className={MODAL_OVERLAY}>
+      <div className={`${MODAL_NARROW} bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl`}>
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
           <div className="flex items-center gap-2">
@@ -441,8 +442,8 @@ function PruneModal({
   onClose,
 }: PruneModalProps) {
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className="bg-slate-900 border border-slate-700/60 rounded-xl w-full max-w-sm shadow-2xl">
+    <div className={MODAL_OVERLAY}>
+      <div className={`${MODAL_NARROW} bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl`}>
         <div className="px-6 py-5 space-y-4">
           {state === 'confirming' && (
             <>
@@ -591,8 +592,8 @@ function EditNodeModal({ node, onClose, onSaved }: { node: Node; onClose: () => 
   }
 
   return (
-    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className="bg-slate-900 border border-slate-700/60 rounded-xl w-full max-w-md shadow-2xl">
+    <div className={MODAL_OVERLAY}>
+      <div className={`${MODAL_NARROW} bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl`}>
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <div className="flex items-center gap-2">
             <Pencil size={15} className="text-violet-400" />
@@ -1187,8 +1188,8 @@ export default function NodesPage({ onBack }: NodesPageProps) {
       {showAdd && <AddAgentWizard onClose={() => setShowAdd(false)} onAdded={load} />}
 
       {deleteModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-slate-900 border border-slate-700/60 rounded-xl w-full max-w-sm shadow-2xl">
+        <div className={MODAL_OVERLAY}>
+          <div className={`${MODAL_NARROW} bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl`}>
             <div className="px-6 py-5 space-y-4">
               {deleteModal.state === 'confirming' && (
                 <>

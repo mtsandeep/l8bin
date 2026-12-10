@@ -12,6 +12,7 @@ import {
   type Project,
 } from '../api';
 import GithubMark from './GithubMark';
+import { MODAL_NARROW, MODAL_OVERLAY_TOP } from './modalStyles';
 import { useToast } from './ToastContext';
 
 interface Props {
@@ -210,8 +211,10 @@ export default function GitHubDeployForm({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm p-4">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-md shadow-2xl mt-[4vh] h-[calc(94vh-2rem)] max-h-[44rem] flex flex-col">
+    <div className={MODAL_OVERLAY_TOP}>
+      <div
+        className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg shadow-2xl h-[calc(100vh-3rem)] max-h-[44rem] flex flex-col`}
+      >
         <div className="flex items-center gap-2 px-5 py-4 border-b border-slate-700/50 shrink-0">
           <button
             type="button"

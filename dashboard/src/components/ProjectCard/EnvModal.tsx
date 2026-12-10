@@ -1,6 +1,7 @@
 import { EyeOff, FileKey2, Loader2, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { fetchProjectEnv, type ProjectEnv, recreateProject, startProject, updateProjectEnv } from '../../api';
+import { MODAL_NARROW, MODAL_OVERLAY } from '../modalStyles';
 import { useToast } from '../ToastContext';
 
 interface EnvModalProps {
@@ -153,8 +154,10 @@ export default function EnvModal({ projectId, status, onRefresh, onClose }: EnvM
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-      <div className="w-full max-w-lg bg-slate-900/90 border border-slate-800 rounded-xl shadow-xl max-h-[85vh] flex flex-col">
+    <div className={MODAL_OVERLAY}>
+      <div
+        className={`${MODAL_NARROW} bg-slate-900/90 border border-slate-800 rounded-xl shadow-xl max-h-[85vh] flex flex-col`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <div className="flex items-center gap-2">

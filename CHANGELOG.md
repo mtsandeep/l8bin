@@ -8,6 +8,9 @@ All notable changes to this project will be documented in this file.
 
 - **Read-only compose viewer** — the App settings popover shows the master's stored `compose.yaml` (comments and formatting preserved) with `environment`, `build.args`, and sensitive `labels` values redacted, plus the host path for SSH edits. Also available to read-scoped tokens via `GET /projects/{id}/compose`.
 
+### Changed
+
+- **Consistent dashboard modals** — every modal now uses one of two widths (narrow `max-w-lg` / wide `max-w-3xl`) and a shared top offset for top-aligned dialogs.
 
 ### Fixed
 

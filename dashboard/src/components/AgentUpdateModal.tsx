@@ -1,6 +1,7 @@
 import { AlertTriangle, ArrowUpCircle, CheckCircle2, Clock, Loader2, RotateCw, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { fetchAgentUpdateLogs, triggerAgentRestart } from '../api';
+import { MODAL_OVERLAY, MODAL_WIDE } from './modalStyles';
 import { cleanLogLine, estimateUpdateProgress } from './settings/updateUtils';
 
 type Phase = 'updating' | 'staged' | 'restarting' | 'deferred' | 'done' | 'error';
@@ -152,8 +153,8 @@ export default function AgentUpdateModal({
   const busy = phase === 'updating' || phase === 'restarting';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4">
-      <div className="w-full max-w-lg rounded-xl border border-slate-700/70 bg-slate-900 shadow-2xl overflow-hidden">
+    <div className={MODAL_OVERLAY}>
+      <div className={`${MODAL_WIDE} rounded-xl border border-slate-700/70 bg-slate-900 shadow-2xl overflow-hidden`}>
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
           <div className="flex items-center gap-2 min-w-0">
             {phase === 'error' ? (

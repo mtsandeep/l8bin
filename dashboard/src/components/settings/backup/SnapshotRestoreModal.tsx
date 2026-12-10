@@ -1,4 +1,5 @@
 import { AlertTriangle } from 'lucide-react';
+import { MODAL_NARROW, MODAL_OVERLAY_HIGH } from '../../modalStyles';
 import type { Busy, FileRestore, RunFn } from './helpers';
 
 interface Props {
@@ -14,8 +15,8 @@ export default function SnapshotRestoreModal({ fileRestore, busy, run, onClose, 
   if (!fileRestore) return null;
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-sm mx-4 p-5 shadow-2xl">
+    <div className={MODAL_OVERLAY_HIGH}>
+      <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg p-5 shadow-2xl`}>
         <div className="flex items-center gap-2 mb-3">
           <AlertTriangle size={16} className="text-amber-400" />
           <h3 className="text-sm font-semibold text-slate-100">Restore local snapshot</h3>

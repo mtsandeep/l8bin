@@ -1,6 +1,7 @@
 import { Loader2, Lock, X } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import { useAuth } from './AuthContext';
+import { MODAL_NARROW, MODAL_OVERLAY } from './modalStyles';
 
 interface ChangePasswordModalProps {
   onClose: () => void;
@@ -50,8 +51,8 @@ export default function ChangePasswordModal({ onClose }: ChangePasswordModalProp
   const displayError = validationError || error;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-      <div className="w-full max-w-sm bg-slate-900/90 border border-slate-800 rounded-xl shadow-xl">
+    <div className={MODAL_OVERLAY}>
+      <div className={`${MODAL_NARROW} bg-slate-900/90 border border-slate-800 rounded-xl shadow-xl`}>
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <div className="flex items-center gap-2">

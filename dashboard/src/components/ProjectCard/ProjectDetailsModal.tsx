@@ -11,6 +11,7 @@ import {
   type ProjectRoute,
   timeAgo,
 } from '../../api';
+import { MODAL_NARROW, MODAL_OVERLAY_TOP } from '../modalStyles';
 
 interface ProjectDetailsModalProps {
   project: Project;
@@ -70,8 +71,10 @@ export default function ProjectDetailsModal({ project, nodes, onClose }: Project
   const grantedCapabilities = capabilities.map((c) => c.label);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-8">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-lg mx-4 shadow-2xl max-h-[85vh] flex flex-col">
+    <div className={MODAL_OVERLAY_TOP}>
+      <div
+        className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg shadow-2xl max-h-[85vh] flex flex-col`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-700/50">
           <div className="flex items-center gap-2 min-w-0">

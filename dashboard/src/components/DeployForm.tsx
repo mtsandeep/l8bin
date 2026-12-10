@@ -28,6 +28,7 @@ import {
 import DeployProgressModal from './DeployProgressModal';
 import GitHubRepoBrowser from './GitHubRepoBrowser';
 import GithubMark from './GithubMark';
+import { MODAL_NARROW, MODAL_OVERLAY, MODAL_WIDE } from './modalStyles';
 import ResourceLimitInput from './ResourceLimitInput';
 import { useToast } from './ToastContext';
 
@@ -416,12 +417,12 @@ export default function DeployForm({ onDeploy, onClose, domain: domainProp }: De
     );
   }
 
-  const modalWidth = step === 'validate' ? 'max-w-2xl' : 'max-w-md';
+  const modalWidth = step === 'validate' ? MODAL_WIDE : MODAL_NARROW;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+    <div className={MODAL_OVERLAY}>
       <div
-        className={`bg-slate-800 border border-slate-700/50 rounded-lg w-full ${modalWidth} mx-4 shadow-2xl max-h-[85vh] flex flex-col`}
+        className={`bg-slate-800 border border-slate-700/50 rounded-lg ${modalWidth} shadow-2xl max-h-[85vh] flex flex-col`}
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-700/50 shrink-0">

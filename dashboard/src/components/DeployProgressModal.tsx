@@ -1,6 +1,7 @@
 import { AlertCircle, CheckCircle2, Loader2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { fetchAllStats, fetchDeployLogs, ProjectStatus } from '../api';
+import { MODAL_OVERLAY_TOP, MODAL_WIDE } from './modalStyles';
 
 interface DeployProgressModalProps {
   projectId: string;
@@ -110,8 +111,10 @@ export default function DeployProgressModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm pt-8">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-2xl mx-4 shadow-2xl flex flex-col max-h-[80vh]">
+    <div className={MODAL_OVERLAY_TOP}>
+      <div
+        className={`${MODAL_WIDE} bg-slate-800 border border-slate-700/50 rounded-lg shadow-2xl flex flex-col max-h-[80vh]`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700/50 flex-shrink-0">
           <div className="flex items-center gap-2">

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { ServiceInfo } from '../../api';
 import { ProjectStatus } from '../../api';
+import { MODAL_NARROW, MODAL_OVERLAY } from '../modalStyles';
 
 interface ServiceSelectModalProps {
   projectName: string;
@@ -40,8 +41,8 @@ export default function ServiceSelectModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-sm mx-4 shadow-2xl">
+    <div className={MODAL_OVERLAY}>
+      <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg shadow-2xl`}>
         <div className="px-5 py-4 border-b border-slate-700/50">
           <h2 className="text-sm font-semibold text-slate-100">
             {title} — {projectName}

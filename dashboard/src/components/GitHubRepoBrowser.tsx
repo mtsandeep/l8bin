@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { type GitHubConnectionSummary, type GitHubRepo, listGithubConnections, listGithubRepos } from '../api';
 import GitHubDeployForm from './GitHubDeployForm';
 import GithubMark from './GithubMark';
+import { MODAL_NARROW, MODAL_OVERLAY_TOP } from './modalStyles';
 
 const PAGE_SIZE = 10;
 /** Search scans at most 10 server pages (100 repos each, so 1,000 repos) to bound API use. */
@@ -151,8 +152,10 @@ export default function GitHubRepoBrowser({ domain, fixedProjectId, onClose, onL
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm p-4">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-md shadow-2xl mt-[4vh] h-[calc(94vh-2rem)] max-h-[44rem] flex flex-col">
+    <div className={MODAL_OVERLAY_TOP}>
+      <div
+        className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg shadow-2xl h-[calc(100vh-3rem)] max-h-[44rem] flex flex-col`}
+      >
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-700/50 shrink-0">
           <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
             <GithubMark size={14} />

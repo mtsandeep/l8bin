@@ -11,6 +11,7 @@ import {
 } from '../../api';
 import { useIntervalWhileVisible } from '../../hooks/useIntervalWhileVisible';
 import GithubMark from '../GithubMark';
+import { MODAL_NARROW, MODAL_OVERLAY } from '../modalStyles';
 import { useToast } from '../ToastContext';
 
 interface Props {
@@ -147,8 +148,10 @@ export default function GitHubRunsModal({ projectId, onRefresh, onClose }: Props
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-md mx-4 shadow-2xl max-h-[85vh] flex flex-col">
+    <div className={MODAL_OVERLAY}>
+      <div
+        className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg shadow-2xl max-h-[85vh] flex flex-col`}
+      >
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-700/50 shrink-0">
           <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2 truncate">
             <GithubMark size={14} className="shrink-0" />

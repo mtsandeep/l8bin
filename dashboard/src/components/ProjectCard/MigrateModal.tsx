@@ -1,6 +1,7 @@
 import { ArrowRightLeft, Database, Loader2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { migrateProject, type Node, ProjectStatus } from '../../api';
+import { MODAL_NARROW, MODAL_OVERLAY } from '../modalStyles';
 import { useToast } from '../ToastContext';
 import OperationProgressModal from './OperationProgressModal';
 
@@ -112,8 +113,8 @@ export default function MigrateModal({
   }
 
   return (
-    <div data-l8b-modal className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-      <div className="bg-slate-900 border border-slate-700/50 rounded-lg p-5 max-w-md w-full mx-4 shadow-xl">
+    <div data-l8b-modal className={MODAL_OVERLAY}>
+      <div className={`${MODAL_NARROW} bg-slate-900 border border-slate-700/50 rounded-lg p-5 shadow-xl`}>
         <div className="flex items-center justify-between mb-4">
           <div className="flex items-center gap-2">
             <ArrowRightLeft size={14} className="text-sky-400" />

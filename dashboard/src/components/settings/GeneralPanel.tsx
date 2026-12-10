@@ -37,6 +37,7 @@ import {
   updateSplitDns,
   validateCloudflare,
 } from '../../api';
+import { MODAL_NARROW, MODAL_OVERLAY_HIGH } from '../modalStyles';
 import ResourceLimitInput from '../ResourceLimitInput';
 import { useToast } from '../ToastContext';
 import SettingsCard from './SettingsCard';
@@ -824,8 +825,8 @@ export default function GeneralPanel() {
 
       {/* Remove Cloudflare confirmation */}
       {removeAction && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm">
-          <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-sm mx-4 p-5 shadow-2xl">
+        <div className={MODAL_OVERLAY_HIGH}>
+          <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg p-5 shadow-2xl`}>
             <div className="flex items-center gap-2 mb-3">
               <AlertTriangle size={16} className={removeAction === 'delete' ? 'text-red-400' : 'text-slate-400'} />
               <h3 className="text-sm font-semibold text-slate-100">
@@ -865,8 +866,10 @@ export default function GeneralPanel() {
 
       {/* Domain change modal */}
       {showDomainConfirm && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm">
-          <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-md mx-4 p-5 shadow-2xl max-h-[85vh] overflow-y-auto">
+        <div className={MODAL_OVERLAY_HIGH}>
+          <div
+            className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg p-5 shadow-2xl max-h-[85vh] overflow-y-auto`}
+          >
             <div className="flex items-center gap-2 mb-3">
               <Globe size={16} className="text-cyan-400" />
               <h3 className="text-sm font-semibold text-slate-100">Change platform domain</h3>

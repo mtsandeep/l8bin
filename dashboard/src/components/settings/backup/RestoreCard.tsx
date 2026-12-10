@@ -1,6 +1,7 @@
 import { AlertTriangle, HardDrive, RotateCcw } from 'lucide-react';
 import { useState } from 'react';
 import { type BackupStatus, formatBytes, restoreBackup, restoreBackupLocal } from '../../../api';
+import { MODAL_NARROW, MODAL_OVERLAY_HIGH } from '../../modalStyles';
 import SettingsCard from '../SettingsCard';
 import type { Busy, DerivedBackup, FileRestore, RunFn } from './helpers';
 import { fmtTs, inputCls, msAgoIso, RESTORE_PICKS, type RestorePickId, toLocalInputValue } from './helpers';
@@ -199,8 +200,8 @@ export default function RestoreCard({ status, derived, busy, run, onStatus, onFi
 
         {/* Point-in-time restore confirmation */}
         {showConfirm && (
-          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-sm">
-            <div className="bg-slate-800 border border-slate-700/50 rounded-lg w-full max-w-sm mx-4 p-5 shadow-2xl">
+          <div className={MODAL_OVERLAY_HIGH}>
+            <div className={`${MODAL_NARROW} bg-slate-800 border border-slate-700/50 rounded-lg p-5 shadow-2xl`}>
               <div className="flex items-center gap-2 mb-3">
                 <AlertTriangle size={16} className="text-red-400" />
                 <h3 className="text-sm font-semibold text-slate-100">Restore database</h3>
