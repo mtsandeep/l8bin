@@ -277,6 +277,10 @@ if (glitchEl) {
   const loadNote = document.getElementById('under-load-note');
   const updatedAgo = document.getElementById('updated-ago');
   const spark = document.getElementById('mem-spark');
+  const contLive = document.getElementById('cont-live');
+  const contTotal = document.getElementById('cont-total');
+  const contAll = document.getElementById('cont-all');
+  const contAwake = document.getElementById('cont-awake');
   let evtSource = null;
   let outViewTimer = null;
   let inViewTimer = null;
@@ -284,6 +288,7 @@ if (glitchEl) {
   let retryCount = 0;
   let inView = false;
   let hasLive = false;
+  let hasCounts = false;
   let lastUpdate = 0;
   let agoTimer = null;
   const MAX_RETRIES = 3;
@@ -318,6 +323,7 @@ if (glitchEl) {
       pauseIcon.classList.toggle('animate-pulse', state === 'paused');
     }
     if (statusChip) { statusChip.classList.remove(...CHIP_CLASSES); statusChip.classList.add(...s.cls); }
+    if (contLive) contLive.style.visibility = (state === 'live' && hasCounts) ? 'visible' : 'hidden';
   }
 
   // Ease a numeric readout to its new value; tabular-nums keeps digits
@@ -393,6 +399,15 @@ if (glitchEl) {
   function updateUI(data) {
     if (!data || !data.containers) return;
     retryCount = 0; // Reset on success
+
+    const counts = data.container_counts;
+    if (counts) {
+      hasCounts = true;
+      const total = counts.running + counts.sleeping;
+      if (contTotal) contTotal.textContent = total;
+      if (contAwake) contAwake.textContent = counts.running;
+      if (contAll) contAll.textContent = total;
+    }
     
     // Filter for orchestrator, dashboard, caddy
     const targets = {
@@ -469,6 +484,7 @@ if (glitchEl) {
     hasLive = false;
     history.length = 0;
     drawSpark();
+    hasCounts = false;
     setChip('idle');
   }
 
@@ -477,7 +493,7 @@ if (glitchEl) {
     isStreaming = true;
     setChip('connecting');
     
-    evtSource = new EventSource('/stats/stream');
+    evtSource = new EventSource('/stats/stream?containers=orchestrator,dashboard,caddy');
     evtSource.onmessage = (e) => {
       try {
         const data = JSON.parse(e.data);
