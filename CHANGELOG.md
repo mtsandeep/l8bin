@@ -11,10 +11,13 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Consistent dashboard modals** — every modal now uses one of two widths (narrow `max-w-lg` / wide `max-w-3xl`) and a shared top offset for top-aligned dialogs.
+- **One waker protocol for both routing modes** — the responses, container proxy and held-request flow that the orchestrator and agent wakers each carried a copy of now live in `litebin-common/src/waker.rs`. Requests are answered as before, apart from the fixes below and two alignments on agent nodes: the failed-wake page now sends `Retry-After: 30` (matching the page's own refresh), and retiring a finished wake guard no longer removes a newer one that is still waking.
 
 ### Fixed
 
 - **Stopped compose services restarted on a host reboot** — `restart: unless-stopped` was mapped to Docker's `always`; it now maps correctly, so a stopped or slept service stays stopped. Existing containers pick it up when recreated.
+- **Orchestrator waker 503s for API clients were labelled `text/plain`** — the `starting`, `pending`, `unconfigured` and `offline` JSON answers are now served as `application/json`, as they already were on agent nodes.
+- **Waker pages on agent nodes had no declared charset** — the waiting, error and offline pages contain `…` and `—`; they are now served as `text/html; charset=utf-8`, as they already were on the orchestrator.
 
 ## [0.4.38] - 2026-12-10
 

@@ -18,4 +18,5 @@ pub mod types;
 pub mod upload;
 pub mod version;
 pub mod wake_wait;
+pub mod waker;
 pub mod waker_pages;

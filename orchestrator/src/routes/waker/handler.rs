@@ -1,93 +1,23 @@
 use axum::extract::State;
-use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
-use axum::response::{Html, IntoResponse, Response};
-use serde_json::json;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
 use litebin_common::proxy::{WakeClient, classify_wake_client};
 use litebin_common::types::ProjectStatus;
 use litebin_common::wake_wait::{
-    MULTI_SVC_HEALTH_COOLDOWN, WAKE_FAILURE_WINDOW, WAKE_WAIT_HEADER, WAKE_WAIT_PATH, WakeGuard,
+    MAX_HELD_BODY, MULTI_SVC_HEALTH_COOLDOWN, PROXY_BUDGET_JUST_WOKEN, PROXY_BUDGET_RUNNING, WAKE_FAILURE_WINDOW,
+    WAKE_WAIT_PATH, WakeGuard,
+};
+use litebin_common::waker::{
+    HeldRequest, error_page, loading_page, not_found_page, not_ready_json_response, not_ready_page,
+    offline_json_response, offline_page, page_or_starting, proxy_request, proxy_with_retry, retire_guard, waiting_page,
+    wake_wait_response,
 };
 
 use crate::AppState;
 
-use super::helpers::{
-    handle_down_services, proxy_request, proxy_with_retry, resolve_alias_project, try_acquire_project_lock,
-};
-
-fn starting_json_response() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(header::RETRY_AFTER, "5")],
-        json!({"error": "starting", "retry_after": 5}).to_string(),
-    )
-        .into_response()
-}
-
-// Transient pages answer 503 (+Retry-After) so fetchers never treat them as content; browsers render the body identically. Not-found: 404.
-fn loading_page_html(subdomain: &str, action: &str) -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [("retry-after", "5"), ("x-robots-tag", "noindex")],
-        Html(litebin_common::waker_pages::loading_page_html(subdomain, action)),
-    )
-        .into_response()
-}
-
-fn waiting_page_html(subdomain: &str) -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [("retry-after", "5"), ("x-robots-tag", "noindex")],
-        Html(litebin_common::waker_pages::waiting_page_html(subdomain)),
-    )
-        .into_response()
-}
-
-fn error_page_html() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [("retry-after", "30"), ("x-robots-tag", "noindex")],
-        Html(litebin_common::waker_pages::error_page_html()),
-    )
-        .into_response()
-}
-
-fn not_found_page_html() -> Response {
-    (StatusCode::NOT_FOUND, [("x-robots-tag", "noindex")], Html(litebin_common::waker_pages::not_found_page_html()))
-        .into_response()
-}
-
-fn offline_page_html() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [("x-robots-tag", "noindex")],
-        Html(litebin_common::waker_pages::offline_page_html()),
-    )
-        .into_response()
-}
-
-fn not_ready_page_html() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [("retry-after", "5"), ("x-robots-tag", "noindex")],
-        Html(litebin_common::waker_pages::not_ready_page_html()),
-    )
-        .into_response()
-}
-
-/// Long-poll for the waiting page JS; no guard answers "ready" — the reload re-enters the waker flow.
-async fn wake_wait_response(state: &AppState, project_id: &str) -> Response {
-    let status = match state.wake_guards.get(project_id).map(|g| g.clone()) {
-        Some(guard) => match guard.wait_for(litebin_common::wake_wait::WAKE_WAIT_POLL_CAP).await {
-            Some(true) => "ready",
-            Some(false) => "failed",
-            None => "timeout",
-        },
-        None => "ready",
-    };
-    ([(WAKE_WAIT_HEADER.to_string(), "1".to_string())], axum::Json(json!({"status": status}))).into_response()
-}
+use super::helpers::{handle_down_services, resolve_alias_project, try_acquire_project_lock};
 
 /// Docker-network upstream: `litebin-{id}:{internal_port}` for single-service, the running public service for multi.
 pub(crate) async fn resolve_request_upstream(
@@ -103,22 +33,9 @@ pub(crate) async fn resolve_request_upstream(
     .await
     .unwrap_or_default();
     // Route paths may be exact ("/api") or glob ("/api/*") — Caddy matcher
-    // syntax. Both match the path itself and everything under it.
-    let base = |rp: &str| -> String {
-        let trimmed = rp.trim_matches('/');
-        let no_glob = trimmed.strip_suffix('*').unwrap_or(trimmed).trim_matches('/');
-        format!("/{}", no_glob)
-    };
-    let req = format!("/{}", path.trim_matches('/'));
-    if let Some((_, upstream)) = routes
-        .iter()
-        .filter(|(rp, _)| {
-            let b = base(rp);
-            req == b || req.starts_with(&format!("{b}/"))
-        })
-        .max_by_key(|(rp, _)| base(rp).len())
-    {
-        return Some(upstream.clone());
+    // syntax; the longest match wins.
+    if let Some(upstream) = litebin_common::routing::match_path_route(&routes, path) {
+        return Some(upstream);
     }
     resolve_local_upstream(state, project).await
 }
@@ -174,8 +91,39 @@ async fn resolve_local_upstream(state: &AppState, project: &crate::db::models::P
     ))
 }
 
-/// Held-request outcome by client class — Document gets the waiting page, Asset holds to its cap, Api gets 503;
-/// success proxies the original request (local: container network, remote: agent Caddy).
+/// Serves the buffered request once its wake finished — remote projects through the agent's Caddy, local ones on
+/// the Docker network. None when nothing answered.
+async fn proxy_awake(state: &AppState, project: &crate::db::models::Project, req: HeldRequest<'_>) -> Option<Response> {
+    let is_remote = project.node_id.as_deref().map(|n| n != "local").unwrap_or(false);
+    if is_remote {
+        // Master can't reach agent Docker networks — proxy through the agent's Caddy; unreachable → waiting page.
+        return super::helpers::remote_proxy_response(
+            state,
+            project,
+            req.method,
+            req.uri,
+            req.headers,
+            req.body,
+            PROXY_BUDGET_JUST_WOKEN,
+        )
+        .await;
+    }
+    let upstream = resolve_request_upstream(state, project, req.uri.path()).await?;
+    Some(
+        proxy_with_retry(
+            &state.proxy_client,
+            req.method,
+            req.uri,
+            req.headers,
+            req.body,
+            &upstream,
+            PROXY_BUDGET_JUST_WOKEN,
+        )
+        .await,
+    )
+}
+
+/// Held-request outcome by client class; success proxies the original request (local: container network, remote: agent Caddy).
 async fn held_wake_response(
     state: &AppState,
     project: &crate::db::models::Project,
@@ -183,74 +131,7 @@ async fn held_wake_response(
     guard: Arc<WakeGuard>,
     req: HeldRequest<'_>,
 ) -> Response {
-    let (method, uri, headers, body) = (req.method, req.uri, req.headers, req.body);
-    let budget = match client {
-        WakeClient::Asset => litebin_common::wake_wait::WAKE_ASSET_HOLD_CAP,
-        _ => litebin_common::wake_wait::wake_silent_hold(),
-    };
-    match guard.wait_for(budget).await {
-        Some(false) => match client {
-            WakeClient::Document => error_page_html(),
-            _ => starting_json_response(),
-        },
-        None => match client {
-            WakeClient::Document => waiting_page_html(&project.id),
-            _ => starting_json_response(),
-        },
-        Some(true) => {
-            let is_remote = project.node_id.as_deref().map(|n| n != "local").unwrap_or(false);
-            if is_remote {
-                // Master can't reach agent Docker networks — proxy through the agent's Caddy; unreachable → waiting page.
-                return match super::helpers::remote_proxy_response(
-                    state,
-                    project,
-                    method,
-                    uri,
-                    headers,
-                    body,
-                    std::time::Duration::from_secs(3),
-                )
-                .await
-                {
-                    Some(resp) => resp,
-                    None => match client {
-                        WakeClient::Document => waiting_page_html(&project.id),
-                        _ => starting_json_response(),
-                    },
-                };
-            }
-            match resolve_request_upstream(state, project, uri.path()).await {
-                Some(upstream) => {
-                    let resp = proxy_with_retry(
-                        &state.proxy_client,
-                        method,
-                        uri,
-                        headers,
-                        body,
-                        &upstream,
-                        std::time::Duration::from_secs(3),
-                    )
-                    .await;
-                    if resp.status() == StatusCode::BAD_GATEWAY && client == WakeClient::Document {
-                        return waiting_page_html(&project.id);
-                    }
-                    resp
-                }
-                None => match client {
-                    WakeClient::Document => waiting_page_html(&project.id),
-                    _ => starting_json_response(),
-                },
-            }
-        }
-    }
-}
-
-/// The buffered original request a held request proxies once its wake finishes.
-struct HeldRequest<'a> {
-    method: Method,
-    uri: &'a Uri,
-    headers: &'a HeaderMap,
-    body: axum::body::Bytes,
+    litebin_common::waker::held_wake_response(&project.id, client, guard, || proxy_awake(state, project, req)).await
 }
 
 /// Core waker logic — shared by the fallback handler and the subdomain intercept middleware.
@@ -271,7 +152,7 @@ pub async fn wake_for_host(
         // Subdomain URL (e.g., myapp.l8b.in) — extract project ID
         let subdomain = host.split('.').next().unwrap_or("");
         if subdomain.is_empty() {
-            return (StatusCode::NOT_FOUND, not_found_page_html()).into_response();
+            return (StatusCode::NOT_FOUND, not_found_page()).into_response();
         }
         match sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
             .bind(subdomain)
@@ -288,13 +169,13 @@ pub async fn wake_for_host(
                     Ok(None) => None,
                     Err(e) => {
                         tracing::error!(error = %e, "waker: db error (alias lookup)");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, not_found_page_html()).into_response();
+                        return (StatusCode::INTERNAL_SERVER_ERROR, not_found_page()).into_response();
                     }
                 }
             }
             Err(e) => {
                 tracing::error!(error = %e, "waker: db error");
-                return (StatusCode::INTERNAL_SERVER_ERROR, not_found_page_html()).into_response();
+                return (StatusCode::INTERNAL_SERVER_ERROR, not_found_page()).into_response();
             }
         }
     } else {
@@ -311,7 +192,7 @@ pub async fn wake_for_host(
             Ok(None) => None,
             Err(e) => {
                 tracing::error!(error = %e, "waker: db error (custom_domain lookup)");
-                return (StatusCode::INTERNAL_SERVER_ERROR, not_found_page_html()).into_response();
+                return (StatusCode::INTERNAL_SERVER_ERROR, not_found_page()).into_response();
             }
         }
     };
@@ -319,12 +200,12 @@ pub async fn wake_for_host(
     let project = match project {
         Some(p) => p,
         None => {
-            return (StatusCode::NOT_FOUND, not_found_page_html()).into_response();
+            return (StatusCode::NOT_FOUND, not_found_page()).into_response();
         }
     };
 
     if project.is_background {
-        return (StatusCode::NOT_FOUND, not_found_page_html()).into_response();
+        return (StatusCode::NOT_FOUND, not_found_page()).into_response();
     }
 
     // Demo gatekeeper: session-mode demo hosts, instance-host redirects, and
@@ -339,21 +220,16 @@ pub async fn wake_for_host(
 
     // Waiting-page long-poll: answer with the wake outcome (or "ready" with no guard).
     if uri.path() == WAKE_WAIT_PATH {
-        return wake_wait_response(&state, &project_id).await;
+        return wake_wait_response(&state.wake_guards, &project_id).await;
     }
 
     // A project record exists, but no deploy artifacts have been staged yet.
     if project.status == ProjectStatus::Pending {
         tracing::info!(project = %project_id, "waker: project pending, refusing auto-start");
         if client != WakeClient::Document {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::RETRY_AFTER, "5")],
-                json!({"error": "pending", "retry_after": 5}).to_string(),
-            )
-                .into_response();
+            return not_ready_json_response("pending");
         }
-        return (StatusCode::SERVICE_UNAVAILABLE, not_ready_page_html()).into_response();
+        return (StatusCode::SERVICE_UNAVAILABLE, not_ready_page()).into_response();
     }
 
     // Staged first deploys stay unconfigured until the user confirms start in the CLI.
@@ -361,14 +237,9 @@ pub async fn wake_for_host(
     if project.status == ProjectStatus::Unconfigured {
         tracing::info!(project = %project_id, "waker: project unconfigured, refusing auto-start");
         if client != WakeClient::Document {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::RETRY_AFTER, "5")],
-                json!({"error": "unconfigured", "retry_after": 5}).to_string(),
-            )
-                .into_response();
+            return not_ready_json_response("unconfigured");
         }
-        return (StatusCode::SERVICE_UNAVAILABLE, not_ready_page_html()).into_response();
+        return (StatusCode::SERVICE_UNAVAILABLE, not_ready_page()).into_response();
     }
 
     // Deploy/start/stop in progress — show loading, do not spawn another wake.
@@ -378,10 +249,7 @@ pub async fn wake_for_host(
             ProjectStatus::Starting => "Starting",
             _ => "Deploying",
         };
-        return match client {
-            WakeClient::Document => loading_page_html(&project_id, action),
-            _ => starting_json_response(),
-        };
+        return page_or_starting(client, || loading_page(&project_id, action));
     }
 
     // Unified running/degraded path for ALL projects
@@ -396,16 +264,13 @@ pub async fn wake_for_host(
                 uri,
                 headers,
                 body,
-                std::time::Duration::from_secs(2),
+                PROXY_BUDGET_RUNNING,
             )
             .await
             {
                 return resp;
             }
-            return match client {
-                WakeClient::Document => waiting_page_html(&project_id),
-                _ => starting_json_response(),
-            };
+            return page_or_starting(client, || waiting_page(&project_id));
         }
 
         // If a wake is in progress, wait on its guard; any other operation
@@ -416,10 +281,7 @@ pub async fn wake_for_host(
                 return held_wake_response(&state, &project, client, guard, HeldRequest { method, uri, headers, body })
                     .await;
             }
-            return match client {
-                WakeClient::Document => loading_page_html(&project_id, "Updating"),
-                _ => starting_json_response(),
-            };
+            return page_or_starting(client, || loading_page(&project_id, "Updating"));
         }
 
         let mut public_service_up = true;
@@ -532,7 +394,7 @@ pub async fn wake_for_host(
                         headers,
                         body,
                         &upstream,
-                        std::time::Duration::from_secs(2),
+                        PROXY_BUDGET_RUNNING,
                     )
                     .await;
                     if resp.status() != StatusCode::BAD_GATEWAY {
@@ -555,10 +417,7 @@ pub async fn wake_for_host(
                         state.port_mismatches.insert(project_id.clone(), (port, exposed));
                     }
                 }
-                return match client {
-                    WakeClient::Document => waiting_page_html(&project_id),
-                    _ => starting_json_response(),
-                };
+                return page_or_starting(client, || waiting_page(&project_id));
             }
 
             // Multi-service: proxy to the request's upstream (custom path routes win, else public)
@@ -591,10 +450,7 @@ pub async fn wake_for_host(
                     .await;
                 }
                 if last_resp.status() == StatusCode::BAD_GATEWAY {
-                    return match client {
-                        WakeClient::Document => waiting_page_html(&project_id),
-                        _ => starting_json_response(),
-                    };
+                    return page_or_starting(client, || waiting_page(&project_id));
                 }
                 return last_resp;
             }
@@ -645,17 +501,17 @@ pub async fn wake_for_host(
     }
 
     if !project.auto_start_enabled {
-        if client != WakeClient::Document {
+        return match client {
             // No Retry-After: down until a human re-enables it.
-            return (StatusCode::SERVICE_UNAVAILABLE, json!({"error": "offline"}).to_string()).into_response();
-        }
-        return (StatusCode::SERVICE_UNAVAILABLE, offline_page_html()).into_response();
+            WakeClient::Document => offline_page(),
+            _ => offline_json_response(),
+        };
     }
 
     // Check for recent wake failure — show error page instead of retrying
     if let Some(failed_at) = state.wake_failures.get(&project_id) {
         if failed_at.elapsed() < WAKE_FAILURE_WINDOW {
-            return error_page_html().into_response();
+            return error_page();
         }
         state.wake_failures.remove(&project_id);
     }
@@ -676,10 +532,7 @@ pub async fn wake_for_host(
                 )
                 .await;
             }
-            return match client {
-                WakeClient::Document => loading_page_html(&project_id, "Updating"),
-                _ => starting_json_response(),
-            };
+            return page_or_starting(client, || loading_page(&project_id, "Updating"));
         }
     };
 
@@ -814,13 +667,7 @@ pub async fn wake_for_host(
         guard_task.finish(success);
 
         // Retire the guard after the retention window; identity-checked so a newer guard survives.
-        let guards = state_clone.wake_guards.clone();
-        let g = guard_task.clone();
-        let pid = project_id_bg.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(litebin_common::wake_wait::WAKE_GUARD_RETENTION).await;
-            guards.remove_if(&pid, |_, v| Arc::ptr_eq(v, &g));
-        });
+        retire_guard(state_clone.wake_guards.clone(), &project_id_bg, guard_task);
 
         // permit dropped here, releasing the project lock
         drop(permit);
@@ -854,7 +701,7 @@ pub async fn wake(State(state): State<AppState>, req: axum::http::Request<axum::
     let method = parts.method.clone();
     let uri = parts.uri.clone();
     let headers = parts.headers.clone();
-    let body = axum::body::to_bytes(body, 10 * 1024 * 1024).await.unwrap_or_default();
+    let body = axum::body::to_bytes(body, MAX_HELD_BODY).await.unwrap_or_default();
 
     // Machine-shaped misses answer in JSON, never the SPA.
     if uri.path() == "/api" || uri.path().starts_with("/api/") {
@@ -934,6 +781,6 @@ pub async fn waker_intercept(
     let method = parts.method.clone();
     let uri = parts.uri.clone();
     let headers = parts.headers.clone();
-    let body = axum::body::to_bytes(body, 10 * 1024 * 1024).await.unwrap_or_default();
+    let body = axum::body::to_bytes(body, MAX_HELD_BODY).await.unwrap_or_default();
     wake_for_host(state, &host, client, method, &uri, &headers, body).await
 }

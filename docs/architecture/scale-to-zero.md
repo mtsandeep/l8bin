@@ -30,6 +30,8 @@ In Mode A, all traffic goes through the master. In Mode B, DNS points directly t
 
 Both modes handle sleeping custom domain wakes identically: Caddy has an explicit route for each sleeping custom domain that rewrites the `Host` header to `{project_id}.{domain}` before proxying to the waker. The waker code is unchanged — it just extracts the subdomain from the rewritten Host header.
 
+The two wakers differ only in how they find and start the project. What they answer with — the per-client-class responses, the container proxy, the wait endpoint and the held-request flow — is one implementation in [`litebin-common/src/waker.rs`](../../litebin-common/src/waker.rs), on top of the guard in [`wake_wait.rs`](../../litebin-common/src/wake_wait.rs) and the page bodies in [`waker_pages.rs`](../../litebin-common/src/waker_pages.rs).
+
 ---
 
 ## Agent Registration

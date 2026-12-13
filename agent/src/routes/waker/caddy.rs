@@ -117,7 +117,7 @@ pub fn normalize_ask_endpoint(config: &mut serde_json::Value) {
 }
 
 /// Get the domain from registration state. Returns None if not registered.
-fn get_domain(state: &AgentState) -> Option<String> {
+pub(super) fn get_domain(state: &AgentState) -> Option<String> {
     state.registration.read().unwrap().as_ref().map(|r| r.domain.clone())
 }
 

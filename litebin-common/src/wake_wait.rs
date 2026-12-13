@@ -35,6 +35,15 @@ pub const PROXY_RETRY_TICK: Duration = Duration::from_millis(250);
 /// Cap for a single proxy attempt so an unresponsive upstream can't pin a handler.
 pub const PROXY_ATTEMPT_CAP: Duration = Duration::from_secs(3);
 
+/// Retry budget for proxying a just-woken request — the container is up, the app may still be binding.
+pub const PROXY_BUDGET_JUST_WOKEN: Duration = Duration::from_secs(3);
+
+/// Retry budget for proxying a running project the waker reached because its route is stale.
+pub const PROXY_BUDGET_RUNNING: Duration = Duration::from_secs(2);
+
+/// Largest request body a waker buffers while it holds the request.
+pub const MAX_HELD_BODY: usize = 10 * 1024 * 1024;
+
 /// Multi-service health-check cooldown — don't re-check a waking project more often.
 pub const MULTI_SVC_HEALTH_COOLDOWN: Duration = Duration::from_secs(5);
 

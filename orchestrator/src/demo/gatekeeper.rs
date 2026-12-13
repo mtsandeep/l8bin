@@ -512,7 +512,7 @@ async fn proxy_session(
 
     if instance.deploy_type == Some(litebin_common::types::DeployType::Compose) {
         if let Some(upstream) = crate::routes::waker::resolve_request_upstream(state, &instance, uri.path()).await {
-            let resp = crate::routes::waker::proxy_request(
+            let resp = litebin_common::waker::proxy_request(
                 &state.proxy_client,
                 method.clone(),
                 &upstream,
@@ -536,7 +536,7 @@ async fn proxy_session(
         return page("Demo unavailable", "This demo instance has no routed port.", Some(10), false, false);
     };
     let upstream = format!("{}:{}", litebin_common::types::container_name(&instance.id, "web", None), port);
-    let resp = crate::routes::waker::proxy_with_retry(
+    let resp = litebin_common::waker::proxy_with_retry(
         &state.proxy_client,
         method.clone(),
         uri,

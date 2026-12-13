@@ -1,157 +1,28 @@
 use axum::{
     body::Body,
     extract::State,
-    http::{HeaderMap, Method, Request, Response, StatusCode, Uri},
+    http::{Request, Response, StatusCode},
 };
-use serde_json::json;
 use std::sync::Arc;
 
 use crate::{AgentState, WakeGuard};
-use litebin_common::proxy::{WakeClient, classify_wake_client, is_hop_by_hop};
+use litebin_common::proxy::{WakeClient, classify_wake_client};
 use litebin_common::wake_wait::{
-    MULTI_SVC_HEALTH_COOLDOWN, PROXY_ATTEMPT_CAP, PROXY_RETRY_TICK, WAKE_WAIT_HEADER, WAKE_WAIT_PATH,
+    MAX_HELD_BODY, MULTI_SVC_HEALTH_COOLDOWN, PROXY_BUDGET_JUST_WOKEN, PROXY_BUDGET_RUNNING, WAKE_WAIT_PATH,
+};
+use litebin_common::waker::{
+    HeldRequest, error_page, not_found_page, offline_json_response, offline_page, page_or_starting, proxy_request,
+    proxy_with_retry, retire_guard, waiting_page, wake_wait_response,
 };
 
-use super::caddy::{find_public_service_upstream, rebuild_local_caddy};
+use super::caddy::{find_public_service_upstream, get_domain, rebuild_local_caddy};
 use super::multi_service::{report_wake_to_master, wake_multi_service};
-
-/// Reverse-proxy a request to a container on the Docker network.
-/// Streams the response back to the client.
-async fn proxy_request(
-    client: &reqwest::Client,
-    method: Method,
-    upstream: &str,
-    path_and_query: Option<&str>,
-    headers: &HeaderMap,
-    body: axum::body::Bytes,
-) -> Response<Body> {
-    let url = format!("http://{}{}", upstream, path_and_query.unwrap_or("/"));
-
-    let mut req = client.request(method, &url);
-    for (name, value) in headers.iter() {
-        if is_hop_by_hop(name.as_str()) {
-            continue;
-        }
-        req = req.header(name, value);
-    }
-    if !body.is_empty() {
-        req = req.body(body);
-    }
-
-    match req.send().await {
-        Ok(resp) => {
-            let mut builder = Response::builder().status(resp.status());
-            for (name, value) in resp.headers().iter() {
-                if is_hop_by_hop(name.as_str()) {
-                    continue;
-                }
-                builder = builder.header(name, value);
-            }
-            builder.body(Body::from_stream(resp.bytes_stream())).unwrap_or_else(|_| {
-                Response::builder().status(StatusCode::BAD_GATEWAY).body(Body::from("Bad gateway")).unwrap()
-            })
-        }
-        Err(e) => {
-            tracing::error!(error = %e, upstream = %upstream, "proxy error");
-            Response::builder().status(StatusCode::BAD_GATEWAY).body(Body::from("Bad gateway")).unwrap()
-        }
-    }
-}
-
-/// 503 JSON response for API clients while a container is starting.
-fn starting_json_response() -> Response<Body> {
-    let body = json!({"error": "starting", "retry_after": 5}).to_string();
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("Content-Type", "application/json")
-        .header("Retry-After", "5")
-        .body(Body::from(body))
-        .unwrap()
-}
-
-/// 503 JSON response for offline/auto-start-disabled projects.
-/// Deliberately no Retry-After: the app is down until a human re-enables it.
-fn offline_json_response() -> Response<Body> {
-    let body = json!({"error": "offline"}).to_string();
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("Content-Type", "application/json")
-        .body(Body::from(body))
-        .unwrap()
-}
-
-/// Proxy with bounded retries on 502/hung attempts; returns the last 502 once the budget elapses.
-async fn proxy_with_retry(
-    client: &reqwest::Client,
-    method: Method,
-    upstream: &str,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body: axum::body::Bytes,
-    budget: std::time::Duration,
-) -> Response<Body> {
-    let pq = uri.path_and_query().map(|pq| pq.as_str());
-    let deadline = tokio::time::Instant::now() + budget;
-    let mut last = proxy_attempt(client, method.clone(), upstream, pq, headers, &body).await;
-    while last.status() == StatusCode::BAD_GATEWAY && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(PROXY_RETRY_TICK).await;
-        last = proxy_attempt(client, method.clone(), upstream, pq, headers, &body).await;
-    }
-    last
-}
-
-/// One proxy attempt, capped at 3s so an unresponsive upstream can't pin the handler.
-async fn proxy_attempt(
-    client: &reqwest::Client,
-    method: Method,
-    upstream: &str,
-    path_and_query: Option<&str>,
-    headers: &HeaderMap,
-    body: &axum::body::Bytes,
-) -> Response<Body> {
-    match tokio::time::timeout(
-        PROXY_ATTEMPT_CAP,
-        proxy_request(client, method, upstream, path_and_query, headers, body.clone()),
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(_) => Response::builder().status(StatusCode::BAD_GATEWAY).body(Body::from("Bad gateway")).unwrap(),
-    }
-}
-
-/// Long-poll for the waiting page JS; no guard answers "ready" — the reload re-enters the waker flow.
-async fn wake_wait_response(state: &AgentState, subdomain: &str) -> Response<Body> {
-    let status = match state.wake_locks.get(subdomain).map(|g| g.clone()) {
-        Some(guard) => match guard.wait_for(litebin_common::wake_wait::WAKE_WAIT_POLL_CAP).await {
-            Some(true) => "ready",
-            Some(false) => "failed",
-            None => "timeout",
-        },
-        None => "ready",
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .header(WAKE_WAIT_HEADER, "1")
-        .body(Body::from(json!({"status": status}).to_string()))
-        .unwrap()
-}
 
 /// Upstream for a just-woken single-service project, from Docker discovery.
 async fn single_service_upstream(state: &AgentState, project_id: &str) -> Option<String> {
     let containers = state.docker.list_running_litebin_containers().await.ok()?;
     let c = containers.into_iter().find(|c| c.project_id == project_id && c.service_name == "web")?;
     Some(format!("{}:{}", c.container_name, c.internal_port))
-}
-
-/// The buffered original request a held browser request proxies once its wake
-/// finishes.
-struct HeldRequest<'a> {
-    method: Method,
-    uri: &'a Uri,
-    headers: &'a HeaderMap,
-    body: axum::body::Bytes,
 }
 
 /// Path-aware proxy upstream: custom path routes (from project meta) win by
@@ -179,8 +50,30 @@ async fn resolve_proxy_upstream(
     }
 }
 
-/// Held-request outcome by client class — Document gets the waiting page, Asset holds to its cap, Api gets 503;
-/// success proxies the original request (local: container network, remote: agent Caddy).
+/// Serves the buffered request once its wake finished: the request's path route wins, else the public or
+/// single-service upstream. None when nothing answered.
+async fn proxy_awake(
+    state: &AgentState,
+    subdomain: &str,
+    is_multi_service: bool,
+    req: HeldRequest<'_>,
+) -> Option<Response<Body>> {
+    let upstream = resolve_proxy_upstream(state, subdomain, is_multi_service, req.uri.path()).await?;
+    Some(
+        proxy_with_retry(
+            &state.proxy_client,
+            req.method,
+            req.uri,
+            req.headers,
+            req.body,
+            &upstream,
+            PROXY_BUDGET_JUST_WOKEN,
+        )
+        .await,
+    )
+}
+
+/// Held-request outcome by client class; success proxies the original request to the container network.
 async fn held_wake_response(
     state: &AgentState,
     subdomain: &str,
@@ -189,50 +82,10 @@ async fn held_wake_response(
     guard: Arc<WakeGuard>,
     req: HeldRequest<'_>,
 ) -> Response<Body> {
-    let budget = match client {
-        WakeClient::Asset => litebin_common::wake_wait::WAKE_ASSET_HOLD_CAP,
-        _ => litebin_common::wake_wait::wake_silent_hold(),
-    };
-    match guard.wait_for(budget).await {
-        Some(false) => match client {
-            WakeClient::Document => error_page(subdomain),
-            _ => starting_json_response(),
-        },
-        None => match client {
-            WakeClient::Document => waiting_page(subdomain),
-            _ => starting_json_response(),
-        },
-        Some(true) => {
-            let upstream = resolve_proxy_upstream(state, subdomain, is_multi_service, req.uri.path()).await;
-            match upstream {
-                Some(upstream) => {
-                    let resp = proxy_with_retry(
-                        &state.proxy_client,
-                        req.method,
-                        &upstream,
-                        req.uri,
-                        req.headers,
-                        req.body,
-                        std::time::Duration::from_secs(3),
-                    )
-                    .await;
-                    if resp.status() == StatusCode::BAD_GATEWAY && client == WakeClient::Document {
-                        return waiting_page(subdomain);
-                    }
-                    resp
-                }
-                None => match client {
-                    WakeClient::Document => waiting_page(subdomain),
-                    _ => starting_json_response(),
-                },
-            }
-        }
-    }
-}
-
-/// Get the domain from registration state. Returns None if not registered.
-fn get_domain(state: &AgentState) -> Option<String> {
-    state.registration.read().unwrap().as_ref().map(|r| r.domain.clone())
+    litebin_common::waker::held_wake_response(subdomain, client, guard, || {
+        proxy_awake(state, subdomain, is_multi_service, req)
+    })
+    .await
 }
 
 /// Catch-all wake handler for the agent.
@@ -245,7 +98,7 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
     let method = parts.method.clone();
     let uri = parts.uri.clone();
     let client = classify_wake_client(&headers);
-    let body = axum::body::to_bytes(body, 10 * 1024 * 1024).await.unwrap_or_default();
+    let body = axum::body::to_bytes(body, MAX_HELD_BODY).await.unwrap_or_default();
 
     let domain = match get_domain(&state) {
         Some(d) => d,
@@ -272,7 +125,7 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
 
     // Waiting-page long-poll: answer with the wake outcome (or "ready" with no guard).
     if uri.path() == WAKE_WAIT_PATH {
-        return wake_wait_response(&state, &subdomain).await;
+        return wake_wait_response(&state.wake_locks, &subdomain).await;
     }
 
     // A Docker observation sidecar does not make a single-image project
@@ -411,10 +264,7 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
                 )
                 .await;
                 if resp.status() == StatusCode::BAD_GATEWAY {
-                    return match client {
-                        WakeClient::Document => waiting_page(&subdomain),
-                        _ => starting_json_response(),
-                    };
+                    return page_or_starting(client, || waiting_page(&subdomain));
                 }
                 return resp;
             }
@@ -427,24 +277,14 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
             tracing::error!(project = %subdomain, error = %e, "agent waker: failed to rebuild Caddy");
         }
         if let Some(upstream) = single_service_upstream(&state, &subdomain).await {
-            let resp = proxy_with_retry(
-                &state.proxy_client,
-                method,
-                &upstream,
-                &uri,
-                &headers,
-                body,
-                std::time::Duration::from_secs(2),
-            )
-            .await;
+            let resp =
+                proxy_with_retry(&state.proxy_client, method, &uri, &headers, body, &upstream, PROXY_BUDGET_RUNNING)
+                    .await;
             if resp.status() != StatusCode::BAD_GATEWAY {
                 return resp;
             }
         }
-        return match client {
-            WakeClient::Document => waiting_page(&subdomain),
-            _ => starting_json_response(),
-        };
+        return page_or_starting(client, || waiting_page(&subdomain));
     }
 
     // Check auto_start_enabled before waking
@@ -526,12 +366,6 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
                         }
                     };
                     guard_task.finish(success);
-                    let key = subdomain_clone.clone();
-                    let locks = state_clone.wake_locks.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(litebin_common::wake_wait::WAKE_GUARD_RETENTION).await;
-                        locks.remove(&key);
-                    });
                 } else {
                     tracing::info!(
                         project_id = %subdomain_clone,
@@ -679,12 +513,8 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
                     guard_task.finish(success);
                 }
 
-                // Auto-cleanup after the retention window
-                let key = subdomain_clone.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(litebin_common::wake_wait::WAKE_GUARD_RETENTION).await;
-                    state_clone.wake_locks.remove(&key);
-                });
+                // Retire the finished guard after the retention window.
+                retire_guard(state_clone.wake_locks.clone(), &subdomain_clone, guard_task);
             });
 
             held_wake_response(
@@ -728,10 +558,7 @@ async fn handle_existing_wake_guard(
     if existing.is_completed() && !existing.is_success() {
         // Remove old lock so the next request can start a fresh wake
         state.wake_locks.remove(subdomain);
-        return match client {
-            WakeClient::Document => error_page(subdomain),
-            _ => starting_json_response(),
-        };
+        return page_or_starting(client, error_page);
     }
     if existing.is_completed() {
         state.wake_locks.remove(subdomain);
@@ -767,51 +594,6 @@ fn extract_subdomain<'a>(host: &'a str, domain: &str) -> Option<&'a str> {
         }
     }
     None
-}
-
-fn waiting_page(project_id: &str) -> Response<Body> {
-    let html = litebin_common::waker_pages::waiting_page_html(project_id);
-
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("Content-Type", "text/html")
-        .header("Retry-After", "5")
-        .header("X-Robots-Tag", "noindex")
-        .body(Body::from(html))
-        .unwrap()
-}
-
-fn error_page(_project_id: &str) -> Response<Body> {
-    let html = litebin_common::waker_pages::error_page_html();
-
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("Content-Type", "text/html")
-        .header("X-Robots-Tag", "noindex")
-        .body(Body::from(html))
-        .unwrap()
-}
-
-fn offline_page() -> Response<Body> {
-    let html = litebin_common::waker_pages::offline_page_html();
-
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("Content-Type", "text/html")
-        .header("X-Robots-Tag", "noindex")
-        .body(Body::from(html))
-        .unwrap()
-}
-
-fn not_found_page() -> Response<Body> {
-    let html = litebin_common::waker_pages::not_found_page_html();
-
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .header("Content-Type", "text/html")
-        .header("X-Robots-Tag", "noindex")
-        .body(Body::from(html))
-        .unwrap()
 }
 
 #[cfg(test)]
@@ -886,6 +668,13 @@ mod wake_guard_tests {
         // Entry-held-across-remove would deadlock; the timeout turns that into a failure.
         let resp = tokio::time::timeout(Duration::from_secs(5), fut).await.expect("must not deadlock");
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The failed-wake page, with the content type and retry hint every waker page carries.
+        assert_eq!(
+            resp.headers().get("content-type").and_then(|value| value.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(resp.headers().get("retry-after").and_then(|value| value.to_str().ok()), Some("30"));
+        assert_eq!(resp.headers().get("x-robots-tag").and_then(|value| value.to_str().ok()), Some("noindex"));
         assert!(
             state.wake_locks.get("frozen-app").is_none(),
             "completed-failed guard must be removed so the next request starts a fresh wake"

@@ -177,6 +177,42 @@ async fn offline_json_has_no_retry_after() {
 
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     assert!(resp.headers().get("retry-after").is_none(), "offline must not promise a retry window");
+    assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("application/json"));
+}
+
+/// The same project answers browsers with the offline page — as UTF-8, since it contains "…" and declares no
+/// charset of its own.
+#[tokio::test]
+async fn offline_page_is_served_as_utf8_html() {
+    let (server, db) = test_server_with_db().await;
+    seed_user(&db).await;
+    insert_project_with_status(&db, "off-page-proj", "stopped", false, None).await;
+
+    let resp = server
+        .get("/")
+        .add_header(axum::http::header::HOST, "off-page-proj.localhost")
+        .add_header(axum::http::header::ACCEPT, "text/html")
+        .await;
+
+    resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("text/html; charset=utf-8"));
+    assert_eq!(resp.headers().get("x-robots-tag").and_then(|v| v.to_str().ok()), Some("noindex"));
+    assert!(resp.text().contains("currently offline"));
+}
+
+/// API clients are held like everyone else, then get the JSON 503 contract — whatever became of the wake.
+#[tokio::test]
+async fn api_clients_get_the_json_503_contract() {
+    let (server, db) = test_server_with_db().await;
+    seed_user(&db).await;
+    insert_project_with_status(&db, "api-proj", "stopped", true, None).await;
+
+    let resp = server.get("/").add_header(axum::http::header::HOST, "api-proj.localhost").await;
+
+    resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("application/json"));
+    assert_eq!(resp.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+    assert!(resp.text().contains(r#""error":"starting""#));
 }
 
 /// Unconfigured (staged) projects must not auto-start when the public URL is opened.

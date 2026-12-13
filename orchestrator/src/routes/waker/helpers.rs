@@ -3,9 +3,8 @@ use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-use litebin_common::proxy::is_hop_by_hop;
 use litebin_common::types::ProjectStatus;
-use litebin_common::wake_wait::{PROXY_ATTEMPT_CAP, PROXY_RETRY_TICK};
+use litebin_common::waker::proxy_url_with_retry;
 
 use crate::AppState;
 use crate::nodes;
@@ -19,107 +18,6 @@ pub(super) fn try_acquire_project_lock(
     let semaphore: Arc<Semaphore> =
         state.project_locks.entry(project_id.to_string()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
     semaphore.clone().try_acquire_owned().ok()
-}
-
-/// Reverse-proxy a request to a container on the Docker network.
-/// Streams the response back to the client.
-pub(crate) async fn proxy_request(
-    client: &reqwest::Client,
-    method: Method,
-    upstream: &str,
-    path_and_query: Option<&str>,
-    headers: &HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let url = format!("http://{}{}", upstream, path_and_query.unwrap_or("/"));
-    proxy_request_url(client, method, &url, headers, body).await
-}
-
-/// Reverse-proxy to a full URL (remote agent Caddy): the client pins the connection, the Host header routes.
-pub(super) async fn proxy_request_url(
-    client: &reqwest::Client,
-    method: Method,
-    url: &str,
-    headers: &HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    let mut req = client.request(method, url);
-    for (name, value) in headers.iter() {
-        if is_hop_by_hop(name.as_str()) {
-            continue;
-        }
-        req = req.header(name, value);
-    }
-    if !body.is_empty() {
-        req = req.body(body);
-    }
-
-    match req.send().await {
-        Ok(resp) => {
-            let mut builder = Response::builder().status(resp.status());
-            for (name, value) in resp.headers().iter() {
-                if is_hop_by_hop(name.as_str()) {
-                    continue;
-                }
-                builder = builder.header(name, value);
-            }
-            builder.body(axum::body::Body::from_stream(resp.bytes_stream())).unwrap_or_else(|_| {
-                Response::builder().status(StatusCode::BAD_GATEWAY).body(axum::body::Body::from("Bad gateway")).unwrap()
-            })
-        }
-        Err(e) => {
-            tracing::error!(error = %e, url = %url, "proxy error");
-            Response::builder().status(StatusCode::BAD_GATEWAY).body(axum::body::Body::from("Bad gateway")).unwrap()
-        }
-    }
-}
-
-/// Proxy with bounded retries on 502/hung attempts; returns the last 502 once the budget elapses.
-pub(crate) async fn proxy_with_retry(
-    client: &reqwest::Client,
-    method: Method,
-    uri: &axum::http::Uri,
-    headers: &HeaderMap,
-    body: axum::body::Bytes,
-    upstream: &str,
-    budget: std::time::Duration,
-) -> Response {
-    let url = format!("http://{}{}", upstream, uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/"));
-    proxy_url_with_retry(client, method, &url, headers, body, budget).await
-}
-
-/// URL-based variant for non-container upstreams (remote agent Caddy).
-pub(super) async fn proxy_url_with_retry(
-    client: &reqwest::Client,
-    method: Method,
-    url: &str,
-    headers: &HeaderMap,
-    body: axum::body::Bytes,
-    budget: std::time::Duration,
-) -> Response {
-    let deadline = tokio::time::Instant::now() + budget;
-    let mut last = proxy_url_attempt(client, method.clone(), url, headers, &body).await;
-    while last.status() == StatusCode::BAD_GATEWAY && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(PROXY_RETRY_TICK).await;
-        last = proxy_url_attempt(client, method.clone(), url, headers, &body).await;
-    }
-    last
-}
-
-/// One proxy attempt, capped at 3s so an unresponsive upstream can't pin the handler.
-async fn proxy_url_attempt(
-    client: &reqwest::Client,
-    method: Method,
-    url: &str,
-    headers: &HeaderMap,
-    body: &axum::body::Bytes,
-) -> Response {
-    match tokio::time::timeout(PROXY_ATTEMPT_CAP, proxy_request_url(client, method, url, headers, body.clone())).await {
-        Ok(resp) => resp,
-        Err(_) => {
-            Response::builder().status(StatusCode::BAD_GATEWAY).body(axum::body::Body::from("Bad gateway")).unwrap()
-        }
-    }
 }
 
 /// Proxy through the agent's Caddy (master Caddy's app-traffic transport). None when unreachable — callers
