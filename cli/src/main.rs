@@ -607,8 +607,7 @@ fn read_stdin() -> Result<String> {
     Ok(buf.trim().to_string())
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     // --generate-markdown: print CLI docs and exit (for docs generation)
     // Check before clap parsing to avoid requiring a subcommand
     if std::env::args().any(|a| a == "--generate-markdown") {
@@ -616,6 +615,27 @@ async fn main() {
         return;
     }
 
+    // Run on an 8 MiB stack so unoptimized debug builds have enough headroom
+    // for the `Commands` enum and async dispatch future regardless of OS default.
+    let exit_code = std::thread::Builder::new()
+        .name("l8b-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
+                eprintln!("Error: failed to initialize async runtime");
+                return 1;
+            };
+            rt.block_on(async_main())
+        })
+        .map(|h| h.join().unwrap_or(1))
+        .unwrap_or(1);
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+async fn async_main() -> i32 {
     let cli = Cli::parse();
     let out = out::Out::from_flag(cli.json);
     // JSON output is machine-consumed: keep stdout to the single JSON object.
@@ -631,8 +651,9 @@ async fn main() {
                 eprintln!("Hint: {h}");
             }
         }
-        std::process::exit(1);
+        return 1;
     }
+    0
 }
 
 async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {

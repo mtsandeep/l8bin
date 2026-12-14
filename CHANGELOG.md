@@ -31,6 +31,7 @@ All notable changes to this project will be documented in this file.
 - **A failed multi-service start cleans up after a panicked service** — the rollback now still sees the containers a panicked task started.
 - **Remote node volume stats queries used relative paths** — `AgentClient` volume-usage and anonymous-volume lookups now prepend the agent base URL, fixing silent failures when polling remote node stats.
 - **CLI `--json` leaked human output** — `l8b env push --json` (including MCP `env_push`) and `l8b status --json` (without `--project`) now emit a single JSON object on stdout, and `env push --apply` formats the project ID in its pending-start message.
+- **Debug CLI stack overflow on startup** — `l8b` runs its async entrypoint on an 8 MiB stack so unoptimized debug builds do not overflow smaller OS default stacks.
 
 ## [0.4.38] - 2026-12-10
 
