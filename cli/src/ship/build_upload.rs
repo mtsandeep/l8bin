@@ -24,19 +24,19 @@ pub(super) fn collect_build_infos(compose: &serde_yaml::Value) -> Vec<BuildInfo>
     };
 
     for (svc_name, svc_config) in services {
-        if svc_config.get("build").is_none() || svc_config.get("image").is_some() {
+        let Some(build) = svc_config.get("build") else {
+            continue;
+        };
+        if svc_config.get("image").is_some() {
             continue;
         }
         let name = svc_name.as_str().unwrap_or_default().to_string();
-        let (ctx, dockerfile) = match svc_config.get("build") {
-            Some(b) if b.as_str().is_some() => (b.as_str().unwrap_or(&name).to_string(), None),
-            Some(b) if b.as_mapping().is_some() => {
-                let build_map = b.as_mapping().unwrap();
-                let context = build_map.get("context").and_then(|c| c.as_str()).unwrap_or(&name).to_string();
-                let df = build_map.get("dockerfile").and_then(|d| d.as_str()).map(|s| s.to_string());
-                (context, df)
-            }
-            _ => (name.clone(), None),
+        let (ctx, dockerfile) = if let Some(build_map) = build.as_mapping() {
+            let context = build_map.get("context").and_then(|c| c.as_str()).unwrap_or(&name).to_string();
+            let df = build_map.get("dockerfile").and_then(|d| d.as_str()).map(|s| s.to_string());
+            (context, df)
+        } else {
+            (build.as_str().unwrap_or(&name).to_string(), None)
         };
         build_infos.push(BuildInfo { svc_name: name, build_context: ctx, dockerfile });
     }

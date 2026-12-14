@@ -1,6 +1,7 @@
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use axum::{Json, extract::State};
 use litebin_common::agent_api::{ComposeFileResponse, ContainerImportResult, ImportRequest, ImportResponse};
-
+use litebin_common::error::ApiError;
+use litebin_common::scan::ScanGroup;
 use litebin_common::types::find_compose_file;
 
 use crate::AgentState;
@@ -11,54 +12,41 @@ use super::env::projects_dir;
 
 /// GET /containers/scan
 /// Returns foreign (non-LiteBin-managed) container groups detected on this node.
-pub async fn scan_containers(State(state): State<AgentState>) -> impl IntoResponse {
-    match state.docker.scan_foreign_containers().await {
-        Ok(groups) => (StatusCode::OK, Json(groups)).into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "scan: failed to scan foreign containers");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
-        }
-    }
+pub async fn scan_containers(State(state): State<AgentState>) -> Result<Json<Vec<ScanGroup>>, ApiError> {
+    let groups = state.docker.scan_foreign_containers().await.map_err(ApiError::from)?;
+    Ok(Json(groups))
 }
 
 /// POST /containers/import
 /// Performs the Docker-side structural import for a single project group:
 /// renames containers, creates litebin network, connects all containers,
 /// and writes compose.yaml + .env to disk.
-pub async fn import_containers(State(state): State<AgentState>, Json(req): Json<ImportRequest>) -> impl IntoResponse {
+pub async fn import_containers(
+    State(state): State<AgentState>,
+    Json(req): Json<ImportRequest>,
+) -> Result<Json<ImportResponse>, ApiError> {
     let mut results = Vec::new();
     let mut errors = Vec::new();
 
     for spec in &req.containers {
-        let inspect = match state.docker.inspect_container(&spec.container_id).await {
-            Ok(inspect) => inspect,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": format!("cannot inspect container before import: {e}")
-                    })),
-                )
-                    .into_response();
-            }
-        };
+        let inspect = state
+            .docker
+            .inspect_container(&spec.container_id)
+            .await
+            .map_err(|e| ApiError::bad_request(format!("cannot inspect container before import: {e}")))?;
         let exposes_socket = inspect.mounts.as_ref().is_some_and(|mounts| {
             mounts.iter().any(|mount| {
                 mount.source.as_deref().is_some_and(litebin_common::docker::bind_source_exposes_docker_socket)
             })
         });
         if exposes_socket {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "cannot import a container whose host mounts expose the Docker daemon socket"
-                })),
-            )
-                .into_response();
+            return Err(ApiError::bad_request(
+                "cannot import a container whose host mounts expose the Docker daemon socket",
+            ));
         }
     }
 
-    // 1. Rename each container (live — container keeps running)
+    // Rename each container (live — container keeps running)
     for spec in &req.containers {
         match state.docker.rename_container(&spec.container_id, &spec.new_name).await {
             Ok(()) => {
@@ -82,13 +70,13 @@ pub async fn import_containers(State(state): State<AgentState>, Json(req): Json<
         }
     }
 
-    // 2. Create per-project litebin network (idempotent)
+    // Create per-project litebin network (idempotent)
     if let Err(e) = state.docker.ensure_project_network(&req.project_id, None).await {
         tracing::error!(error = %e, project_id = %req.project_id, "import: failed to create project network");
         errors.push(format!("create network {}: {}", req.network_name, e));
     }
 
-    // 3. Connect each container to the new litebin network
+    // Connect each container to the new litebin network
     for spec in &req.containers {
         if let Err(e) = state.docker.connect_container_to_network(&spec.container_id, &req.network_name).await {
             tracing::warn!(error = %e, container = %spec.new_name, network = %req.network_name, "import: connect to network failed");
@@ -96,13 +84,13 @@ pub async fn import_containers(State(state): State<AgentState>, Json(req): Json<
         }
     }
 
-    // 4. Connect the agent itself to the new network so it can proxy
+    // Connect the agent itself to the new network so it can proxy
     let agent_id = std::env::var("AGENT_CONTAINER_NAME").unwrap_or_else(|_| "litebin-agent".into());
     if let Err(e) = state.docker.connect_container_to_network(&agent_id, &req.network_name).await {
         tracing::debug!(error = %e, "import: agent connect to network skipped (likely already connected)");
     }
 
-    // 5. Write compose.yaml + .env to projects/{project_id}/
+    // Write compose.yaml + .env to projects/{project_id}/
     let project_dir = projects_dir().join(&req.project_id);
     if let Err(e) = std::fs::create_dir_all(&project_dir) {
         errors.push(format!("create project dir: {e}"));
@@ -125,7 +113,7 @@ pub async fn import_containers(State(state): State<AgentState>, Json(req): Json<
         }
     }
 
-    (StatusCode::OK, Json(ImportResponse { results, errors })).into_response()
+    Ok(Json(ImportResponse { results, errors }))
 }
 
 /// GET /containers/compose-file?dir=<path>
@@ -133,37 +121,24 @@ pub async fn import_containers(State(state): State<AgentState>, Json(req): Json<
 /// Used by the orchestrator during import (it can't read host paths from inside Docker).
 pub async fn get_compose_file(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Result<Json<ComposeFileResponse>, ApiError> {
     let dir = match params.get("dir") {
         Some(d) => std::path::PathBuf::from(d),
-        None => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "missing `dir` query param" })))
-                .into_response();
-        }
+        None => return Err(ApiError::bad_request("missing `dir` query param")),
     };
 
     // Validate: must be an absolute path pointing to an existing directory
     if !dir.is_absolute() || !dir.is_dir() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "dir must be an absolute path to an existing directory" })),
-        )
-            .into_response();
+        return Err(ApiError::bad_request("dir must be an absolute path to an existing directory"));
     }
 
     // Canonicalize to resolve symlinks and .. components
-    let dir = match dir.canonicalize() {
-        Ok(d) => d,
-        Err(_) => {
-            return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "directory does not exist" })))
-                .into_response();
-        }
-    };
+    let dir = dir.canonicalize().map_err(|_| ApiError::not_found("directory does not exist"))?;
 
     let compose_yaml: Option<String> =
         find_compose_file(&dir).and_then(|name| std::fs::read_to_string(dir.join(name)).ok());
 
     let env_content: Option<String> = std::fs::read_to_string(dir.join(".env")).ok();
 
-    (StatusCode::OK, Json(ComposeFileResponse { compose_yaml, env_content })).into_response()
+    Ok(Json(ComposeFileResponse { compose_yaml, env_content }))
 }

@@ -246,6 +246,6 @@ fn evict_shared(parent_id: &str) {
 pub fn shared_traffic(parent_id: &str) -> Vec<(String, IpHits)> {
     let mut out: Vec<(String, IpHits)> =
         SHARED.iter().filter(|e| e.key().0 == parent_id).map(|e| (e.key().1.clone(), e.value().clone())).collect();
-    out.sort_by(|a, b| b.1.hits.cmp(&a.1.hits));
+    out.sort_by_key(|entry| std::cmp::Reverse(entry.1.hits));
     out
 }

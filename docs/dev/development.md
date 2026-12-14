@@ -7,7 +7,7 @@ Migrations are checksummed: once a migration file ships (or runs anywhere outsid
 
 ## Prerequisites
 
-- **Rust** 1.85+ (edition 2024)
+- **Rust** 1.100+ (pinned in `rust-toolchain.toml`; edition 2024)
 - **Docker Desktop** (for running containers locally)
 - **Node.js** + **pnpm** (only if working on the dashboard)
 - **Git**
@@ -62,8 +62,11 @@ CI runs these on every push/PR — run them locally before pushing:
 cargo fmt --all -- --check
 
 # Clippy with warnings denied — the workspace is warning-free, keep it that way
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
+
+CI also runs `cargo audit` (RustSec advisories) when dependencies change and once a week;
+its config is `.cargo/audit.toml`.
 
 **Pre-commit hooks:** after cloning, run `scripts/dev-setup.sh` once — every
 commit then runs, on the staged files only:
@@ -92,7 +95,7 @@ build between runs):
 ```bash
 docker run --rm -v "$(pwd):/workspace" -v l8bin-lint-cache:/tmp/lint-target \
   -w /workspace -e CARGO_TARGET_DIR=/tmp/lint-target \
-  rust:1.94.1 cargo clippy --workspace --all-targets --locked -- -D warnings
+  rust:1.100.1 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 (The image tag must match the `rust-toolchain.toml` pin. On git-bash, prefix the
@@ -397,7 +400,7 @@ The orchestrator ↔ agent internal protocol is defined once, in code, and share
 
 `AgentClient::resolve(state, node_id)` performs the DB lookup + client pool lookup + base-URL derivation that was previously repeated at every call site.
 
-**Error convention:** `Transport` → 503 (agent unreachable), `Status { code, body }` → 502 (agent answered non-success), `Parse` → 500 (response didn't match the DTO). Call sites with special semantics match variants directly (e.g. reconciliation treats `Status` with 404 as "container gone"; the waker falls back to recreate when `/containers/start` fails).
+**Error convention:** `Transport` → 503 (agent unreachable), `Status { code, body }` → 502 (agent answered non-success), `Parse` → 500 (response didn't match the DTO). `ApiError::from(error)` applies it in a handler; `litebin_common::error::error_message(&body)` reads the agent's `error` field out of a body you are showing to a user. An `ApiError` is logged when it is rendered, with the request it answered: the orchestrator's `TraceLayer` puts that in the log line's span, and the agent routers layer `litebin_common::error::label_request` for it. Call sites with special semantics match variants directly (e.g. reconciliation treats `Status` with 404 as "container gone"; the waker falls back to recreate when `/containers/start` fails).
 
 **Compatibility rules:**
 - Field names and serde attributes in `agent_api` **are** the wire format — don't change them without a `protocol_version` bump (see `types::HealthReport`).

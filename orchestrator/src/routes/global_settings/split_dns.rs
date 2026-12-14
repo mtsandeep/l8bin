@@ -4,10 +4,11 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
 use serde::Deserialize;
 
 use crate::AppState;
+use litebin_common::error::ApiError;
+use litebin_common::sync;
 
 #[derive(serde::Serialize)]
 pub struct SplitDnsSettingsResponse {
@@ -15,10 +16,8 @@ pub struct SplitDnsSettingsResponse {
     pub status: crate::dns_sidecar::SplitDnsStatus,
 }
 
-pub async fn get_split_dns(
-    State(state): State<AppState>,
-) -> Result<Json<SplitDnsSettingsResponse>, (StatusCode, String)> {
-    let mut status = state.split_dns_status.read().expect("split dns status lock").clone();
+pub async fn get_split_dns(State(state): State<AppState>) -> Result<Json<SplitDnsSettingsResponse>, ApiError> {
+    let mut status = sync::read(&state.split_dns_status).clone();
     // The stored status lags one reconcile on boot; reflect the setting itself.
     status.enabled = super::get_setting(&state.db, "split_dns_enabled").await?.is_some_and(|v| v == "1");
     Ok(Json(SplitDnsSettingsResponse { status }))
@@ -32,12 +31,12 @@ pub struct SplitDnsSettingsRequest {
 pub async fn put_split_dns(
     State(state): State<AppState>,
     Json(body): Json<SplitDnsSettingsRequest>,
-) -> Result<Json<SplitDnsSettingsResponse>, (StatusCode, String)> {
+) -> Result<Json<SplitDnsSettingsResponse>, ApiError> {
     super::upsert_setting(&state.db, "split_dns_enabled", if body.enabled { "1" } else { "0" }).await?;
     // Wake the reconcile loop for an immediate ensure/teardown.
     state.split_dns_notify.notify_one();
     // Give the immediate reconcile a beat to reflect reality.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let status = state.split_dns_status.read().expect("split dns status lock").clone();
+    let status = sync::read(&state.split_dns_status).clone();
     Ok(Json(SplitDnsSettingsResponse { status }))
 }

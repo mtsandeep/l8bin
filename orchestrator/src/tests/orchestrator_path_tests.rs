@@ -200,7 +200,7 @@ async fn assert_background_compose_state(state: &AppState, project_id: &str) -> 
     anyhow::ensure!(project.mapped_port.is_none());
     let response = crate::routes::projects::get_project(State(state.clone()), Path(project_id.to_string()))
         .await
-        .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?
         .0;
     anyhow::ensure!(response.deploy_type.as_deref() == Some("compose"));
     anyhow::ensure!(response.public_stats.is_none());
@@ -235,7 +235,7 @@ async fn live_local_compose_background_uses_orchestrator_lifecycle() {
             },
         )
         .await
-        .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let first_id = assert_background_compose_state(&state, &project_id).await?;
 
         let logs = project_logs(
@@ -244,27 +244,27 @@ async fn live_local_compose_background_uses_orchestrator_lifecycle() {
             Query(LogsQuery { tail: Some(50), service: Some(SERVICE_NAME.into()) }),
         )
         .await
-        .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?
         .0;
         anyhow::ensure!(logs.service_name.as_deref() == Some(SERVICE_NAME));
         anyhow::ensure!(logs.lines.iter().any(|line| line.contains(LOG_MARKER)));
 
         stop_services(&state, &project_id, None)
             .await
-            .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let (_, stopped_status, _) = service_row(&state.db, &project_id).await?;
         anyhow::ensure!(stopped_status == "stopped");
 
         let stopped = project(&state.db, &project_id).await?;
         let _ = recreate_services(&state, &stopped, None, false)
             .await
-            .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let recreated_id = assert_background_compose_state(&state, &project_id).await?;
         anyhow::ensure!(recreated_id != first_id);
 
         let _ = delete_project(State(state.clone()), Path(project_id.clone()))
             .await
-            .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
             .bind(&project_id)
             .fetch_one(&state.db)
@@ -343,7 +343,7 @@ async fn live_remote_compose_background_dispatches_through_agent_http() {
 
         let _ = start_project(State(state.clone()), Path(project_id.clone()))
             .await
-            .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let first_id = assert_background_compose_state(&state, &project_id).await?;
 
         let _ = recreate_project(
@@ -352,7 +352,7 @@ async fn live_remote_compose_background_dispatches_through_agent_http() {
             Some(axum::Json(RecreateRequest::default())),
         )
         .await
-        .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let recreated_id = assert_background_compose_state(&state, &project_id).await?;
         anyhow::ensure!(recreated_id != first_id);
 
@@ -362,14 +362,14 @@ async fn live_remote_compose_background_dispatches_through_agent_http() {
             Query(LogsQuery { tail: Some(50), service: Some(SERVICE_NAME.into()) }),
         )
         .await
-        .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?
+        .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?
         .0;
         anyhow::ensure!(logs.service_name.as_deref() == Some(SERVICE_NAME));
         anyhow::ensure!(logs.lines.iter().any(|line| line.contains(LOG_MARKER)));
 
         let _ = stop_project(State(state.clone()), Path(project_id.clone()))
             .await
-            .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if project(&state.db, &project_id).await.is_ok_and(|project| project.status == ProjectStatus::Stopped) {
@@ -384,7 +384,7 @@ async fn live_remote_compose_background_dispatches_through_agent_http() {
 
         let _ = delete_project(State(state.clone()), Path(project_id.clone()))
             .await
-            .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
             .bind(&project_id)
             .fetch_one(&state.db)

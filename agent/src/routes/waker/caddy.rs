@@ -3,6 +3,7 @@ use serde_json::json;
 
 use crate::AgentState;
 use litebin_common::docker::DockerManager;
+use litebin_common::sync;
 
 /// Path matched by the direct-upload reverse-proxy route.
 const UPLOAD_PATH: &str = "/__l8b_upload/*";
@@ -83,7 +84,7 @@ pub fn ensure_agent_cert_loaded(config: &mut serde_json::Value, cert_pem: &str, 
     if !load_pem.is_array() {
         *load_pem = json!([]);
     }
-    let arr = load_pem.as_array_mut().expect("load_pem is an array");
+    let Some(arr) = load_pem.as_array_mut() else { return };
     let already = arr.iter().any(|e| e["certificate"].as_str() == Some(cert_pem));
     if !already {
         arr.push(json!({ "certificate": cert_pem, "key": key_pem }));
@@ -111,14 +112,14 @@ pub fn normalize_ask_endpoint(config: &mut serde_json::Value) {
     if !permission_ok {
         on_demand["permission"] = json!({});
     }
-    let permission = on_demand.get_mut("permission").expect("permission present");
+    let Some(permission) = on_demand.get_mut("permission") else { return };
     permission["module"] = json!("http");
     permission["endpoint"] = json!(format!("http://{}/internal/caddy-ask", AGENT_WAKE_UPSTREAM));
 }
 
 /// Get the domain from registration state. Returns None if not registered.
 pub(super) fn get_domain(state: &AgentState) -> Option<String> {
-    state.registration.read().unwrap().as_ref().map(|r| r.domain.clone())
+    sync::read(&state.registration).as_ref().map(|r| r.domain.clone())
 }
 
 /// Find the upstream address for the public service of a multi-service project.
@@ -155,13 +156,13 @@ pub async fn rebuild_local_caddy(state: &AgentState) -> anyhow::Result<()> {
     // List all running litebin containers with their ports
     let mut containers = state.docker.list_running_litebin_containers().await?;
     {
-        let project_meta = state.project_meta.read().unwrap();
+        let project_meta = sync::read(&state.project_meta);
         containers.retain(|container| {
             !project_meta.get(&container.project_id).map(|entry| entry.is_background).unwrap_or(false)
         });
     }
 
-    let mut config = match state.last_caddy_config.read().unwrap().clone() {
+    let mut config = match sync::read(&state.last_caddy_config).clone() {
         Some(base) => merge_routes_with_persisted(&base, &containers, &domain, &upload_upstream),
         None => build_config_from_scratch(
             &containers,
@@ -191,7 +192,7 @@ pub async fn rebuild_local_caddy(state: &AgentState) -> anyhow::Result<()> {
 
     // Persist the updated config
     {
-        let mut guard = state.last_caddy_config.write().unwrap();
+        let mut guard = sync::write(&state.last_caddy_config);
         *guard = Some(config.clone());
     }
     crate::save_caddy_config_to_file(&config);
@@ -503,7 +504,7 @@ pub async fn caddy_ask(
         let suffix = format!(".{}", domain);
         if let Some(project_id) = requested.strip_suffix(&suffix) {
             let approved =
-                state.project_meta.read().unwrap().get(project_id).map(|entry| !entry.is_background).unwrap_or(false);
+                sync::read(&state.project_meta).get(project_id).map(|entry| !entry.is_background).unwrap_or(false);
             if approved {
                 return StatusCode::OK;
             }
@@ -511,7 +512,7 @@ pub async fn caddy_ask(
     }
 
     // Check 2: domain has a route in the current Caddy config (custom domains)
-    if let Some(config) = state.last_caddy_config.read().unwrap().as_ref()
+    if let Some(config) = sync::read(&state.last_caddy_config).as_ref()
         && let Some(routes) = config["apps"]["http"]["servers"]["srv0"]["routes"].as_array()
     {
         for route in routes {

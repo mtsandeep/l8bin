@@ -24,6 +24,7 @@ use serde_json::json;
 use crate::AppState;
 use crate::copy_engine::{self, NodeRef, bundle, manifest};
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::ApiError;
 use litebin_common::types::{DeployType, Node, ProjectStatus};
 
 use super::exports::valid_file_name;
@@ -130,7 +131,7 @@ pub async fn list_import_archives(State(state): State<AppState>) -> impl IntoRes
             }
         }
     }
-    archives.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    archives.sort_by_key(|archive| std::cmp::Reverse(archive.created_at));
     let folder_path = state.docker.host_bind_source("/app/data/imports").await;
     (StatusCode::OK, Json(json!({ "archives": archives, "folder_path": folder_path })))
 }
@@ -145,14 +146,15 @@ pub async fn list_import_archives(State(state): State<AppState>) -> impl IntoRes
     tag = "manage",
     security(("session_auth" = []))
 )]
-pub async fn delete_import_archive(State(_state): State<AppState>, Path(file): Path<String>) -> impl IntoResponse {
-    match import_path(&file) {
-        Some(path) => match tokio::fs::remove_file(&path).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(_) => StatusCode::NOT_FOUND.into_response(),
-        },
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+pub async fn delete_import_archive(
+    State(_state): State<AppState>,
+    Path(file): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let Some(path) = import_path(&file) else {
+        return Err(ApiError::not_found("no such import archive"));
+    };
+    tokio::fs::remove_file(&path).await.map_err(|_| ApiError::not_found("no such import archive"))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /imports/upload?name=foo.l8b.tar.gz — raw streamed body into the
@@ -170,14 +172,14 @@ pub async fn upload_import_archive(
     State(_state): State<AppState>,
     Query(q): Query<UploadQuery>,
     body: axum::body::Body,
-) -> impl IntoResponse {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let raw = q.name.unwrap_or_else(|| format!("upload-{}.l8b.tar.gz", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
     let sanitized: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '-' })
         .collect();
     let Some(path) = import_path(&sanitized) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid file name"}))).into_response();
+        return Err(ApiError::bad_request("invalid file name"));
     };
     let mut part = path.clone().into_os_string();
     part.push(".part");
@@ -187,30 +189,20 @@ pub async fn upload_import_archive(
     use tokio_util::io::StreamReader;
     let stream = body.into_data_stream().map(|c| c.map_err(std::io::Error::other));
     let mut reader = StreamReader::new(stream);
-    match tokio::fs::File::create(&part).await {
-        Ok(mut file) => match tokio::io::copy(&mut reader, &mut file).await {
-            Ok(_) => {
-                drop(file);
-                if let Err(e) = tokio::fs::rename(&part, &path).await {
-                    let _ = tokio::fs::remove_file(&part).await;
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("upload failed: {e}")})))
-                        .into_response();
-                }
-            }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("upload failed: {e}")})))
-                    .into_response();
-            }
-        },
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("upload failed: {e}")})))
-                .into_response();
-        }
+    let mut file =
+        tokio::fs::File::create(&part).await.map_err(|e| ApiError::internal(format!("upload failed: {e}")))?;
+    if let Err(e) = tokio::io::copy(&mut reader, &mut file).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(ApiError::internal(format!("upload failed: {e}")));
+    }
+    drop(file);
+    if let Err(e) = tokio::fs::rename(&part, &path).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(ApiError::internal(format!("upload failed: {e}")));
     }
 
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(sanitized);
-    (StatusCode::OK, Json(json!({ "file": name }))).into_response()
+    Ok(Json(json!({ "file": name })))
 }
 
 #[utoipa::path(
@@ -229,37 +221,33 @@ pub async fn upload_import_archive(
 pub async fn import_bundle(
     State(state): State<AppState>,
     Json(payload): Json<ImportBundleRequest>,
-) -> impl IntoResponse {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let Some(path) = import_path(&payload.file) else {
-        return err(StatusCode::BAD_REQUEST, "invalid bundle file name".into());
+        return Err(ApiError::bad_request("invalid bundle file name"));
     };
     if !path.exists() {
-        return err(StatusCode::NOT_FOUND, format!("bundle '{}' not found in imports folder", payload.file));
+        return Err(ApiError::not_found(format!("bundle '{}' not found in imports folder", payload.file)));
     }
 
-    let m = match bundle::read_manifest(&path).await {
-        Ok(m) => m,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("not a LiteBin export bundle: {e}")),
-    };
+    let m = bundle::read_manifest(&path)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("not a LiteBin export bundle: {e}")))?;
     if m.version > manifest::MANIFEST_VERSION {
-        return err(
-            StatusCode::BAD_REQUEST,
-            format!("bundle was exported by a newer LiteBin (manifest v{}) — upgrade first", m.version),
-        );
+        return Err(ApiError::bad_request(format!(
+            "bundle was exported by a newer LiteBin (manifest v{}) — upgrade first",
+            m.version
+        )));
     }
 
     if payload.target_node_id != "local" {
         match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
             .bind(&payload.target_node_id)
             .fetch_optional(&state.db)
-            .await
+            .await?
         {
-            Ok(Some(n)) if n.status == litebin_common::types::NodeStatus::Online => {}
-            Ok(Some(n)) => return err(StatusCode::BAD_REQUEST, format!("target node '{}' is not online", n.id)),
-            Ok(None) => {
-                return err(StatusCode::NOT_FOUND, format!("target node '{}' not found", payload.target_node_id));
-            }
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")),
+            Some(n) if n.status == litebin_common::types::NodeStatus::Online => {}
+            Some(n) => return Err(ApiError::bad_request(format!("target node '{}' is not online", n.id))),
+            None => return Err(ApiError::not_found(format!("target node '{}' not found", payload.target_node_id))),
         }
     }
     let target_ref =
@@ -270,13 +258,10 @@ pub async fn import_bundle(
     match (&m.source.architecture, &target_arch) {
         (Some(a), Some(b)) if a != b => {
             if !m.images.is_empty() {
-                return err(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "source and target architectures differ ({a} vs {b}) and the bundle has uploaded images — \
-                         redeploy from source on the target node instead"
-                    ),
-                );
+                return Err(ApiError::bad_request(format!(
+                    "source and target architectures differ ({a} vs {b}) and the bundle has uploaded images — \
+                     redeploy from source on the target node instead"
+                )));
             }
             warnings
                 .push("source and target architectures differ — registry images must be multi-arch to start".into());
@@ -289,13 +274,10 @@ pub async fn import_bundle(
             NodeRef::Local => {
                 let present = state.docker.inspect_image_id(&img.r#ref).await.is_ok();
                 if !present {
-                    return err(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "uploaded image {}… is not in the bundle and not present on the target node",
-                            &img.r#ref[..img.r#ref.len().min(19)]
-                        ),
-                    );
+                    return Err(ApiError::bad_request(format!(
+                        "uploaded image {}… is not in the bundle and not present on the target node",
+                        &img.r#ref[..img.r#ref.len().min(19)]
+                    )));
                 }
             }
             NodeRef::Agent(_) => warnings.push(format!(
@@ -317,11 +299,9 @@ pub async fn import_bundle(
     let mut requested = payload.new_id.clone();
     let mut alloc = None;
     for _ in 0..3 {
-        let candidate = match copy_engine::allocate_project_id(&state.db, &reserved, requested.as_deref(), &base).await
-        {
-            Ok(a) => a,
-            Err(e) => return err(StatusCode::CONFLICT, e.to_string()),
-        };
+        let candidate = copy_engine::allocate_project_id(&state.db, &reserved, requested.as_deref(), &base)
+            .await
+            .map_err(|e| ApiError::conflict(e.to_string()))?;
         if candidate.suffixed {
             let original = requested.clone().unwrap_or_else(|| base.clone());
             warnings.push(format!(
@@ -351,14 +331,14 @@ pub async fn import_bundle(
                     .map(crate::validation::is_unique_constraint)
                     .unwrap_or(false);
                 if !raced {
-                    return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db insert: {e}"));
+                    return Err(ApiError::internal(format!("db insert: {e}")));
                 }
                 requested = Some(candidate.id);
             }
         }
     }
     let Some(alloc) = alloc else {
-        return err(StatusCode::CONFLICT, "id kept colliding — retry the import".into());
+        return Err(ApiError::conflict("id kept colliding — retry the import"));
     };
     let extra_caps: Vec<&str> = m.capabilities.iter().map(|s| s.as_str()).filter(|c| *c != "raw-ports").collect();
     if !extra_caps.is_empty() {
@@ -395,19 +375,14 @@ pub async fn import_bundle(
         }
     });
 
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "project_id": alloc.id,
             "status": "importing",
             "warnings": warnings,
         })),
-    )
-        .into_response()
-}
-
-fn err(status: StatusCode, message: String) -> axum::response::Response {
-    (status, Json(json!({ "error": message }))).into_response()
+    ))
 }
 
 async fn insert_from_manifest(
@@ -664,7 +639,7 @@ async fn run_import(state: &AppState, job: &ImportJob) -> anyhow::Result<()> {
         logs(state, &job.new_id, "starting");
         match start_project(axum::extract::State(state.clone()), axum::extract::Path(job.new_id.to_string())).await {
             Ok(_) => logs(state, &job.new_id, "started"),
-            Err((StatusCode::FORBIDDEN, message)) => {
+            Err(e) if e.status() == StatusCode::FORBIDDEN => {
                 status::transition(
                     &state.db,
                     &job.new_id,
@@ -673,9 +648,9 @@ async fn run_import(state: &AppState, job: &ImportJob) -> anyhow::Result<()> {
                     None,
                 )
                 .await?;
-                logs(state, &job.new_id, &message);
+                logs(state, &job.new_id, e.message());
             }
-            Err((code, message)) => anyhow::bail!("start failed ({code}): {message}"),
+            Err(e) => anyhow::bail!("start failed ({}): {}", e.status(), e.message()),
         }
     }
 

@@ -9,13 +9,14 @@ use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use serde::Serialize;
 use tokio_util::io::ReaderStream;
 
 use crate::AppState;
 use crate::copy_engine;
+use litebin_common::error::ApiError;
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ExportJob {
@@ -94,7 +95,7 @@ pub async fn list_exports(State(state): State<AppState>) -> impl IntoResponse {
             }
         }
     }
-    exports.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    exports.sort_by_key(|export| std::cmp::Reverse(export.created_at));
     let folder_path = state.docker.host_bind_source("/app/data/exports").await;
     (StatusCode::OK, Json(serde_json::json!({ "exports": exports, "folder_path": folder_path })))
 }
@@ -119,24 +120,28 @@ pub struct ExportListResponse {
     tag = "manage",
     security(("session_auth" = []))
 )]
-pub async fn download_export(State(_state): State<AppState>, Path(file): Path<String>) -> impl IntoResponse {
+pub async fn download_export(State(_state): State<AppState>, Path(file): Path<String>) -> Result<Response, ApiError> {
     let Some(path) = export_path(&file) else {
-        return (StatusCode::NOT_FOUND, "no such export").into_response();
+        return Err(ApiError::not_found("no such export"));
     };
     let Ok(meta) = std::fs::metadata(&path) else {
-        return (StatusCode::NOT_FOUND, "no such export").into_response();
+        return Err(ApiError::not_found("no such export"));
     };
     let Ok(f) = tokio::fs::File::open(&path).await else {
-        return (StatusCode::NOT_FOUND, "no such export").into_response();
+        return Err(ApiError::not_found("no such export"));
     };
     let stream = ReaderStream::with_capacity(f, 1024 * 1024);
     let body = axum::body::Body::from_stream(stream);
 
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, "application/gzip".parse().unwrap());
-    headers.insert(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{file}\"").parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/gzip"));
+    // A file name with non-visible ASCII would be an invalid header value; send the
+    // download without it rather than fail.
+    if let Ok(disposition) = format!("attachment; filename=\"{file}\"").parse() {
+        headers.insert(header::CONTENT_DISPOSITION, disposition);
+    }
     headers.insert(header::CONTENT_LENGTH, meta.len().into());
-    (StatusCode::OK, headers, body).into_response()
+    Ok((StatusCode::OK, headers, body).into_response())
 }
 
 #[utoipa::path(
@@ -148,14 +153,12 @@ pub async fn download_export(State(_state): State<AppState>, Path(file): Path<St
     tag = "manage",
     security(("session_auth" = []))
 )]
-pub async fn delete_export(State(_state): State<AppState>, Path(file): Path<String>) -> impl IntoResponse {
-    match export_path(&file) {
-        Some(path) => match std::fs::remove_file(&path) {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(_) => StatusCode::NOT_FOUND.into_response(),
-        },
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+pub async fn delete_export(State(_state): State<AppState>, Path(file): Path<String>) -> Result<StatusCode, ApiError> {
+    let Some(path) = export_path(&file) else {
+        return Err(ApiError::not_found("no such export"));
+    };
+    std::fs::remove_file(&path).map_err(|_| ApiError::not_found("no such export"))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -167,10 +170,13 @@ pub async fn delete_export(State(_state): State<AppState>, Path(file): Path<Stri
     tag = "manage",
     security(("session_auth" = []))
 )]
-pub async fn export_job_status(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+pub async fn export_job_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ExportJob>, ApiError> {
     match state.export_jobs.get(&id) {
-        Some(job) => (StatusCode::OK, Json(job.clone())).into_response(),
-        None => (StatusCode::NOT_FOUND, "no such export job").into_response(),
+        Some(job) => Ok(Json(job.clone())),
+        None => Err(ApiError::not_found("no such export job")),
     }
 }
 

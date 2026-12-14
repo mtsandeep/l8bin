@@ -212,7 +212,7 @@ async fn send_deploy(
     if !resp.status().is_success() {
         let status = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("{} ({}): {}", err_msg, status, body_text);
+        anyhow::bail!("{} ({}): {}", err_msg, status, litebin_common::error::error_message(&body_text));
     }
 
     resp.json().await.context("failed to parse deploy response")

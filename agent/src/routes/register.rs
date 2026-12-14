@@ -2,6 +2,7 @@ use axum::{Json, extract::State, http::StatusCode};
 use litebin_common::agent_api::RegisterRequest;
 
 use crate::config::AgentRegistration;
+use litebin_common::sync;
 
 /// POST /internal/register — called by orchestrator over mTLS to push config.
 pub async fn register(State(state): State<crate::AgentState>, Json(req): Json<RegisterRequest>) -> StatusCode {
@@ -27,7 +28,7 @@ pub async fn register(State(state): State<crate::AgentState>, Json(req): Json<Re
 
     // Update in-memory state
     {
-        let mut guard = state.registration.write().unwrap();
+        let mut guard = sync::write(&state.registration);
         *guard = Some(reg);
     }
 

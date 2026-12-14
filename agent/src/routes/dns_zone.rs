@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 
 use litebin_common::dns_server::ZoneSpec;
 use litebin_common::docker::{SidecarPortPublish, SidecarSpec};
+use litebin_common::error::ApiError;
 
 use crate::AgentState;
 
@@ -74,12 +75,9 @@ async fn agent_dns_sidecar_spec(state: &AgentState, bind_ip: String, token: &str
     })
 }
 
-pub async fn push_dns_zone(
-    State(state): State<AgentState>,
-    mut zone: Json<ZoneSpec>,
-) -> Result<StatusCode, (StatusCode, String)> {
+pub async fn push_dns_zone(State(state): State<AgentState>, mut zone: Json<ZoneSpec>) -> Result<StatusCode, ApiError> {
     if std::env::var("L8B_DISABLE_SPLIT_DNS").is_ok_and(|v| v == "1") {
-        return Err((StatusCode::FORBIDDEN, "split DNS disabled on this node (L8B_DISABLE_SPLIT_DNS)".into()));
+        return Err(ApiError::forbidden("split DNS disabled on this node (L8B_DISABLE_SPLIT_DNS)"));
     }
 
     let token = local_push_token();
@@ -93,32 +91,32 @@ pub async fn push_dns_zone(
 
     let spec = agent_dns_sidecar_spec(&state, bind_ip.clone(), &token)
         .await
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "agent must run in a container for split DNS".into()))?;
+        .ok_or_else(|| ApiError::internal("agent must run in a container for split DNS"))?;
     state
         .docker
         .ensure_sidecar_container(&spec)
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("failed to ensure dns sidecar: {e}")))?;
+        .map_err(|e| ApiError::bad_gateway(format!("failed to ensure dns sidecar: {e}")))?;
 
     let base = std::env::var("DNS_SIDECAR_URL").unwrap_or_else(|_| format!("http://{SIDECAR_CONTAINER_NAME}:5380"));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     let response = client
         .post(format!("{base}/load"))
         .bearer_auth(&token)
         .json(&*zone)
         .send()
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("local dns sidecar unreachable: {e}")))?;
+        .map_err(|e| ApiError::service_unavailable(format!("local dns sidecar unreachable: {e}")))?;
     let status = response.status();
     if status.is_success() {
         tracing::info!(status = %status, "relayed dns zone to local sidecar");
         ensure_dns_injection_monitor(&state, &bind_ip);
         Ok(status)
     } else {
-        Err((StatusCode::BAD_GATEWAY, format!("local dns sidecar /load returned {status}")))
+        Err(ApiError::bad_gateway(format!("local dns sidecar /load returned {status}")))
     }
 }
 
@@ -134,8 +132,10 @@ fn ensure_dns_injection_monitor(state: &AgentState, bind_ip: &str) {
     let base = std::env::var("DNS_SIDECAR_URL").unwrap_or_else(|_| format!("http://{SIDECAR_CONTAINER_NAME}:5380"));
     let bind_ip = bind_ip.to_string();
     tokio::spawn(async move {
-        let client =
-            reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)).build().expect("reqwest client");
+        let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)).build() else {
+            tracing::error!("failed to build the dns sidecar HTTP client");
+            return;
+        };
         let upstreams: Vec<String> = std::env::var("UPSTREAM_DNS")
             .map(|raw| raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();

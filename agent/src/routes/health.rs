@@ -7,12 +7,13 @@ use crate::AgentState;
 /// GET /health
 /// Returns system resource info and running container count.
 pub async fn health(State(state): State<AgentState>) -> Json<HealthReport> {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let mut sys = System::new();
+    sys.refresh_memory();
+    sys.refresh_cpu_usage();
 
     let memory_total = sys.total_memory();
     let memory_available = sys.available_memory();
-    let cpu_cores = sys.cpus().len() as u32;
+    let cpu_cores = u32::try_from(sys.cpus().len()).unwrap_or(u32::MAX);
 
     let (disk_free, disk_total) = litebin_common::sys::disk_space();
 

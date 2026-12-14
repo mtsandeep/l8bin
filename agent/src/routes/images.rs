@@ -2,13 +2,12 @@ use axum::{
     Json,
     body::Body,
     extract::{Query, State},
-    http::StatusCode,
-    response::IntoResponse,
 };
 use litebin_common::agent_api::{
-    ErrorResponse, InspectQueryParams, InspectResponse, LoadImageQueryParams, LoadImageResponse, PruneResponse,
-    RemoveImageRequest, RemoveImageResponse,
+    InspectQueryParams, InspectResponse, LoadImageQueryParams, LoadImageResponse, PruneResponse, RemoveImageRequest,
+    RemoveImageResponse,
 };
+use litebin_common::error::ApiError;
 
 use crate::AgentState;
 
@@ -19,27 +18,20 @@ pub async fn load_image(
     State(state): State<AgentState>,
     Query(params): Query<LoadImageQueryParams>,
     body: Body,
-) -> impl IntoResponse {
+) -> Result<Json<LoadImageResponse>, ApiError> {
     let byte_stream = body.into_data_stream();
 
-    match state.docker.load_image(byte_stream).await {
-        Ok(loaded) => {
-            // Record the reference the daemon actually loaded — OCI tars may
-            // load under the config digest while the project records the manifest digest.
-            let resolved_id = match state.docker.inspect_image_id(&params.image_id).await {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::warn!(error = %e, image_id = %params.image_id, loaded = ?loaded, "image ref unresolvable; using loaded ref");
-                    loaded.first().cloned().unwrap_or_else(|| params.image_id.clone())
-                }
-            };
-            (StatusCode::OK, Json(LoadImageResponse { image_id: resolved_id })).into_response()
-        }
+    let loaded = state.docker.load_image(byte_stream).await.map_err(ApiError::from)?;
+    // Record the reference the daemon actually loaded — OCI tars may
+    // load under the config digest while the project records the manifest digest.
+    let resolved_id = match state.docker.inspect_image_id(&params.image_id).await {
+        Ok(id) => id,
         Err(e) => {
-            tracing::error!(error = %e, "failed to load image");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() })).into_response()
+            tracing::warn!(error = %e, image_id = %params.image_id, loaded = ?loaded, "image ref unresolvable; using loaded ref");
+            loaded.first().cloned().unwrap_or_else(|| params.image_id.clone())
         }
-    }
+    };
+    Ok(Json(LoadImageResponse { image_id: resolved_id }))
 }
 
 /// POST /images/remove-unused
@@ -47,14 +39,9 @@ pub async fn load_image(
 pub async fn remove_unused_image(
     State(state): State<AgentState>,
     Json(req): Json<RemoveImageRequest>,
-) -> impl IntoResponse {
-    match state.docker.remove_unused_image(&req.image).await {
-        Ok(removed) => (StatusCode::OK, Json(RemoveImageResponse { removed })).into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to remove unused image");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() })).into_response()
-        }
-    }
+) -> Result<Json<RemoveImageResponse>, ApiError> {
+    let removed = state.docker.remove_unused_image(&req.image).await.map_err(ApiError::from)?;
+    Ok(Json(RemoveImageResponse { removed }))
 }
 
 /// GET /images/inspect
@@ -62,24 +49,17 @@ pub async fn remove_unused_image(
 pub async fn inspect_image(
     State(state): State<AgentState>,
     Query(params): Query<InspectQueryParams>,
-) -> impl IntoResponse {
-    match state.docker.inspect_image_id(&params.image).await {
-        Ok(image_id) => (StatusCode::OK, Json(InspectResponse { image_id })).into_response(),
-        Err(e) => {
-            tracing::debug!(error = %e, image = %params.image, "image inspect failed");
-            (StatusCode::NOT_FOUND, Json(ErrorResponse { error: format!("image not found: {e}") })).into_response()
-        }
-    }
+) -> Result<Json<InspectResponse>, ApiError> {
+    let image_id = state.docker.inspect_image_id(&params.image).await.map_err(|e| {
+        tracing::debug!(error = %e, image = %params.image, "image inspect failed");
+        ApiError::not_found(format!("image not found: {e}"))
+    })?;
+    Ok(Json(InspectResponse { image_id }))
 }
 
 /// POST /images/prune
 /// Prunes all dangling (unused) images and returns bytes reclaimed.
-pub async fn prune_images(State(state): State<AgentState>) -> impl IntoResponse {
-    match state.docker.prune_dangling_images().await {
-        Ok(reclaimed) => (StatusCode::OK, Json(PruneResponse { bytes_reclaimed: reclaimed })).into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to prune images");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() })).into_response()
-        }
-    }
+pub async fn prune_images(State(state): State<AgentState>) -> Result<Json<PruneResponse>, ApiError> {
+    let bytes_reclaimed = state.docker.prune_dangling_images().await.map_err(ApiError::from)?;
+    Ok(Json(PruneResponse { bytes_reclaimed }))
 }

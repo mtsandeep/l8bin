@@ -1,5 +1,6 @@
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use axum::{Json, extract::State, http::StatusCode};
 use axum_login::{AuthSession, AuthnBackend};
+use litebin_common::error::ApiError;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -44,13 +45,13 @@ impl From<User> for UserResponse {
     tag = "auth",
 )]
 pub async fn login(
-    mut auth_session: AuthSession<PasswordBackend>,
+    auth_session: AuthSession<PasswordBackend>,
     headers: axum::http::HeaderMap,
     Json(creds): Json<LoginRequest>,
-) -> Result<Json<LoginResponse>, StatusCode> {
+) -> Result<Json<LoginResponse>, ApiError> {
     if !crate::rate_limit::allow(&headers, crate::rate_limit::Policy::Login) {
         tracing::warn!("login rate-limited");
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(ApiError::too_many_requests("too many login attempts; retry shortly"));
     }
     tracing::info!("Login attempt for user: {}", creds.username);
 
@@ -63,17 +64,17 @@ pub async fn login(
         }
         Ok(None) => {
             tracing::info!("Authentication failed: invalid credentials");
-            return Err(StatusCode::UNAUTHORIZED);
+            return Err(ApiError::unauthorized("invalid username or password"));
         }
         Err(e) => {
             tracing::error!("Login authentication error: {:?}", e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(ApiError::internal("internal server error"));
         }
     };
 
-    if auth_session.login(&user).await.is_err() {
-        tracing::error!("Failed to create session");
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    if let Err(e) = auth_session.login(&user).await {
+        tracing::error!("Failed to create session: {:?}", e);
+        return Err(ApiError::internal("internal server error"));
     }
 
     tracing::info!("Login successful for user: {}", user.username);
@@ -91,11 +92,9 @@ pub async fn login(
     tag = "auth",
     security(("session_auth" = [])),
 )]
-pub async fn logout(mut auth_session: AuthSession<PasswordBackend>) -> impl IntoResponse {
-    match auth_session.logout().await {
-        Ok(_) => StatusCode::OK,
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+pub async fn logout(auth_session: AuthSession<PasswordBackend>) -> Result<StatusCode, ApiError> {
+    auth_session.logout().await.map_err(|e| ApiError::internal(format!("failed to log out: {e}")))?;
+    Ok(StatusCode::OK)
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -105,12 +104,6 @@ pub struct RegisterRequest {
     pub email: Option<String>,
     /// Setup code printed by the installer, or by `litebin-orchestrator setup-code`.
     pub setup_code: String,
-}
-
-type RegisterError = (StatusCode, Json<serde_json::Value>);
-
-fn register_error(status: StatusCode, message: &str) -> RegisterError {
-    (status, Json(serde_json::json!({ "error": message })))
 }
 
 #[utoipa::path(
@@ -126,22 +119,27 @@ fn register_error(status: StatusCode, message: &str) -> RegisterError {
     tag = "auth",
 )]
 pub async fn register(
-    mut auth_session: AuthSession<PasswordBackend>,
+    auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Json(req): Json<RegisterRequest>,
-) -> Result<Json<LoginResponse>, RegisterError> {
+) -> Result<Json<LoginResponse>, ApiError> {
     // Only allow registration when no users exist (initial admin setup)
-    let user_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.db).await.map_err(internal_error)?;
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.db).await.map_err(|e| {
+        tracing::error!("Registration failed: {:?}", e);
+        ApiError::internal("internal server error")
+    })?;
 
     if user_count > 0 {
-        return Err(register_error(StatusCode::FORBIDDEN, "an admin account already exists"));
+        return Err(ApiError::forbidden("an admin account already exists"));
     }
 
     // The code stops anyone but the installer's operator from claiming a fresh server.
-    let code_ok = crate::setup_code::verify(&state.db, &req.setup_code).await.map_err(internal_error)?;
+    let code_ok = crate::setup_code::verify(&state.db, &req.setup_code).await.map_err(|e| {
+        tracing::error!("Registration failed: {:?}", e);
+        ApiError::internal("internal server error")
+    })?;
     if !code_ok {
-        return Err(register_error(StatusCode::FORBIDDEN, "invalid setup code"));
+        return Err(ApiError::forbidden("invalid setup code"));
     }
 
     let backend = PasswordBackend::new(state.db.clone());
@@ -150,24 +148,19 @@ pub async fn register(
         Ok(u) => u,
         Err(e) => {
             tracing::error!("Register create user error: {:?}", e);
-            return Err(internal_error(e));
+            return Err(ApiError::internal("internal server error"));
         }
     };
 
     // Auto-login after registration
-    if auth_session.login(&user).await.is_err() {
-        tracing::error!("Failed to create session after registration");
-        return Err(register_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to create session"));
+    if let Err(e) = auth_session.login(&user).await {
+        tracing::error!("Failed to create session after registration: {:?}", e);
+        return Err(ApiError::internal("failed to create session"));
     }
 
     crate::setup_code::consume(&state.db).await;
 
     Ok(Json(LoginResponse { user: user.into() }))
-}
-
-fn internal_error<E: std::fmt::Debug>(e: E) -> RegisterError {
-    tracing::error!("Registration failed: {:?}", e);
-    register_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -185,11 +178,11 @@ pub struct SetupResponse {
     ),
     tag = "auth",
 )]
-pub async fn setup_check(State(state): State<AppState>) -> Result<Json<SetupResponse>, StatusCode> {
-    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+pub async fn setup_check(State(state): State<AppState>) -> Result<Json<SetupResponse>, ApiError> {
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.db).await.map_err(|e| {
+        tracing::error!("Setup check failed: {:?}", e);
+        ApiError::internal("internal server error")
+    })?;
 
     Ok(Json(SetupResponse { needs_setup: user_count == 0 }))
 }
@@ -205,10 +198,10 @@ pub async fn setup_check(State(state): State<AppState>) -> Result<Json<SetupResp
     tag = "auth",
     security(("session_auth" = [])),
 )]
-pub async fn me(auth_session: AuthSession<PasswordBackend>) -> Result<Json<UserResponse>, StatusCode> {
-    match auth_session.user {
+pub async fn me(auth_session: AuthSession<PasswordBackend>) -> Result<Json<UserResponse>, ApiError> {
+    match auth_session.user().await {
         Some(user) => Ok(Json(user.into())),
-        None => Err(StatusCode::UNAUTHORIZED),
+        None => Err(ApiError::unauthorized("authentication required")),
     }
 }
 
@@ -255,10 +248,10 @@ pub struct StatusResponse {
 pub async fn status(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
-) -> Result<Json<StatusResponse>, StatusCode> {
-    let user = match auth_session.user {
+) -> Result<Json<StatusResponse>, ApiError> {
+    let user = match auth_session.user().await {
         Some(user) => user,
-        None => return Err(StatusCode::UNAUTHORIZED),
+        None => return Err(ApiError::unauthorized("authentication required")),
     };
 
     let (nodes_result, project_count) = tokio::join!(
@@ -308,10 +301,9 @@ pub async fn change_password(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Json(req): Json<ChangePasswordRequest>,
-) -> Result<Json<ChangePasswordResponse>, StatusCode> {
-    let user = match &auth_session.user {
-        Some(user) => user,
-        None => return Err(StatusCode::UNAUTHORIZED),
+) -> Result<Json<ChangePasswordResponse>, ApiError> {
+    let Some(user) = auth_session.user().await else {
+        return Err(ApiError::unauthorized("authentication required"));
     };
 
     // Verify current password
@@ -321,8 +313,12 @@ pub async fn change_password(
     match backend.authenticate(credentials).await {
         Ok(Some(_)) => {
             // Current password is correct, update to new password
-            let new_hash = bcrypt::hash(req.new_password.as_bytes(), bcrypt::DEFAULT_COST)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let new_password = req.new_password;
+            let new_hash =
+                tokio::task::spawn_blocking(move || bcrypt::hash(new_password.as_bytes(), bcrypt::DEFAULT_COST))
+                    .await
+                    .map_err(|e| ApiError::internal(format!("password hashing task failed: {e}")))?
+                    .map_err(|e| ApiError::internal(format!("password hashing failed: {e}")))?;
 
             let now = chrono::Utc::now().timestamp();
             sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
@@ -330,12 +326,11 @@ pub async fn change_password(
                 .bind(now)
                 .bind(&user.id)
                 .execute(&state.db)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .await?;
 
             Ok(Json(ChangePasswordResponse { success: true }))
         }
-        Ok(None) => Err(StatusCode::UNAUTHORIZED), // Wrong current password
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(None) => Err(ApiError::unauthorized("current password is incorrect")),
+        Err(e) => Err(ApiError::internal(format!("authentication failed: {e}"))),
     }
 }

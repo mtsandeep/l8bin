@@ -10,6 +10,7 @@ use bollard::query_parameters::{
 };
 use futures_util::StreamExt;
 
+use crate::sync;
 use crate::types::{VolumeKind, classify_volume, project_network_name};
 
 use super::{ContainerStats, CpuSample, DiskUsage, DockerErrorKind, DockerManager};
@@ -79,14 +80,12 @@ impl DockerManager {
     /// Replace the registry pull state (orchestrator side).
     pub fn set_registry_state(&self, wire: &crate::registry::RegistryWireConfig) {
         let state = crate::registry::registry_state(wire);
-        if let Ok(mut guard) = self.registry_state.write() {
-            *guard = state;
-        }
+        *sync::write(&self.registry_state) = state;
     }
 
     /// Merge pull state carried in a deploy request (agent side).
     pub fn merge_registry_state(&self, wire: &crate::registry::RegistryWireConfig) {
-        let Ok(mut guard) = self.registry_state.write() else { return };
+        let mut guard = sync::write(&self.registry_state);
         let mut state = std::mem::take(&mut *guard);
         for config in &wire.registries {
             if let Some(host) = crate::registry::host_from_url(&config.serveraddress) {
@@ -106,29 +105,16 @@ impl DockerManager {
     /// rewrite the name). Container creation uses this so the container refers
     /// to the reference the image actually exists under.
     pub fn resolved_image_ref(&self, image_ref: &str) -> String {
-        self.resolved_refs
-            .read()
-            .ok()
-            .and_then(|refs| refs.get(image_ref).cloned())
-            .unwrap_or_else(|| image_ref.to_string())
+        sync::read(&self.resolved_refs).get(image_ref).cloned().unwrap_or_else(|| image_ref.to_string())
     }
 
     fn remember_resolved(&self, original: &str, resolved: &str) {
-        if let Ok(mut refs) = self.resolved_refs.write() {
-            refs.insert(original.to_string(), resolved.to_string());
-        }
+        sync::write(&self.resolved_refs).insert(original.to_string(), resolved.to_string());
     }
 
     fn pull_candidates(&self, image: &str) -> Vec<crate::registry::PullCandidate> {
         let tagged = default_tag(image);
-        let Ok(state) = self.registry_state.read() else {
-            return vec![crate::registry::PullCandidate {
-                image_ref: tagged,
-                host: crate::registry::image_ref_canonical_host(image).to_string(),
-                auth: None,
-                is_mirror: false,
-            }];
-        };
+        let state = sync::read(&self.registry_state);
         crate::registry::pull_candidates(&tagged, &state)
     }
 
@@ -216,7 +202,7 @@ impl DockerManager {
             });
         let mut stream = self.docker.create_image(Some(options), None, credentials);
 
-        let mut last_pct: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut last_pct: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
 
         while let Some(result) = stream.next().await {
             match result {
@@ -228,7 +214,7 @@ impl DockerManager {
                                 let current = pd.current.unwrap_or(0);
                                 let total = pd.total.unwrap_or(0);
                                 if total > 0 {
-                                    let pct = (current as f64 / total as f64 * 100.0) as u64;
+                                    let pct = current.saturating_mul(100) / total;
                                     // Only emit progress lines at every 10% boundary to avoid flooding
                                     let prev = last_pct.get(id).copied().unwrap_or(0);
                                     let should_emit = pct / 10 > prev / 10;
@@ -399,7 +385,7 @@ impl DockerManager {
             VolumeKind::RelativeBindMount => {
                 let path = relative_bind_host_path(scoped_name);
                 if path.exists() {
-                    std::fs::remove_dir_all(&path)?;
+                    tokio::fs::remove_dir_all(&path).await?;
                     tracing::info!(path = %path.display(), "removed bind mount directory");
                 }
                 Ok(())
@@ -476,7 +462,7 @@ impl DockerManager {
 
         // Read and update cached sample
         let cpu_percent = {
-            let mut samples = self.cpu_samples.lock().unwrap();
+            let mut samples = sync::lock(&self.cpu_samples);
             let prev = samples.get(container_id).cloned();
             samples.insert(
                 container_id.to_string(),

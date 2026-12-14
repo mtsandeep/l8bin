@@ -1,11 +1,10 @@
 use std::collections::HashSet;
 
-use axum::http::StatusCode;
-
 use crate::AppState;
 use crate::status;
 
 use super::helpers::{approved_docker_observe_requesters, proxy_needed_after_stop};
+use litebin_common::error::ApiError;
 
 // ── Stop services ─────────────────────────────────────────────────────────────
 
@@ -17,12 +16,12 @@ pub async fn stop_services(
     state: &AppState,
     project_id: &str,
     services: Option<&HashSet<String>>,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(project_id)
         .fetch_one(&state.db)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to fetch project: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("failed to fetch project: {e}")))?;
     let requesters = approved_docker_observe_requesters(state, &project).await?;
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT service_name, container_id FROM project_services WHERE project_id = ? AND status IN ('running', 'stopping')",
@@ -30,7 +29,7 @@ pub async fn stop_services(
     .bind(project_id)
     .fetch_all(&state.db)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to fetch services: {e}")))?;
+    .map_err(|e| ApiError::internal( format!("failed to fetch services: {e}")))?;
     let running_services: HashSet<String> = rows.iter().map(|(service, _)| service.clone()).collect();
 
     for (svc_name, cid) in rows.iter().rev() {
@@ -41,14 +40,16 @@ pub async fn stop_services(
             continue;
         }
         if let Some(container_id) = cid {
-            state.docker.stop_container(container_id).await.map_err(|e| {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to stop service '{svc_name}': {e}"))
-            })?;
+            state
+                .docker
+                .stop_container(container_id)
+                .await
+                .map_err(|e| ApiError::internal(format!("failed to stop service '{svc_name}': {e}")))?;
             tracing::info!(project = %project_id, service = %svc_name, "service stopped");
         }
-        status::set_service_stopped(&state.db, project_id, svc_name).await.map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to persist stopped service '{svc_name}': {e}"))
-        })?;
+        status::set_service_stopped(&state.db, project_id, svc_name)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to persist stopped service '{svc_name}': {e}")))?;
     }
 
     // Persist the aggregate workload outcome before best-effort infrastructure
@@ -60,9 +61,7 @@ pub async fn stop_services(
             .docker
             .remove_by_service_name(project_id, litebin_common::types::DOCKER_PROXY_SERVICE, None)
             .await
-            .map_err(|e| {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to remove Docker observation proxy: {e}"))
-            })?;
+            .map_err(|e| ApiError::internal(format!("failed to remove Docker observation proxy: {e}")))?;
         tracing::info!(project = %project_id, "Docker observation proxy removed");
     }
     Ok(())

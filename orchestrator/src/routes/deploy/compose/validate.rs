@@ -1,10 +1,24 @@
 use axum::{Json, http::StatusCode, response::IntoResponse};
+use litebin_common::error::ApiError;
 use serde_json::json;
 
 use crate::AppState;
 use litebin_common::types::ProjectStatus;
 
 use super::form::ComposeForm;
+
+/// Either a plain [`ApiError`] or a structured rejection carrying extra fields
+/// (`unsupported`, `missing_capabilities`, `deferred_capabilities`, `report`).
+pub(super) enum ValidationRejection {
+    Error(ApiError),
+    Detailed(axum::response::Response),
+}
+
+impl From<ApiError> for ValidationRejection {
+    fn from(e: ApiError) -> Self {
+        Self::Error(e)
+    }
+}
 
 /// Everything the later deploy phases need from a validated compose request.
 pub(super) struct ValidatedCompose {
@@ -32,37 +46,27 @@ pub(super) struct ValidatedCompose {
 /// (ghost deps / cycles / topo sort), background + public-service detection,
 /// the compatibility report, capability grant enforcement, sleep settings
 /// resolution, and target_services parsing.
+#[allow(clippy::result_large_err)] // Detailed carries a ready-made structured response
 pub(super) async fn validate_compose_request(
     state: &AppState,
     form: &ComposeForm,
-) -> Result<ValidatedCompose, axum::response::Response> {
+) -> Result<ValidatedCompose, ValidationRejection> {
     let project_id = &form.project_id;
 
     // Basic validation
     if *project_id == state.platform.dashboard_subdomain() || *project_id == state.platform.poke_subdomain() {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "This ID is reserved"}))).into_response());
+        return Err(ApiError::bad_request("This ID is reserved").into());
     }
     if !crate::validation::is_valid_project_id(project_id) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Project ID must be 1-63 lowercase letters, digits, or hyphens"})),
-        )
-            .into_response());
+        return Err(ApiError::bad_request("Project ID must be 1-63 lowercase letters, digits, or hyphens").into());
     }
 
     // Optional host-port strip: rewrite explicit HOST:CONTAINER mappings to
     // container-only so the compose stops requiring raw-ports.
     let (compose_yaml, stripped_ports) = if form.strip_host_ports {
-        match compose_bollard::strip_host_port_bindings(&form.compose_yaml) {
-            Ok(strip) => (strip.yaml, strip.removed),
-            Err(e) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": format!("failed to strip host ports: {e}")})),
-                )
-                    .into_response());
-            }
-        }
+        let strip = compose_bollard::strip_host_port_bindings(&form.compose_yaml)
+            .map_err(|e| ApiError::bad_request(format!("failed to strip host ports: {e}")))?;
+        (strip.yaml, strip.removed)
     } else {
         (form.compose_yaml.clone(), Vec::new())
     };
@@ -70,21 +74,14 @@ pub(super) async fn validate_compose_request(
     // Parse compose file with variable interpolation for validation.
     // The original YAML (with ${VAR} references) is stored to disk so env changes
     // take effect on restart; interpolation happens again at container start time.
-    let compose = match compose_bollard::ComposeParser::parse_with_interpolation(&compose_yaml, &[], false) {
-        Ok(c) => c,
-        Err(e) => {
-            return Err(
-                (StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid compose YAML: {e}")}))).into_response()
-            );
-        }
-    };
+    let compose = compose_bollard::ComposeParser::parse_with_interpolation(&compose_yaml, &[], false)
+        .map_err(|e| ApiError::bad_request(format!("invalid compose YAML: {e}")))?;
 
     if compose.services.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "compose file has no services"}))).into_response());
+        return Err(ApiError::bad_request("compose file has no services").into());
     }
 
-    // 4 validation checks
-    // 1. Ghost deps
+    // Ghost deps
     let ghosts = compose.validate_ghost_deps();
     if !ghosts.is_empty() {
         let msg = ghosts
@@ -92,28 +89,17 @@ pub(super) async fn validate_compose_request(
             .map(|(svc, dep)| format!("service '{svc}' depends on unknown service '{dep}'"))
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(
-            (StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid dependencies: {msg}")}))).into_response()
-        );
+        return Err(ApiError::bad_request(format!("invalid dependencies: {msg}")).into());
     }
 
-    // 2. Cycles
+    // Cycles
     if let Some(cycle) = compose.detect_cycles() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("dependency cycle detected: {}", cycle.join(" -> "))})),
-        )
-            .into_response());
+        return Err(ApiError::bad_request(format!("dependency cycle detected: {}", cycle.join(" -> "))).into());
     }
 
-    // 3. Topological sort (also validates DAG)
-    let start_order = match compose.topological_sort() {
-        Ok(order) => order,
-        Err(e) => {
-            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid service graph: {e}")})))
-                .into_response());
-        }
-    };
+    // Topological sort (also validates DAG)
+    let start_order =
+        compose.topological_sort().map_err(|e| ApiError::bad_request(format!("invalid service graph: {e}")))?;
 
     let existing_background: Option<bool> = sqlx::query_scalar("SELECT is_background FROM projects WHERE id = ?")
         .bind(project_id)
@@ -126,28 +112,17 @@ pub(super) async fn validate_compose_request(
     let public_service = if is_background {
         None
     } else {
-        match compose.detect_public_service() {
-            Ok(s) => s,
-            Err(e) => {
-                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": format!("public service conflict: {e}")})))
-                    .into_response());
-            }
-        }
+        compose.detect_public_service().map_err(|e| ApiError::bad_request(format!("public service conflict: {e}")))?
     };
 
-    // 5. Compatibility report — reject unsupported fields; require capability grants
-    let compat_report = match compose_bollard::analyze_compose_yaml_for_workload(
+    // Compatibility report — reject unsupported fields; require capability grants
+    let (_, compat_report) = compose_bollard::analyze_compose_yaml_for_workload(
         &compose_yaml,
         public_service.as_deref(),
         Some(project_id),
         is_background,
-    ) {
-        Ok((_, report)) => report,
-        Err(e) => {
-            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": format!("compose compatibility error: {e}")})))
-                .into_response());
-        }
-    };
+    )
+    .map_err(|e| ApiError::bad_request(format!("compose compatibility error: {e}")))?;
     if !compat_report.ok {
         let unsupported: Vec<_> = compat_report
             .unsupported()
@@ -159,15 +134,17 @@ pub(super) async fn validate_compose_request(
                 })
             })
             .collect();
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "compose file has unsupported fields",
-                "unsupported": unsupported,
-                "report": compat_report,
-            })),
-        )
-            .into_response());
+        return Err(ValidationRejection::Detailed(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "compose file has unsupported fields",
+                    "unsupported": unsupported,
+                    "report": compat_report,
+                })),
+            )
+                .into_response(),
+        ));
     }
 
     // Parse target_services early — deferral rejects partial deploys below.
@@ -193,13 +170,7 @@ pub(super) async fn validate_compose_request(
                             to_grant.push(c);
                         }
                     }
-                    None => {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({"error": format!("unknown capability '{id}'")})),
-                        )
-                            .into_response());
-                    }
+                    None => return Err(ApiError::bad_request(format!("unknown capability '{id}'")).into()),
                 }
             }
         }
@@ -219,22 +190,15 @@ pub(super) async fn validate_compose_request(
                             to_defer.push(c);
                         }
                     }
-                    None => {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({"error": format!("unknown capability '{id}'")})),
-                        )
-                            .into_response());
-                    }
+                    None => return Err(ApiError::bad_request(format!("unknown capability '{id}'")).into()),
                 }
             }
         }
         if !to_defer.is_empty() && target_services.as_ref().is_some_and(|ts| !ts.is_empty()) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": "deferring capabilities is not supported for partial (target_services) deploys"})),
+            return Err(ApiError::bad_request(
+                "deferring capabilities is not supported for partial (target_services) deploys",
             )
-                .into_response());
+            .into());
         }
         // Enforce required capabilities before mutating the project row.
         let effective = {
@@ -259,15 +223,17 @@ pub(super) async fn validate_compose_request(
         match resolve_capability_decision(&compat_report.required_capabilities, &effective, &to_grant, &to_defer) {
             Ok((grants, deferred)) => (grants, deferred),
             Err(missing) => {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": "missing required capabilities",
-                        "missing_capabilities": missing,
-                        "report": compat_report,
-                    })),
-                )
-                    .into_response());
+                return Err(ValidationRejection::Detailed(
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": "missing required capabilities",
+                            "missing_capabilities": missing,
+                            "report": compat_report,
+                        })),
+                    )
+                        .into_response(),
+                ));
             }
         }
     };
@@ -276,17 +242,14 @@ pub(super) async fn validate_compose_request(
     let requested_mins = form.auto_stop_timeout_mins.unwrap_or(state.config.default_auto_stop_mins);
     let requested_start = if is_background { false } else { form.auto_start_enabled.unwrap_or(true) };
 
-    let existing_status: Option<ProjectStatus> = match sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
+    let existing_status: Option<ProjectStatus> = sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
         .bind(project_id)
         .fetch_optional(&state.db)
         .await
-    {
-        Ok(status) => status,
-        Err(e) => {
+        .map_err(|e| {
             tracing::error!(project_id = %project_id, error = %e, "compose deploy: failed to check project existence");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "database error"}))).into_response());
-        }
-    };
+            ApiError::from(e)
+        })?;
     let is_update = existing_status.is_some();
     // Deferral is only safe when no running workload depends on the outcome.
     let defer_eligible = matches!(
@@ -294,14 +257,16 @@ pub(super) async fn validate_compose_request(
         None | Some(ProjectStatus::Pending | ProjectStatus::Unconfigured | ProjectStatus::Stopped)
     );
     if !deferred_capabilities.is_empty() && !defer_eligible {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "cannot defer capabilities on a project with a running workload — grant them or abort",
-                "deferred_capabilities": deferred_capabilities.iter().map(|c| c.id()).collect::<Vec<_>>(),
-            })),
-        )
-            .into_response());
+        return Err(ValidationRejection::Detailed(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "cannot defer capabilities on a project with a running workload — grant them or abort",
+                    "deferred_capabilities": deferred_capabilities.iter().map(|c| c.id()).collect::<Vec<_>>(),
+                })),
+            )
+                .into_response(),
+        ));
     }
     // First-deploy staging applies while pending or to legacy unstaged projects.
     let stage_only = !deferred_capabilities.is_empty()

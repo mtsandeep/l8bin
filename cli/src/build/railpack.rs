@@ -108,7 +108,11 @@ pub(super) async fn build_with_railpack_docker(
 
     let railpack_spinner = if !ci_mode {
         let s = indicatif::ProgressBar::new_spinner();
-        s.set_style(indicatif::ProgressStyle::default_spinner().template("  ⚙️  {spinner} {msg}").unwrap());
+        s.set_style(
+            indicatif::ProgressStyle::default_spinner()
+                .template("  ⚙️  {spinner} {msg}")
+                .unwrap_or_else(|_| indicatif::ProgressStyle::default_spinner()),
+        );
         s.enable_steady_tick(std::time::Duration::from_millis(100));
         s.set_message("Loading Railpack...");
         Some(s)

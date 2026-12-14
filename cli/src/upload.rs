@@ -116,7 +116,7 @@ async fn chunked_upload(
     use indicatif::{ProgressBar, ProgressStyle};
 
     let file_size = std::fs::metadata(tar_path)?.len();
-    let chunk_size = target.chunk_size as usize;
+    let chunk_size = usize::try_from(target.chunk_size).context("upload chunk size does not fit this platform")?;
     let total_chunks = file_size.div_ceil(chunk_size as u64);
 
     let pb = if !ci_mode {
@@ -124,7 +124,7 @@ async fn chunked_upload(
         pb.set_style(
             ProgressStyle::default_bar()
                 .template("  {spinner:.green} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})")
-                .unwrap()
+                .unwrap_or_else(|_| ProgressStyle::default_bar())
                 .progress_chars("=>-"),
         );
         pb.set_message("Uploading");
@@ -283,7 +283,7 @@ async fn post_chunk(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("chunk {index} failed ({status}): {body}");
+        anyhow::bail!("chunk {index} failed ({status}): {}", litebin_common::error::error_message(&body));
     }
     Ok(())
 }

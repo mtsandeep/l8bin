@@ -1,9 +1,14 @@
-use axum::{Json, http::StatusCode, response::IntoResponse};
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde_json::json;
 
 use crate::AppState;
 use crate::nodes;
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::{ApiError, error_message};
 use litebin_common::types::ProjectStatus;
 
 use super::form::ComposeForm;
@@ -17,7 +22,7 @@ pub(super) async fn remote_deploy_path(
     v: &ValidatedCompose,
     p: &PersistedCompose,
     now: i64,
-) -> axum::response::Response {
+) -> Result<Response, ApiError> {
     let project_id = &form.project_id;
     let target_node_id = &p.target_node_id;
 
@@ -30,8 +35,7 @@ pub(super) async fn remote_deploy_path(
             {
                 tracing::warn!(project_id = %project_id, error = %e, "compose deploy: failed to transition to Error");
             }
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": format!("node client unavailable: {e}")})))
-                .into_response();
+            return Err(ApiError::service_unavailable(format!("node client unavailable: {e}")));
         }
     };
 
@@ -62,7 +66,7 @@ pub(super) async fn remote_deploy_path(
             {
                 tracing::warn!(project_id = %project_id, error = %e, "compose deploy: failed to transition to Error");
             }
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e.to_string()}))).into_response();
+            return Err(ApiError::service_unavailable(e.to_string()));
         }
     };
 
@@ -80,11 +84,7 @@ pub(super) async fn remote_deploy_path(
             if let Err(e) = project_error {
                 tracing::warn!(project_id = %project_id, error = %e, "compose deploy: failed to transition to Error");
             }
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": format!("remote batch-run failed: {body}")})),
-            )
-                .into_response();
+            return Err(ApiError::service_unavailable(format!("remote batch-run failed: {}", error_message(&body))));
         }
         Err(e) => {
             tracing::error!(error = %e, "remote batch-run request failed");
@@ -97,8 +97,7 @@ pub(super) async fn remote_deploy_path(
             if let Err(e) = project_error {
                 tracing::warn!(project_id = %project_id, error = %e, "compose deploy: failed to transition to Error");
             }
-            let (status_code, message) = e.into_response_parts();
-            return (status_code, Json(json!({"error": message}))).into_response();
+            return Err(e.into());
         }
     };
 
@@ -151,11 +150,13 @@ pub(super) async fn remote_deploy_path(
     if !service_errors.is_empty() {
         let _ = status::transition(&state.db, project_id, ProjectStatus::Error, &ProjectUpdateFields::default(), None)
             .await;
-        return (
+        // The body carries per-service errors, so it is not an ApiError; log it here.
+        tracing::warn!(project_id = %project_id, error = %service_errors.join("; "), "compose deploy: services failed to start");
+        return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "one or more services failed to start", "service_errors": service_errors})),
         )
-            .into_response();
+            .into_response());
     }
     status::derive_and_set_project_status(&state.db, project_id).await;
 
@@ -173,7 +174,7 @@ pub(super) async fn remote_deploy_path(
     // Collect warnings from agent response
     let agent_warnings: Vec<String> = batch_result.warnings;
 
-    (
+    Ok((
         StatusCode::OK,
         Json(json!({
             "status": "deployed",
@@ -183,5 +184,5 @@ pub(super) async fn remote_deploy_path(
             "warnings": agent_warnings,
         })),
     )
-        .into_response()
+        .into_response())
 }

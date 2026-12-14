@@ -4,15 +4,15 @@ use axum::{
     Json,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::IntoResponse,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::github::workflow::{self, DeployKind, WorkflowSpec};
 use crate::github::{self, GitHubApiError};
+use litebin_common::error::ApiError;
 
-use super::connect::{gh_error, mark_degraded};
+use super::connect::mark_degraded;
 use super::{mint_project_token, split_repo};
 
 /// Workflow inputs persisted as JSON in `workflow_inputs`.
@@ -115,7 +115,7 @@ fn row_to_response(row: LinkRow) -> ProjectGithubConfigResponse {
 
 const LINK_COLUMNS: &str = "project_id, repo_full_name, branch, workflow_path, deploy_kind, compose_file, workflow_inputs, auto_deploy, deploy_token_id, installation_id, connection_id";
 
-async fn load_link(state: &AppState, project_id: &str) -> Result<LinkRow, (StatusCode, Json<serde_json::Value>)> {
+async fn load_link(state: &AppState, project_id: &str) -> Result<LinkRow, ApiError> {
     let row = sqlx::query_as::<
         _,
         (
@@ -131,13 +131,12 @@ async fn load_link(state: &AppState, project_id: &str) -> Result<LinkRow, (Statu
             Option<i64>,
             Option<i64>,
         ),
-    >(format!("SELECT {LINK_COLUMNS} FROM project_github_config WHERE project_id = ?").as_str())
+    >(sqlx::AssertSqlSafe(format!(
+        "SELECT {LINK_COLUMNS} FROM project_github_config WHERE project_id = ?"
+    )))
     .bind(project_id)
     .fetch_optional(&state.db)
-    .await
-    .map_err(|e| {
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")})))
-    })?;
+    .await?;
     row.map(
         |(
             project_id,
@@ -165,25 +164,15 @@ async fn load_link(state: &AppState, project_id: &str) -> Result<LinkRow, (Statu
             connection_id,
         },
     )
-    .ok_or((
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({"error": format!("project '{project_id}' has no GitHub link")})),
-    ))
+    .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' has no GitHub link")))
 }
 
 /// Project lookup; returns the owner id for token minting.
-async fn load_project(state: &AppState, project_id: &str) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
-    let row: Option<(String,)> = sqlx::query_as("SELECT user_id FROM projects WHERE id = ?")
-        .bind(project_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")})))
-        })?;
-    row.map(|(user_id,)| user_id).ok_or((
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({"error": format!("project '{project_id}' not found — stage it first")})),
-    ))
+async fn load_project(state: &AppState, project_id: &str) -> Result<String, ApiError> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT user_id FROM projects WHERE id = ?").bind(project_id).fetch_optional(&state.db).await?;
+    row.map(|(user_id,)| user_id)
+        .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found — stage it first")))
 }
 
 fn spec_from(row: &LinkRow, inputs: &WorkflowInputs, auto_deploy: bool, runner: Option<String>) -> WorkflowSpec {
@@ -233,15 +222,11 @@ fn dashboard_url(state: &AppState) -> String {
 }
 
 /// Mark degraded on auth failures, then map the error.
-async fn gh_error_degraded(
-    state: &AppState,
-    connection_id: Option<i64>,
-    e: GitHubApiError,
-) -> (StatusCode, Json<serde_json::Value>) {
+async fn gh_error_degraded(state: &AppState, connection_id: Option<i64>, e: GitHubApiError) -> ApiError {
     if matches!(e, GitHubApiError::AuthExpired) {
         mark_degraded(&state.db, connection_id, "GitHub rejected the stored credential").await;
     }
-    gh_error(e)
+    ApiError::from(e)
 }
 
 #[utoipa::path(
@@ -256,11 +241,12 @@ async fn gh_error_degraded(
     tag = "github",
     security(("session_auth" = [])),
 )]
-pub async fn get_config(State(state): State<AppState>, Path(project_id): Path<String>) -> impl IntoResponse {
-    match load_link(&state, &project_id).await {
-        Ok(row) => (StatusCode::OK, Json(row_to_response(row))).into_response(),
-        Err(e) => e.into_response(),
-    }
+pub async fn get_config(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<ProjectGithubConfigResponse>, ApiError> {
+    let row = load_link(&state, &project_id).await?;
+    Ok(Json(row_to_response(row)))
 }
 
 #[utoipa::path(
@@ -282,32 +268,19 @@ pub async fn put_config(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(body): Json<LinkRequest>,
-) -> impl IntoResponse {
-    let user_id = match load_project(&state, &project_id).await {
-        Ok(u) => u,
-        Err(e) => return e.into_response(),
-    };
-    let (owner, repo) = match split_repo(&body.repo_full_name) {
-        Ok(v) => v,
-        Err(e) => return (e.0, Json(serde_json::json!({"error": e.1}))).into_response(),
-    };
-    let client = match github::client_for_link(&state.db, body.connection_id, body.installation_id).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(project = %project_id, repo = %body.repo_full_name, error = %e, "github link failed: no usable credential");
-            return gh_error(e).into_response();
-        }
-    };
+) -> Result<Json<ProjectGithubConfigResponse>, ApiError> {
+    let user_id = load_project(&state, &project_id).await?;
+    let (owner, repo) = split_repo(&body.repo_full_name)?;
+    let client = github::client_for_link(&state.db, body.connection_id, body.installation_id).await.map_err(|e| {
+        tracing::warn!(project = %project_id, repo = %body.repo_full_name, error = %e, "github link failed: no usable credential");
+        ApiError::from(e)
+    })?;
 
     let deploy_kind = match body.deploy_kind.as_deref() {
         None | Some("single") => DeployKind::Single,
         Some("compose") => DeployKind::Compose,
         Some(other) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": format!("deploy_kind must be 'single' or 'compose', got '{other}'")})),
-            )
-                .into_response();
+            return Err(ApiError::bad_request(format!("deploy_kind must be 'single' or 'compose', got '{other}'")));
         }
     };
 
@@ -316,7 +289,7 @@ pub async fn put_config(
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(project = %project_id, repo = %body.repo_full_name, error = %e, "github link failed: repo detail");
-            return gh_error_degraded(&state, body.connection_id, e).await.into_response();
+            return Err(gh_error_degraded(&state, body.connection_id, e).await);
         }
     };
     let branch = body.branch.clone().filter(|b| !b.is_empty()).unwrap_or(detail.default_branch);
@@ -349,16 +322,9 @@ pub async fn put_config(
     };
 
     let token_name = format!("github:{owner}/{repo}");
-    let (token_id, token_plaintext) = match mint_project_token(&state.db, &user_id, &project_id, &token_name).await {
-        Ok(v) => v,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("failed to create deploy token: {e}")})),
-            )
-                .into_response();
-        }
-    };
+    let (token_id, token_plaintext) = mint_project_token(&state.db, &user_id, &project_id, &token_name)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to create deploy token: {e}")))?;
 
     // Secrets first, then the workflow file; roll the token back on failure.
     let link_result = async {
@@ -392,7 +358,7 @@ pub async fn put_config(
     if let Err(e) = link_result {
         tracing::warn!(project = %project_id, repo = %body.repo_full_name, error = %e, "github link failed: secrets/workflow write");
         let _ = sqlx::query("DELETE FROM deploy_tokens WHERE id = ?").bind(&token_id).execute(&state.db).await;
-        return gh_error_degraded(&state, body.connection_id, e).await.into_response();
+        return Err(gh_error_degraded(&state, body.connection_id, e).await);
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -437,11 +403,7 @@ pub async fn put_config(
     .await
     {
         let _ = sqlx::query("DELETE FROM deploy_tokens WHERE id = ?").bind(&token_id).execute(&state.db).await;
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("failed to save link: {e}")})),
-        )
-            .into_response();
+        return Err(ApiError::internal(format!("failed to save link: {e}")));
     }
 
     // Drop the superseded token.
@@ -452,20 +414,16 @@ pub async fn put_config(
     }
 
     tracing::info!(project = %project_id, repo = %format!("{owner}/{repo}"), branch = %branch, "GitHub link created");
-    (
-        StatusCode::OK,
-        Json(ProjectGithubConfigResponse {
-            workflow_path: workflow::workflow_path(&project_id),
-            project_id,
-            repo_full_name: format!("{owner}/{repo}"),
-            branch,
-            deploy_kind: if deploy_kind == DeployKind::Compose { "compose" } else { "single" }.to_string(),
-            compose_file: body.compose_file,
-            auto_deploy: body.auto_deploy.unwrap_or(false),
-            inputs,
-        }),
-    )
-        .into_response()
+    Ok(Json(ProjectGithubConfigResponse {
+        workflow_path: workflow::workflow_path(&project_id),
+        project_id,
+        repo_full_name: format!("{owner}/{repo}"),
+        branch,
+        deploy_kind: if deploy_kind == DeployKind::Compose { "compose" } else { "single" }.to_string(),
+        compose_file: body.compose_file,
+        auto_deploy: body.auto_deploy.unwrap_or(false),
+        inputs,
+    }))
 }
 
 #[utoipa::path(
@@ -485,20 +443,11 @@ pub async fn patch_config(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(body): Json<PatchConfigRequest>,
-) -> impl IntoResponse {
-    let row = match load_link(&state, &project_id).await {
-        Ok(r) => r,
-        Err(e) => return e.into_response(),
-    };
-    let (owner, repo) = match split_repo(&row.repo_full_name) {
-        Ok(v) => v,
-        Err(e) => return (e.0, Json(serde_json::json!({"error": e.1}))).into_response(),
-    };
+) -> Result<Json<ProjectGithubConfigResponse>, ApiError> {
+    let row = load_link(&state, &project_id).await?;
+    let (owner, repo) = split_repo(&row.repo_full_name)?;
     let connection_for_error = row.connection_id;
-    let client = match github::client_for_link(&state.db, row.connection_id, row.installation_id).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+    let client = github::client_for_link(&state.db, row.connection_id, row.installation_id).await?;
     let inputs: WorkflowInputs =
         row.workflow_inputs.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
 
@@ -513,23 +462,19 @@ pub async fn patch_config(
     )
     .await
     {
-        return gh_error_degraded(&state, connection_for_error, e).await.into_response();
+        return Err(gh_error_degraded(&state, connection_for_error, e).await);
     }
 
     let now = chrono::Utc::now().timestamp();
-    if let Err(e) = sqlx::query("UPDATE project_github_config SET auto_deploy = ?, updated_at = ? WHERE project_id = ?")
+    sqlx::query("UPDATE project_github_config SET auto_deploy = ?, updated_at = ? WHERE project_id = ?")
         .bind(body.auto_deploy as i64)
         .bind(now)
         .bind(&project_id)
         .execute(&state.db)
-        .await
-    {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")})))
-            .into_response();
-    }
+        .await?;
 
     let resp = row_to_response(LinkRow { auto_deploy: body.auto_deploy as i64, ..row });
-    (StatusCode::OK, Json(resp)).into_response()
+    Ok(Json(resp))
 }
 
 async fn rewrite_workflow(
@@ -580,15 +525,9 @@ pub async fn delete_config(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Query(params): Query<UnlinkQuery>,
-) -> impl IntoResponse {
-    let row = match load_link(&state, &project_id).await {
-        Ok(r) => r,
-        Err(e) => return e.into_response(),
-    };
-    let (owner, repo) = match split_repo(&row.repo_full_name) {
-        Ok(v) => v,
-        Err(e) => return (e.0, Json(serde_json::json!({"error": e.1}))).into_response(),
-    };
+) -> Result<StatusCode, ApiError> {
+    let row = load_link(&state, &project_id).await?;
+    let (owner, repo) = split_repo(&row.repo_full_name)?;
 
     // Best-effort repo cleanup; 404 is success.
     if params.remove_files.unwrap_or(true)
@@ -611,18 +550,13 @@ pub async fn delete_config(
         let _ = client.delete_file(&owner, &repo, &row.workflow_path, &row.branch).await;
     }
 
-    if let Err(e) =
-        sqlx::query("DELETE FROM project_github_config WHERE project_id = ?").bind(&project_id).execute(&state.db).await
-    {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")})))
-            .into_response();
-    }
+    sqlx::query("DELETE FROM project_github_config WHERE project_id = ?").bind(&project_id).execute(&state.db).await?;
     if let Some(token_id) = &row.deploy_token_id {
         let _ = sqlx::query("DELETE FROM deploy_tokens WHERE id = ?").bind(token_id).execute(&state.db).await;
     }
 
     tracing::info!(project = %project_id, repo = %row.repo_full_name, "GitHub link removed");
-    (StatusCode::NO_CONTENT, "").into_response()
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -637,55 +571,34 @@ pub async fn delete_config(
     tag = "github",
     security(("session_auth" = [])),
 )]
-pub async fn rotate_token(State(state): State<AppState>, Path(project_id): Path<String>) -> impl IntoResponse {
-    let row = match load_link(&state, &project_id).await {
-        Ok(r) => r,
-        Err(e) => return e.into_response(),
-    };
-    let user_id = match load_project(&state, &project_id).await {
-        Ok(u) => u,
-        Err(e) => return e.into_response(),
-    };
-    let (owner, repo) = match split_repo(&row.repo_full_name) {
-        Ok(v) => v,
-        Err(e) => return (e.0, Json(serde_json::json!({"error": e.1}))).into_response(),
-    };
+pub async fn rotate_token(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let row = load_link(&state, &project_id).await?;
+    let user_id = load_project(&state, &project_id).await?;
+    let (owner, repo) = split_repo(&row.repo_full_name)?;
     let connection_for_error = row.connection_id;
-    let client = match github::client_for_link(&state.db, row.connection_id, row.installation_id).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+    let client = github::client_for_link(&state.db, row.connection_id, row.installation_id).await?;
 
     let (token_id, token_plaintext) =
-        match mint_project_token(&state.db, &user_id, &project_id, &format!("github:{owner}/{repo}")).await {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": format!("failed to create deploy token: {e}")})),
-                )
-                    .into_response();
-            }
-        };
+        mint_project_token(&state.db, &user_id, &project_id, &format!("github:{owner}/{repo}"))
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to create deploy token: {e}")))?;
 
     // Secret first so in-flight runs keep auth.
     if let Err(e) = client.put_secret(&owner, &repo, &workflow::token_secret(&project_id), &token_plaintext).await {
         let _ = sqlx::query("DELETE FROM deploy_tokens WHERE id = ?").bind(&token_id).execute(&state.db).await;
-        return gh_error_degraded(&state, connection_for_error, e).await.into_response();
+        return Err(gh_error_degraded(&state, connection_for_error, e).await);
     }
 
     let now = chrono::Utc::now().timestamp();
-    if let Err(e) =
-        sqlx::query("UPDATE project_github_config SET deploy_token_id = ?, updated_at = ? WHERE project_id = ?")
-            .bind(&token_id)
-            .bind(now)
-            .bind(&project_id)
-            .execute(&state.db)
-            .await
-    {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")})))
-            .into_response();
-    }
+    sqlx::query("UPDATE project_github_config SET deploy_token_id = ?, updated_at = ? WHERE project_id = ?")
+        .bind(&token_id)
+        .bind(now)
+        .bind(&project_id)
+        .execute(&state.db)
+        .await?;
     if let Some(old) = &row.deploy_token_id
         && old != &token_id
     {
@@ -693,7 +606,7 @@ pub async fn rotate_token(State(state): State<AppState>, Path(project_id): Path<
     }
 
     tracing::info!(project = %project_id, "GitHub link token rotated");
-    (StatusCode::OK, Json(serde_json::json!({"message": "token rotated"}))).into_response()
+    Ok(Json(serde_json::json!({"message": "token rotated"})))
 }
 
 #[utoipa::path(
@@ -713,27 +626,18 @@ pub async fn deploy_now(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     body: Option<Json<DeployRequest>>,
-) -> impl IntoResponse {
-    let row = match load_link(&state, &project_id).await {
-        Ok(r) => r,
-        Err(e) => return e.into_response(),
-    };
-    let (owner, repo) = match split_repo(&row.repo_full_name) {
-        Ok(v) => v,
-        Err(e) => return (e.0, Json(serde_json::json!({"error": e.1}))).into_response(),
-    };
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let row = load_link(&state, &project_id).await?;
+    let (owner, repo) = split_repo(&row.repo_full_name)?;
     let connection_for_error = row.connection_id;
-    let client = match github::client_for_link(&state.db, row.connection_id, row.installation_id).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+    let client = github::client_for_link(&state.db, row.connection_id, row.installation_id).await?;
 
     let git_ref = body.and_then(|Json(b)| b.git_ref).filter(|r| !r.is_empty()).unwrap_or_else(|| row.branch.clone());
 
     if let Err(e) = client.dispatch_workflow(&owner, &repo, &workflow::workflow_file(&project_id), &git_ref).await {
-        return gh_error_degraded(&state, connection_for_error, e).await.into_response();
+        return Err(gh_error_degraded(&state, connection_for_error, e).await);
     }
 
     tracing::info!(project = %project_id, repo = %row.repo_full_name, r#ref = %git_ref, "GitHub deploy dispatched");
-    (StatusCode::ACCEPTED, Json(serde_json::json!({"message": "deploy dispatched"}))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"message": "deploy dispatched"}))))
 }

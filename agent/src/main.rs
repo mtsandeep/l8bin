@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod activity;
 mod tls;
 
@@ -16,6 +18,7 @@ use litebin_agent::{
 };
 use litebin_common::caddy::CaddyClient;
 use litebin_common::docker::DockerManager;
+use litebin_common::sync;
 use litebin_common::types::DEFAULT_DOCKER_NETWORK;
 use litebin_common::upload::{DEFAULT_CHUNK_SIZE, UploadStore};
 use std::sync::Arc;
@@ -24,7 +27,9 @@ use tracing::info;
 #[tokio::main]
 async fn main() -> Result<()> {
     // Install crypto provider before any TLS operations
-    rustls::crypto::ring::default_provider().install_default().expect("Failed to install rustls crypto provider");
+    litebin_common::tls::crypto_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("a rustls crypto provider is already installed"))?;
 
     // Load .env if present
     let _ = dotenvy::dotenv();
@@ -121,7 +126,7 @@ async fn main() -> Result<()> {
 
     // Push persisted Caddy config on startup (so routes exist immediately)
     if let Some(caddy) = &state.caddy {
-        let persisted = last_caddy_config.read().unwrap().clone();
+        let persisted = sync::read(&last_caddy_config).clone();
         if let Some(mut config) = persisted {
             // Re-apply all agent-local enrichments (upload route, agent cert for
             // SNI=agent, agent's own on-demand ask) — the persisted base is the
@@ -237,7 +242,9 @@ async fn main() -> Result<()> {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
             loop {
                 tokio::select! {
-                    _ = interval.tick() => gc_store.gc(),
+                    _ = interval.tick() => {
+                        gc_store.gc().await;
+                    }
                     _ = gc_shutdown_rx.changed() => break,
                 }
             }
@@ -270,7 +277,7 @@ async fn main() -> Result<()> {
     let shutdown_handle = handle.clone();
     let shutdown_signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
+        litebin_common::sys::wait_for_shutdown_signal().await;
         tracing::info!("shutdown signal received, draining connections...");
         shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
         let _ = shutdown_signal_tx.send(true);
@@ -278,7 +285,7 @@ async fn main() -> Result<()> {
 
     tracing::info!(
         addr = %addr,
-        node_id = ?registration.read().unwrap().as_ref().map(|r| &r.node_id),
+        node_id = ?sync::read(&registration).as_ref().map(|r| &r.node_id),
         version = env!("CARGO_PKG_VERSION"),
         "agent startup complete — accepting connections"
     );
@@ -289,21 +296,4 @@ async fn main() -> Result<()> {
     tracing::info!("shutdown complete");
 
     Ok(())
-}
-
-/// Wait for a shutdown signal (Ctrl+C on all platforms, SIGTERM on Unix).
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = sigterm.recv() => {},
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

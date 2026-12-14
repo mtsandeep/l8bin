@@ -14,8 +14,9 @@ use crate::AppState;
 use crate::github::actions::WorkflowRun;
 use crate::github::workflow;
 use crate::github::{self, GitHubApiError};
+use litebin_common::error::ApiError;
+use litebin_common::sync;
 
-use super::connect::gh_error;
 use super::split_repo;
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -60,7 +61,10 @@ async fn persist_last_run(state: &AppState, project_id: &str, latest: Option<&Wo
     tag = "github",
     security(("session_auth" = [])),
 )]
-pub async fn project_runs(State(state): State<AppState>, Path(project_id): Path<String>) -> impl IntoResponse {
+pub async fn project_runs(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<ProjectRuns>, ApiError> {
     let link: Option<(String, String, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT repo_full_name, branch, installation_id, connection_id FROM project_github_config WHERE project_id = ?",
     )
@@ -70,31 +74,21 @@ pub async fn project_runs(State(state): State<AppState>, Path(project_id): Path<
     .ok()
     .flatten();
     let Some((repo_full_name, branch, installation_id, connection_id)) = link else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("project '{project_id}' has no GitHub link")})),
-        )
-            .into_response();
+        return Err(ApiError::not_found(format!("project '{project_id}' has no GitHub link")));
     };
-    let (owner, repo) = match split_repo(&repo_full_name) {
-        Ok(v) => v,
-        Err(e) => return (e.0, Json(serde_json::json!({"error": e.1}))).into_response(),
-    };
-    let client = match github::client_for_link(&state.db, connection_id, installation_id).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+    let (owner, repo) = split_repo(&repo_full_name)?;
+    let client = github::client_for_link(&state.db, connection_id, installation_id).await?;
 
     match client.list_workflow_runs(&owner, &repo, &workflow::workflow_file(&project_id), Some(&branch), 10).await {
         Ok(runs) => {
             persist_last_run(&state, &project_id, runs.first()).await;
-            (StatusCode::OK, Json(ProjectRuns { project_id, repo_full_name, runs })).into_response()
+            Ok(Json(ProjectRuns { project_id, repo_full_name, runs }))
         }
         Err(e) => {
             if matches!(e, GitHubApiError::AuthExpired) {
                 super::connect::mark_degraded(&state.db, connection_id, "GitHub rejected the stored credential").await;
             }
-            gh_error(e).into_response()
+            Err(e.into())
         }
     }
 }
@@ -133,10 +127,11 @@ const BULK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(20);
 pub async fn bulk_status(State(state): State<AppState>) -> impl IntoResponse {
     let cache =
         BULK_CACHE.get_or_init(|| std::sync::Mutex::new((std::time::Instant::now() - BULK_CACHE_TTL, Vec::new())));
-    if let Ok(guard) = cache.lock()
-        && guard.0.elapsed() < BULK_CACHE_TTL
     {
-        return (StatusCode::OK, Json(BulkStatus { projects: guard.1.clone() })).into_response();
+        let guard = sync::lock(cache);
+        if guard.0.elapsed() < BULK_CACHE_TTL {
+            return (StatusCode::OK, Json(BulkStatus { projects: guard.1.clone() })).into_response();
+        }
     }
 
     type LinkRow = (String, String, String, Option<i64>, Option<i64>);
@@ -195,8 +190,8 @@ pub async fn bulk_status(State(state): State<AppState>) -> impl IntoResponse {
         out.push(entry);
     }
 
-    if let Ok(mut guard) = cache.lock() {
-        *guard = (std::time::Instant::now(), out.clone());
-    }
+    let mut guard = sync::lock(cache);
+    *guard = (std::time::Instant::now(), out.clone());
+    drop(guard);
     (StatusCode::OK, Json(BulkStatus { projects: out })).into_response()
 }

@@ -1,22 +1,13 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::{TEST_SETUP_CODE, test_server, test_server_with_db};
-
-/// Register + login, return the server (session cookie is preserved by TestServer).
-async fn logged_in_server() -> axum_test::TestServer {
-    let server = test_server().await;
-    server
-        .post("/auth/register")
-        .json(&json!({"username": "testuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": "testuser", "password": "pass"})).await;
-    server
-}
+use super::helpers::{
+    TEST_SETUP_CODE, logged_in_server_with, logged_in_server_with_db, test_server, test_server_with_db,
+};
 
 #[tokio::test]
 async fn list_projects_empty_initially() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("testuser").await;
     let resp = server.get("/projects").await;
     resp.assert_status(StatusCode::OK);
     let body: Value = resp.json();
@@ -31,7 +22,7 @@ async fn list_projects_requires_auth() {
 
 #[tokio::test]
 async fn new_project_starts_pending() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("testuser").await;
     let resp = server.post("/projects").json(&json!({"id": "pending-app"})).await;
     resp.assert_status(StatusCode::CREATED);
     assert_eq!(resp.json::<Value>()["status"], "pending");
@@ -56,43 +47,50 @@ async fn project_reports_target_node_and_architecture() {
 
 #[tokio::test]
 async fn delete_nonexistent_project_returns_404() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("testuser").await;
     server.delete("/projects/does-not-exist").await.assert_status(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn stop_nonexistent_project_returns_404() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("testuser").await;
     server.post("/projects/does-not-exist/stop").await.assert_status(StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn stats_nonexistent_project_returns_404() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("testuser").await;
     server.get("/projects/does-not-exist/stats").await.assert_status(StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn errors_are_json_with_the_reason() {
+    let server = logged_in_server_with("testuser").await;
+    let expected = json!({"error": "project 'does-not-exist' not found"});
+    // Stop and delete used to answer with a bare status and no body.
+    let resp = server.get("/projects/does-not-exist").await;
+    resp.assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(resp.json::<Value>(), expected);
+
+    let resp = server.post("/projects/does-not-exist/stop").await;
+    resp.assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(resp.json::<Value>(), expected);
+
+    let resp = server.delete("/projects/does-not-exist").await;
+    resp.assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(resp.json::<Value>(), expected);
 }
 
 #[tokio::test]
 async fn project_lifecycle_via_db() {
     // Verify the API starts with an empty project list for a fresh user.
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("testuser").await;
     let resp = server.get("/projects").await;
     resp.assert_status(StatusCode::OK);
     assert!(resp.json::<Value>().as_array().unwrap().is_empty());
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-
-/// Register + login using the server that also exposes the DB pool.
-async fn logged_in_server_with_db() -> (axum_test::TestServer, sqlx::SqlitePool) {
-    let (server, db) = test_server_with_db().await;
-    server
-        .post("/auth/register")
-        .json(&json!({"username": "testuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": "testuser", "password": "pass"})).await;
-    (server, db)
-}
 
 /// Insert a minimal project row directly into the DB with default timeout fields.
 async fn insert_project(db: &sqlx::SqlitePool, project_id: &str, user_id: &str) {
@@ -122,7 +120,7 @@ async fn get_user_id(server: &axum_test::TestServer) -> String {
 /// Requirements 1.4 — deploying without timeout fields yields defaults.
 #[tokio::test]
 async fn deploy_without_timeout_fields_yields_defaults() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("testuser").await;
     let user_id = get_user_id(&server).await;
 
     // Insert project directly so we don't need Docker running.
@@ -140,7 +138,7 @@ async fn deploy_without_timeout_fields_yields_defaults() {
 
 #[tokio::test]
 async fn background_migration_defaults_existing_style_rows_to_web() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("testuser").await;
     let user_id = get_user_id(&server).await;
     let columns: Vec<(String,)> =
         sqlx::query_as("SELECT name FROM pragma_table_info('projects') WHERE name = 'is_background'")
@@ -166,7 +164,7 @@ async fn background_migration_defaults_existing_style_rows_to_web() {
 
 #[tokio::test]
 async fn background_project_cannot_enable_sleep_or_request_wake() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("testuser").await;
     let user_id = get_user_id(&server).await;
     insert_project(&db, "worker-settings", &user_id).await;
     sqlx::query("UPDATE projects SET is_background = 1, auto_stop_enabled = 0, auto_start_enabled = 0 WHERE id = ?")
@@ -211,7 +209,7 @@ async fn background_project_cannot_enable_sleep_or_request_wake() {
 
 #[tokio::test]
 async fn background_route_uses_master_fallback_and_keeps_custom_domain_dormant() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("testuser").await;
     let user_id = get_user_id(&server).await;
     let now = chrono::Utc::now().timestamp();
     sqlx::query(
@@ -250,7 +248,7 @@ async fn background_route_uses_master_fallback_and_keeps_custom_domain_dormant()
 /// Requirements 2.1, 2.2 — GET /projects/:id returns all three timeout fields.
 #[tokio::test]
 async fn get_project_returns_timeout_fields() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("testuser").await;
     let user_id = get_user_id(&server).await;
     insert_project(&db, "proj-get", &user_id).await;
 
@@ -268,7 +266,7 @@ async fn get_project_returns_timeout_fields() {
 /// Requirements 3.3 — PATCH with a missing field leaves that field unchanged.
 #[tokio::test]
 async fn patch_settings_missing_field_leaves_unchanged() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("testuser").await;
     let user_id = get_user_id(&server).await;
     insert_project(&db, "proj-partial", &user_id).await;
 
@@ -286,7 +284,7 @@ async fn patch_settings_missing_field_leaves_unchanged() {
 /// Requirements 3.1 — PATCH on a non-existent project returns 404.
 #[tokio::test]
 async fn patch_settings_nonexistent_project_returns_404() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("testuser").await;
     server
         .patch("/projects/does-not-exist/settings")
         .json(&json!({"auto_stop_enabled": false}))
@@ -297,7 +295,7 @@ async fn patch_settings_nonexistent_project_returns_404() {
 /// Requirements 3.2 — PATCH with auto_stop_timeout_mins=0 returns 400.
 #[tokio::test]
 async fn patch_settings_zero_timeout_returns_400() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("testuser").await;
     let user_id = get_user_id(&server).await;
     insert_project(&db, "proj-zero", &user_id).await;
 
@@ -331,7 +329,7 @@ mod prop_tests {
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
-                let (server, db) = logged_in_server_with_db().await;
+                let (server, db) = logged_in_server_with_db("testuser").await;
                 let user_id = get_user_id(&server).await;
                 insert_project(&db, "prop-rt-proj", &user_id).await;
 
@@ -368,7 +366,7 @@ mod prop_tests {
         ) {
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
-                let (server, db) = logged_in_server_with_db().await;
+                let (server, db) = logged_in_server_with_db("testuser").await;
                 let user_id = get_user_id(&server).await;
                 insert_project(&db, "prop-inv-proj", &user_id).await;
 

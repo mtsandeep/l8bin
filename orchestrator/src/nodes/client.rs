@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 
+use litebin_common::error::{ApiError, error_message};
 use litebin_common::net::client_builder;
 use litebin_common::timeouts::{
     AGENT_CONTROL_PLANE as CONTROL_PLANE_TIMEOUT, AGENT_IMAGE_WORK as IMAGE_STREAM_TIMEOUT,
     AGENT_LIFECYCLE as LIFECYCLE_TIMEOUT, AGENT_READ as DEFAULT_AGENT_TIMEOUT, CONNECT_LOCAL, CONNECT_NODE,
 };
+use litebin_common::tls::{NoHostnameVerifier, crypto_provider};
 use litebin_common::types::Node;
 
 use crate::config::Config;
@@ -34,7 +36,8 @@ fn load_node_tls_config(
         .ok_or_else(|| anyhow::anyhow!("no EC private key found"))??;
 
     // Build rustls ClientConfig with hostname verification disabled
-    Ok(rustls::ClientConfig::builder()
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoHostnameVerifier::new(root_store)))
         .with_client_auth_cert(client_certs, client_key.into())?)
@@ -107,74 +110,6 @@ async fn resolve_node_addr(node_host: &str) -> anyhow::Result<std::net::SocketAd
     anyhow::bail!("node host did not resolve to a reachable address: {node_host}")
 }
 
-/// Custom certificate verifier that verifies the cert chain against the trusted CA
-/// but skips hostname verification. Agents are accessed by IP and certs don't have IP SANs.
-#[derive(Debug)]
-struct NoHostnameVerifier {
-    root_store: rustls::RootCertStore,
-}
-
-impl NoHostnameVerifier {
-    fn new(root_store: rustls::RootCertStore) -> Self {
-        Self { root_store }
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for NoHostnameVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        use rustls::client::WebPkiServerVerifier;
-        let verifier = WebPkiServerVerifier::builder(Arc::new(self.root_store.clone()))
-            .build()
-            .map_err(|_| rustls::Error::General("failed to build verifier".into()))?;
-        // Verify cert chain but pass a dummy server name to skip hostname check.
-        // Agent certs must include SAN=DNS:agent for this to work.
-        let dummy_name = rustls::pki_types::ServerName::try_from("agent")
-            .map_err(|_| rustls::Error::General("invalid server name".into()))?;
-        verifier.verify_server_cert(end_entity, intermediates, &dummy_name, _ocsp_response, now)
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        use rustls::crypto::verify_tls12_signature;
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        use rustls::crypto::verify_tls13_signature;
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
-    }
-}
-
 /// Look up a node's HTTP client from the pool by node ID.
 ///
 /// Returns an error if the node is not present in the pool.
@@ -196,14 +131,20 @@ pub fn agent_base_url(config: &Config, node: &Node) -> String {
     }
 }
 
-/// Error from an agent HTTP call. Encodes the handler convention used across
-/// the orchestrator: transport failure → 503, non-success agent response → 502
-/// with the agent's error body, response parse failure → 500.
+/// Error from an agent HTTP call. Its `From` impl into `ApiError` is the
+/// convention used across the orchestrator: transport failure → 503,
+/// non-success agent response → 502 with the agent's error message,
+/// response parse failure → 500.
 #[derive(Debug)]
 pub enum AgentClientError {
     Transport(reqwest::Error),
     Timeout,
-    Status { code: StatusCode, body: String },
+    /// The agent answered with an error status. `body` is its raw response body,
+    /// kept whole because callers parse structured details out of it.
+    Status {
+        code: StatusCode,
+        body: String,
+    },
     Parse(String),
 }
 
@@ -212,7 +153,7 @@ impl std::fmt::Display for AgentClientError {
         match self {
             AgentClientError::Transport(e) => write!(f, "agent unreachable: {e}"),
             AgentClientError::Timeout => write!(f, "agent timed out"),
-            AgentClientError::Status { code, body } => write!(f, "agent error ({code}): {body}"),
+            AgentClientError::Status { code, body } => write!(f, "agent error ({code}): {}", error_message(body)),
             AgentClientError::Parse(e) => write!(f, "failed to parse agent response: {e}"),
         }
     }
@@ -220,18 +161,15 @@ impl std::fmt::Display for AgentClientError {
 
 impl std::error::Error for AgentClientError {}
 
-impl AgentClientError {
-    /// Map to the `(StatusCode, message)` handler-error convention.
-    pub fn into_response_parts(self) -> (StatusCode, String) {
-        match self {
-            AgentClientError::Transport(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("agent unreachable: {e}")),
-            AgentClientError::Timeout => (StatusCode::SERVICE_UNAVAILABLE, "agent timed out".to_string()),
+impl From<AgentClientError> for ApiError {
+    fn from(e: AgentClientError) -> Self {
+        match e {
+            AgentClientError::Transport(e) => ApiError::service_unavailable(format!("agent unreachable: {e}")),
+            AgentClientError::Timeout => ApiError::service_unavailable("agent timed out"),
             AgentClientError::Status { code, body } => {
-                (StatusCode::BAD_GATEWAY, format!("agent error ({code}): {body}"))
+                ApiError::bad_gateway(format!("agent error ({code}): {}", error_message(&body)))
             }
-            AgentClientError::Parse(e) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to parse agent response: {e}"))
-            }
+            AgentClientError::Parse(e) => ApiError::internal(format!("failed to parse agent response: {e}")),
         }
     }
 }
@@ -258,7 +196,7 @@ impl AgentClient {
             .bind(node_id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|e| anyhow::anyhow!("db error: {e}"))?
+            .map_err(|e| anyhow::anyhow!("database error: {e}"))?
             .ok_or_else(|| anyhow::anyhow!("node '{}' not found", node_id))?;
         let client = get_node_client(&state.node_clients, node_id)?;
         Ok(Self::new(client, &node, &state.config))

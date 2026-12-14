@@ -4,6 +4,7 @@ use tracing::{debug, warn};
 
 use litebin_common::agent_auth;
 use litebin_common::heartbeat;
+use litebin_common::sync;
 
 use litebin_agent::AgentState;
 
@@ -31,7 +32,7 @@ pub async fn run_activity_reporter(state: AgentState, shutdown_rx: tokio::sync::
 /// Fire-and-forget POST of active hosts to the orchestrator.
 /// Uses HMAC signing (same pattern as wake report).
 async fn report_hosts_to_master(state: &AgentState, hosts: HashSet<String>) {
-    let reg = match state.registration.read().unwrap().clone() {
+    let reg = match sync::read(&state.registration).clone() {
         Some(r) => r,
         None => return,
     };

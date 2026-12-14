@@ -79,7 +79,7 @@ pub(crate) fn resolve_env_files(
             loop {
                 let choices = ["Use these files", "Pick specific files...", "Skip build env"];
                 let selection =
-                    Select::new().with_prompt("  🔒 Build-time env").items(&choices).default(0).interact()?;
+                    Select::new().with_prompt("  🔒 Build-time env").items(choices).default(0).interact()?;
 
                 match selection {
                     0 => return Ok(env_files.iter().map(|n| project_dir.join(n)).collect()),

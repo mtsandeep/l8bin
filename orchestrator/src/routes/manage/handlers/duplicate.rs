@@ -7,7 +7,6 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -15,6 +14,7 @@ use serde_json::json;
 use crate::AppState;
 use crate::copy_engine::{self, NodeRef};
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::ApiError;
 use litebin_common::types::{Node, Project, ProjectStatus};
 
 use super::stop_start::start_project;
@@ -57,16 +57,12 @@ pub async fn duplicate_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(payload): Json<DuplicateRequest>,
-) -> impl IntoResponse {
-    let project = match sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(p)) => p,
-        Ok(None) => return err(StatusCode::NOT_FOUND, format!("project '{project_id}' not found")),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")),
-    };
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
 
     if matches!(
         project.status,
@@ -76,7 +72,7 @@ pub async fn duplicate_project(
             | ProjectStatus::Stopping
             | ProjectStatus::Importing
     ) {
-        return err(StatusCode::CONFLICT, format!("project is {} — wait for it to settle", project.status));
+        return Err(ApiError::conflict(format!("project is {} — wait for it to settle", project.status)));
     }
 
     let source_node_id = project.node_id.clone().unwrap_or_else(|| "local".to_string());
@@ -85,12 +81,11 @@ pub async fn duplicate_project(
         match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
             .bind(&target_node_id)
             .fetch_optional(&state.db)
-            .await
+            .await?
         {
-            Ok(Some(n)) if n.status == litebin_common::types::NodeStatus::Online => {}
-            Ok(Some(n)) => return err(StatusCode::BAD_REQUEST, format!("target node '{}' is not online", n.id)),
-            Ok(None) => return err(StatusCode::NOT_FOUND, format!("target node '{target_node_id}' not found")),
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")),
+            Some(n) if n.status == litebin_common::types::NodeStatus::Online => {}
+            Some(n) => return Err(ApiError::bad_request(format!("target node '{}' is not online", n.id))),
+            None => return Err(ApiError::not_found(format!("target node '{target_node_id}' not found"))),
         }
     }
 
@@ -101,12 +96,10 @@ pub async fn duplicate_project(
     let image_refs = copy_engine::project_image_refs(&state.db, &project).await;
     if archs_differ {
         if image_refs.iter().any(|r| r.starts_with("sha256:")) {
-            return err(
-                StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "source and target architectures differ and the project has uploaded (sha256:) images — \
-                 redeploy from source on the target node instead of duplicating"
-                    .to_string(),
-            );
+                 redeploy from source on the target node instead of duplicating",
+            ));
         }
         warnings.push("source and target architectures differ — registry images must be multi-arch to start".into());
     }
@@ -132,11 +125,9 @@ pub async fn duplicate_project(
     let mut requested = payload.new_id.clone();
     let mut alloc = None;
     for _ in 0..3 {
-        let candidate = match copy_engine::allocate_project_id(&state.db, &reserved, requested.as_deref(), &base).await
-        {
-            Ok(a) => a,
-            Err(e) => return err(StatusCode::CONFLICT, e.to_string()),
-        };
+        let candidate = copy_engine::allocate_project_id(&state.db, &reserved, requested.as_deref(), &base)
+            .await
+            .map_err(|e| ApiError::conflict(e.to_string()))?;
         if candidate.suffixed {
             let original = requested.clone().unwrap_or_else(|| base.clone());
             warnings.push(format!("'{original}' was taken"));
@@ -155,14 +146,14 @@ pub async fn duplicate_project(
                     .map(crate::validation::is_unique_constraint)
                     .unwrap_or(false);
                 if !raced {
-                    return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db insert: {e}"));
+                    return Err(ApiError::internal(format!("db insert: {e}")));
                 }
                 requested = Some(candidate.id);
             }
         }
     }
     let Some(alloc) = alloc else {
-        return err(StatusCode::CONFLICT, "id kept colliding — retry the duplication".into());
+        return Err(ApiError::conflict("id kept colliding — retry the duplication"));
     };
 
     let job = DuplicateJob {
@@ -186,19 +177,14 @@ pub async fn duplicate_project(
         }
     });
 
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "project_id": alloc.id,
             "status": "importing",
             "warnings": warnings,
         })),
-    )
-        .into_response()
-}
-
-fn err(status: StatusCode, message: String) -> axum::response::Response {
-    (status, Json(json!({ "error": message }))).into_response()
+    ))
 }
 
 fn node_ref(node_id: &str) -> NodeRef {
@@ -388,7 +374,7 @@ async fn run_duplicate(state: &AppState, job: &DuplicateJob) -> anyhow::Result<(
         logs(state, new_id, "starting");
         match start_project(axum::extract::State(state.clone()), axum::extract::Path(new_id.to_string())).await {
             Ok(_) => logs(state, new_id, "started"),
-            Err((code, message)) => anyhow::bail!("start failed ({code}): {message}"),
+            Err(e) => anyhow::bail!("start failed ({}): {}", e.status(), e.message()),
         }
     }
 

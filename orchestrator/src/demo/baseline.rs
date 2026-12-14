@@ -82,8 +82,8 @@ pub async fn capture(state: &AppState, parent: &Project) -> anyhow::Result<()> {
             axum::extract::Path(source.id.clone()),
         )
         .await;
-        if let Err((code, message)) = restart {
-            tracing::warn!(project = %source.id, status = %code, error = %message, "demo baseline: source restart failed");
+        if let Err(error) = restart {
+            tracing::warn!(project = %source.id, status = %error.status(), error = %error, "demo baseline: source restart failed");
         }
     }
 
@@ -104,7 +104,7 @@ pub async fn capture(state: &AppState, parent: &Project) -> anyhow::Result<()> {
 /// first and the new one published last, so a failed capture leaves no
 /// baseline at all. Volume names and the tar are stored PARENT-scoped.
 async fn capture_locked(state: &AppState, parent: &Project, source: &Project, node: &NodeRef) -> anyhow::Result<()> {
-    // 1. Retire the previous baseline.
+    // Retire the previous baseline.
     let mut stale_seeds = seed_names(state, parent).await?;
     sqlx::query("DELETE FROM demo_baseline_volumes WHERE parent_project_id = ?")
         .bind(&parent.id)
@@ -124,12 +124,12 @@ async fn capture_locked(state: &AppState, parent: &Project, source: &Project, no
         }
     }
 
-    // 2. Remove the old seeds outright: a tar import only adds files.
+    // Remove the old seeds outright: a tar import only adds files.
     for seed in &stale_seeds {
         remove_seed(state, node, seed).await?;
     }
 
-    // 3. Each volume into a fresh seed.
+    // Each volume goes into a fresh seed.
     let mut rows: Vec<(String, String)> = Vec::new(); // (parent-scoped source, seed)
     for (i, scoped) in volumes.iter().enumerate() {
         let seed = seed_name(&parent.id, i);
@@ -142,7 +142,7 @@ async fn capture_locked(state: &AppState, parent: &Project, source: &Project, no
         rows.push((parent_scoped, seed));
     }
 
-    // 4. Project dir: compose.yaml/.env/relative binds, stored parent-rooted.
+    // Project dir: compose.yaml/.env/relative binds, stored parent-rooted.
     // Absent for single-service image projects that never wrote files — a
     // missing export means no seed.
     let tar_path = dir.join("project.tar");
@@ -191,7 +191,7 @@ async fn capture_locked(state: &AppState, parent: &Project, source: &Project, no
         }
     }
 
-    // 5. Publish, all rows at once.
+    // Publish all rows at once.
     let mut tx = state.db.begin().await?;
     for (source_volume, seed) in rows {
         sqlx::query(

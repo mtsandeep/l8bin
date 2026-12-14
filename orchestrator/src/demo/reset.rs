@@ -30,7 +30,7 @@ pub async fn wipe_instance(state: &AppState, instance_id: &str) -> anyhow::Resul
     .await
     {
         Ok(_) => Ok(()),
-        Err((code, message)) => Err(anyhow::anyhow!("start after wipe failed ({code}): {message}")),
+        Err(e) => Err(anyhow::anyhow!("start after wipe failed ({}): {}", e.status(), e.message())),
     }
 }
 
@@ -138,22 +138,22 @@ async fn run_reset(state: &AppState, parent_id: &str) -> anyhow::Result<()> {
     let _seed_guard = seed_lock.lock().await;
 
     {
-        // 1. Stop containers (files and volumes stay); the hold is scoped to steps 1–3.
+        // Stop containers (files and volumes stay); the hold is released at the end of this block.
         let _hold = copy_engine::stop_on_source(state, &target_id, &node).await?;
 
-        // 2. Remove named volumes so stale files can't survive the reset.
+        // Remove named volumes so stale files can't survive the reset.
         remove_volumes(state, &target, &target_id, &node).await?;
 
-        // 3. Restore the baseline if one is captured (seed volumes store
-        //    parent-scoped names; restore re-scopes them to the target);
-        //    without a baseline the volumes come back empty at start.
+        // Restore the baseline if one is captured (seed volumes store
+        // parent-scoped names; restore re-scopes them to the target);
+        // without a baseline the volumes come back empty at start.
         let baseline = demo::baseline::load(state, parent_id).await?;
         if !baseline.volumes.is_empty() || baseline.project_tar.is_some() {
             demo::baseline::restore(state, parent_id, &target_id, &baseline).await?;
         }
     }
 
-    // 4. Restart — recreates containers from the stored spec.
+    // Restart — recreates containers from the stored spec.
     match crate::routes::manage::handlers::start_project(
         axum::extract::State(state.clone()),
         axum::extract::Path(target_id.clone()),
@@ -161,7 +161,7 @@ async fn run_reset(state: &AppState, parent_id: &str) -> anyhow::Result<()> {
     .await
     {
         Ok(_) => tracing::info!(project = %parent_id, instance = %target_id, "demo reset complete"),
-        Err((code, message)) => anyhow::bail!("start after reset failed ({code}): {message}"),
+        Err(e) => anyhow::bail!("start after reset failed ({}): {}", e.status(), e.message()),
     }
     Ok(())
 }

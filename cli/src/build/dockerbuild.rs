@@ -77,7 +77,11 @@ pub(super) async fn build_with_docker(
 
 pub(super) fn create_build_spinner() -> indicatif::ProgressBar {
     let spinner = indicatif::ProgressBar::new_spinner();
-    spinner.set_style(indicatif::ProgressStyle::default_spinner().template("  🔨 {spinner} {msg}").unwrap());
+    spinner.set_style(
+        indicatif::ProgressStyle::default_spinner()
+            .template("  🔨 {spinner} {msg}")
+            .unwrap_or_else(|_| indicatif::ProgressStyle::default_spinner()),
+    );
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
     spinner.set_message("Building image...");
     spinner

@@ -17,7 +17,9 @@ async fn run_domain_job(state: &AppState, job_id: &str, start_from: usize) {
     if start_from == 0 {
         update_job_step(state, job_id, 0, DomainStepStatus::Running, None);
         let staged = async {
-            super::upsert_setting(&state.db, "staged_domain", &new_domain).await.map_err(|e| e.1)?;
+            super::upsert_setting(&state.db, "staged_domain", &new_domain)
+                .await
+                .map_err(|e| e.message().to_string())?;
             state.platform.set_staged_domain(new_domain.clone());
             stage_domain_routes(state, &new_domain).await
         };
@@ -63,14 +65,16 @@ async fn run_domain_job(state: &AppState, job_id: &str, start_from: usize) {
         update_job_step(state, job_id, 2, DomainStepStatus::Running, None);
         let activate = async {
             let retire_at = (chrono::Utc::now().timestamp() + PREVIOUS_DOMAIN_GRACE_SECS).to_string();
-            super::upsert_setting(&state.db, "previous_domain", &old_domain).await.map_err(|e| anyhow::anyhow!(e.1))?;
+            super::upsert_setting(&state.db, "previous_domain", &old_domain)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             state.platform.set_previous_domain(old_domain.clone());
             super::upsert_setting(&state.db, "previous_domain_retire_at", &retire_at)
                 .await
-                .map_err(|e| anyhow::anyhow!(e.1))?;
-            super::delete_setting(&state.db, "staged_domain").await.map_err(|e| anyhow::anyhow!(e.1))?;
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            super::delete_setting(&state.db, "staged_domain").await.map_err(|e| anyhow::anyhow!("{e}"))?;
             state.platform.set_staged_domain(String::new());
-            super::upsert_setting(&state.db, "domain", &new_domain).await.map_err(|e| anyhow::anyhow!(e.1))?;
+            super::upsert_setting(&state.db, "domain", &new_domain).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             anyhow::Ok(())
         };
         if let Err(e) = activate.await {
@@ -231,7 +235,7 @@ async fn wait_for_dashboard(host: &str, expected_ip: &str, attempts: u32) -> Res
     tag = "global-settings",
     security(("session_auth" = []))
 )]
-pub async fn retire_previous(State(state): State<AppState>) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+pub async fn retire_previous(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let retired = retire_previous_domain(&state).await;
     Ok(Json(serde_json::json!({ "retired": retired })))
 }
@@ -250,7 +254,6 @@ pub(crate) async fn retire_previous_domain(state: &AppState) -> bool {
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -260,6 +263,7 @@ use crate::platform::{DomainJob, DomainJobStatus, DomainStepStatus, normalize_do
 use litebin_common::cloudflare::CloudflareClient;
 
 use super::{get_setting, sync_platform_routes};
+use litebin_common::error::ApiError;
 
 // --- Domain change preflight / apply / job status ---
 
@@ -324,8 +328,8 @@ pub struct DnsPlanPreview {
 pub async fn domain_preflight(
     State(state): State<AppState>,
     Json(payload): Json<DomainPreflightRequest>,
-) -> Result<Json<DomainPreflightResponse>, (StatusCode, String)> {
-    let domain = normalize_domain(&payload.domain).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+) -> Result<Json<DomainPreflightResponse>, ApiError> {
+    let domain = normalize_domain(&payload.domain).map_err(ApiError::bad_request)?;
     let sslip = crate::platform::PlatformSettings::is_tryout_domain(&domain);
     let creds = PreflightCreds {
         routing_mode: payload.routing_mode.clone(),
@@ -577,9 +581,7 @@ pub struct DomainApplyResponse {
     tag = "global-settings",
     security(("session_auth" = []))
 )]
-pub async fn sslip_domain_preview(
-    State(state): State<AppState>,
-) -> Result<Json<SslipDomainResponse>, (StatusCode, String)> {
+pub async fn sslip_domain_preview(State(state): State<AppState>) -> Result<Json<SslipDomainResponse>, ApiError> {
     let mut ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await;
     if ip.is_empty() {
         ip = litebin_common::net::detect_public_ip().await.unwrap_or_default();
@@ -609,7 +611,7 @@ pub struct SslipDomainResponse {
 pub async fn domain_apply(
     State(state): State<AppState>,
     Json(payload): Json<DomainApplyRequest>,
-) -> Result<Json<DomainApplyResponse>, (StatusCode, String)> {
+) -> Result<Json<DomainApplyResponse>, ApiError> {
     let routing_mode = if payload.sslip { Some("master_proxy".to_string()) } else { payload.routing_mode.clone() };
     let domain = if payload.sslip {
         let mut ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await;
@@ -617,13 +619,13 @@ pub async fn domain_apply(
             ip = litebin_common::net::detect_public_ip().await.unwrap_or_default();
         }
         if ip.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "could not determine this server's public IP".into()));
+            return Err(ApiError::bad_request("could not determine this server's public IP"));
         }
         crate::platform::sslip_domain(&ip)
     } else {
         payload.domain.clone()
     };
-    let domain = normalize_domain(&domain).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let domain = normalize_domain(&domain).map_err(ApiError::bad_request)?;
     super::apply_routing_settings(
         &state,
         routing_mode.as_deref(),
@@ -634,16 +636,16 @@ pub async fn domain_apply(
     let preflight = run_domain_preflight(&state, &domain, &PreflightCreds::default()).await;
     let (errors, warnings) = (preflight.errors, preflight.warnings);
     if !errors.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, errors.join("; ")));
+        return Err(ApiError::bad_request(errors.join("; ")));
     }
     if !warnings.is_empty() && !payload.acknowledge_dns {
-        return Err((StatusCode::BAD_REQUEST, "acknowledge_dns required when preflight returns warnings".into()));
+        return Err(ApiError::bad_request("acknowledge_dns required when preflight returns warnings"));
     }
 
     // Reject if another domain job is already running
     for entry in state.domain_jobs.iter() {
         if matches!(entry.status, DomainJobStatus::Pending | DomainJobStatus::Running) {
-            return Err((StatusCode::CONFLICT, format!("domain change job {} already in progress", entry.id)));
+            return Err(ApiError::conflict(format!("domain change job {} already in progress", entry.id)));
         }
     }
 
@@ -680,9 +682,7 @@ pub struct ActiveDomainJobResponse {
     tag = "global-settings",
     security(("session_auth" = []))
 )]
-pub async fn active_domain_job(
-    State(state): State<AppState>,
-) -> Result<Json<ActiveDomainJobResponse>, (StatusCode, String)> {
+pub async fn active_domain_job(State(state): State<AppState>) -> Result<Json<ActiveDomainJobResponse>, ApiError> {
     let job = state
         .domain_jobs
         .iter()
@@ -707,8 +707,8 @@ pub async fn active_domain_job(
 pub async fn domain_job_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<DomainJob>, (StatusCode, String)> {
-    state.domain_jobs.get(&id).map(|j| Json(j.clone())).ok_or_else(|| (StatusCode::NOT_FOUND, "job not found".into()))
+) -> Result<Json<DomainJob>, ApiError> {
+    state.domain_jobs.get(&id).map(|j| Json(j.clone())).ok_or_else(|| ApiError::not_found("job not found"))
 }
 
 #[utoipa::path(
@@ -728,11 +728,11 @@ pub async fn domain_job_status(
 pub async fn domain_job_retry(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<DomainApplyResponse>, (StatusCode, String)> {
+) -> Result<Json<DomainApplyResponse>, ApiError> {
     let resume_from = {
-        let mut job = state.domain_jobs.get_mut(&id).ok_or((StatusCode::NOT_FOUND, "job not found".into()))?;
+        let mut job = state.domain_jobs.get_mut(&id).ok_or(ApiError::not_found("job not found"))?;
         if job.status != DomainJobStatus::Failed {
-            return Err((StatusCode::BAD_REQUEST, "only failed jobs can be retried".into()));
+            return Err(ApiError::bad_request("only failed jobs can be retried"));
         }
         job.status = DomainJobStatus::Pending;
         job.error = None;

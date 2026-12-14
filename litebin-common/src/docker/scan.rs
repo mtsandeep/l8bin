@@ -123,10 +123,9 @@ impl DockerManager {
 
             let has_external_port = ports.iter().any(|p| p.external.is_some());
 
-            // Detect locally-built images:
-            // 1. sha256 digest → definitely local
-            // 2. compose sets `com.docker.compose.dockerfile` label when `build:` was used
-            // 3. image name matches the compose default "<project>-<service>" naming convention
+            // Detect locally-built images: a sha256 digest (definitely local), the
+            // `com.docker.compose.dockerfile` label compose sets when `build:` was used,
+            // or an image name matching the compose default "<project>-<service>".
             let has_build_label = labels.contains_key("com.docker.compose.dockerfile");
             let matches_build_pattern = compose_project.as_ref().is_some_and(|proj| {
                 // docker-compose names built images as "<project>-<service>" or "<project>_<service>"

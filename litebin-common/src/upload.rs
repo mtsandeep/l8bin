@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 
 use crate::docker::DockerManager;
+use crate::error::ApiError;
 
 /// Default chunk size: 32 MiB. Large enough to keep request count sane on a
 /// 894 MiB image (~28 chunks), small enough that a dropped chunk is cheap to resend.
@@ -213,6 +214,14 @@ impl UploadError {
     }
 }
 
+/// The same mapping as an `ApiError`, so a handler can return an upload
+/// failure with `?`.
+impl From<UploadError> for ApiError {
+    fn from(error: UploadError) -> Self {
+        Self::new(error.status(), error.to_string())
+    }
+}
+
 /// In-memory store of upload sessions, backed by on-disk chunk staging.
 ///
 /// `staging_root` is created lazily. Sessions are keyed by token in memory; the
@@ -289,7 +298,7 @@ impl UploadStore {
 
     /// Record a chunk: persist bytes to disk and update the session. Idempotent —
     /// re-uploading an index overwrites the file and is a no-op on the set.
-    pub fn write_chunk(
+    pub async fn write_chunk(
         &self,
         token: &str,
         index: u64,
@@ -297,13 +306,12 @@ impl UploadStore {
         bytes: Bytes,
     ) -> Result<(HashSet<u64>, Option<u64>), UploadError> {
         // Validate first so we don't write bytes for an invalid session.
-        {
+        let dir = {
             let s = self.live(token)?;
-            let dir = self.session_dir(&s.project_id, &s.image_id);
-            std::fs::create_dir_all(&dir)?;
-            let path = chunk_file(&dir, index);
-            std::fs::write(&path, &bytes[..])?;
-        }
+            self.session_dir(&s.project_id, &s.image_id)
+        };
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::write(chunk_file(&dir, index), &bytes[..]).await?;
         // Re-acquire and update totals.
         let mut s = self.live(token)?.clone();
         drop(self.sessions.remove(token));
@@ -346,30 +354,29 @@ impl UploadStore {
 
     /// Remove a session and its staging dir (best-effort). Called after a
     /// successful commit or when abandoning a session.
-    pub fn purge(&self, token: &str) {
+    pub async fn purge(&self, token: &str) {
         if let Some((_, s)) = self.sessions.remove(token) {
             let dir = self.session_dir(&s.project_id, &s.image_id);
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = tokio::fs::remove_dir_all(&dir).await;
         }
     }
 
     /// Evict expired sessions and orphaned staging dirs. Intended to be called
     /// periodically from a background task.
-    pub fn gc(&self) {
+    pub async fn gc(&self) {
         let now = chrono::Utc::now().timestamp();
         let expired: Vec<String> =
             self.sessions.iter().filter(|s| s.is_expired(now)).map(|s| s.token.clone()).collect();
         for token in expired {
-            self.purge(&token);
+            self.purge(&token).await;
         }
         // Also sweep staging dirs with no live session (e.g. left by a crash).
-        if let Ok(entries) = std::fs::read_dir(&self.staging_root) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    let stale = !self.sessions.iter().any(|s| session_dir_name(&s.project_id, &s.image_id) == name);
-                    if stale {
-                        let _ = std::fs::remove_dir_all(entry.path());
-                    }
+        if let Ok(mut entries) = tokio::fs::read_dir(&self.staging_root).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if let Some(name) = entry.file_name().to_str()
+                    && !self.sessions.iter().any(|s| session_dir_name(&s.project_id, &s.image_id) == name)
+                {
+                    let _ = tokio::fs::remove_dir_all(entry.path()).await;
                 }
             }
         }
@@ -461,13 +468,13 @@ mod tests {
         UploadStore::new(&dir, 1024).unwrap()
     }
 
-    #[test]
-    fn mint_creates_session_and_rebuilds_from_disk_on_re_mint() {
+    #[tokio::test]
+    async fn mint_creates_session_and_rebuilds_from_disk_on_re_mint() {
         let store = temp_store();
         let s1 = store.mint("proj", "l8b/proj-web", "node1", 60).unwrap();
         // Write chunks 0 and 2 (out of order, skipping 1).
-        store.write_chunk(&s1.token, 0, Some(3), Bytes::from_static(&[1; 5])).unwrap();
-        store.write_chunk(&s1.token, 2, Some(3), Bytes::from_static(&[2; 5])).unwrap();
+        store.write_chunk(&s1.token, 0, Some(3), Bytes::from_static(&[1; 5])).await.unwrap();
+        store.write_chunk(&s1.token, 2, Some(3), Bytes::from_static(&[2; 5])).await.unwrap();
 
         let (received, total, _) = store.status(&s1.token).unwrap();
         assert_eq!(total, Some(3));
@@ -479,35 +486,35 @@ mod tests {
         assert_eq!(s2.received, [0, 2].into_iter().collect::<HashSet<_>>(), "received rebuilt from disk");
     }
 
-    #[test]
-    fn chunk_write_is_idempotent() {
+    #[tokio::test]
+    async fn chunk_write_is_idempotent() {
         let store = temp_store();
         let s = store.mint("p", "img", "n", 60).unwrap();
-        store.write_chunk(&s.token, 1, Some(4), Bytes::from_static(&[9; 7])).unwrap();
+        store.write_chunk(&s.token, 1, Some(4), Bytes::from_static(&[9; 7])).await.unwrap();
         // Overwriting the same index is a no-op on the received set.
-        store.write_chunk(&s.token, 1, Some(4), Bytes::from_static(&[9; 7])).unwrap();
+        store.write_chunk(&s.token, 1, Some(4), Bytes::from_static(&[9; 7])).await.unwrap();
         let (received, total, _) = store.status(&s.token).unwrap();
         assert_eq!(received.len(), 1);
         assert!(received.contains(&1));
         assert_eq!(total, Some(4));
     }
 
-    #[test]
-    fn prepare_commit_rejects_when_chunks_missing() {
+    #[tokio::test]
+    async fn prepare_commit_rejects_when_chunks_missing() {
         let store = temp_store();
         let s = store.mint("p", "img", "n", 60).unwrap();
-        store.write_chunk(&s.token, 0, Some(3), Bytes::from_static(&[0; 3])).unwrap();
-        store.write_chunk(&s.token, 2, Some(3), Bytes::from_static(&[0; 3])).unwrap();
+        store.write_chunk(&s.token, 0, Some(3), Bytes::from_static(&[0; 3])).await.unwrap();
+        store.write_chunk(&s.token, 2, Some(3), Bytes::from_static(&[0; 3])).await.unwrap();
         let err = store.prepare_commit(&s.token).unwrap_err();
         assert!(matches!(err, UploadError::MissingChunks(_)), "got {err:?}");
     }
 
-    #[test]
-    fn prepare_commit_succeeds_when_complete() {
+    #[tokio::test]
+    async fn prepare_commit_succeeds_when_complete() {
         let store = temp_store();
         let s = store.mint("p", "img", "local", 60).unwrap();
         for i in 0..3 {
-            store.write_chunk(&s.token, i, Some(3), Bytes::from(vec![i as u8 + 1; 4])).unwrap();
+            store.write_chunk(&s.token, i, Some(3), Bytes::from(vec![i as u8 + 1; 4])).await.unwrap();
         }
         let prep = store.prepare_commit(&s.token).unwrap();
         assert_eq!(prep.total, 3);
@@ -524,14 +531,14 @@ mod tests {
         assert!(matches!(store.status(&s.token).unwrap_err(), UploadError::AlreadyCommitted));
     }
 
-    #[test]
-    fn purge_removes_staging() {
+    #[tokio::test]
+    async fn purge_removes_staging() {
         let store = temp_store();
         let s = store.mint("p", "img", "n", 60).unwrap();
-        store.write_chunk(&s.token, 0, Some(1), Bytes::from_static(&[1; 3])).unwrap();
+        store.write_chunk(&s.token, 0, Some(1), Bytes::from_static(&[1; 3])).await.unwrap();
         let dir = store.session_dir("p", "img");
         assert!(dir.exists());
-        store.purge(&s.token);
+        store.purge(&s.token).await;
         assert!(!dir.exists());
         assert!(store.status(&s.token).is_err());
     }

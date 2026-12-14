@@ -2,27 +2,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-use super::helpers::{TEST_SETUP_CODE, test_server, test_server_with_db};
-
-async fn logged_in_server() -> axum_test::TestServer {
-    let server = test_server().await;
-    server
-        .post("/auth/register")
-        .json(&json!({"username": "stageuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": "stageuser", "password": "pass"})).await;
-    server
-}
-
-async fn logged_in_server_with_db() -> (axum_test::TestServer, sqlx::SqlitePool) {
-    let (server, db) = test_server_with_db().await;
-    server
-        .post("/auth/register")
-        .json(&json!({"username": "stageuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": "stageuser", "password": "pass"})).await;
-    (server, db)
-}
+use super::helpers::{logged_in_server_with, logged_in_server_with_db};
 
 fn cleanup_project_dir(project_id: &str) {
     let path = PathBuf::from("projects").join(project_id);
@@ -31,7 +11,7 @@ fn cleanup_project_dir(project_id: &str) {
 
 #[tokio::test]
 async fn compose_stage_only_creates_env_and_stays_unconfigured() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("stageuser").await;
     let project_id = "stage-compose-1";
     cleanup_project_dir(project_id);
 
@@ -82,7 +62,7 @@ services:
 
 #[tokio::test]
 async fn background_single_stage_has_no_url_and_remains_resumable() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("stageuser").await;
     let project_id = "stage-background-1";
     cleanup_project_dir(project_id);
 
@@ -113,7 +93,7 @@ async fn background_single_stage_has_no_url_and_remains_resumable() {
 
 #[tokio::test]
 async fn start_pending_without_staged_data_fails() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("stageuser").await;
     let project_id = "stage-empty-1";
 
     server.post("/projects").json(&json!({"id": project_id})).await.assert_status(StatusCode::CREATED);
@@ -127,7 +107,7 @@ async fn start_pending_without_staged_data_fails() {
 
 #[tokio::test]
 async fn single_stage_only_keeps_project_unconfigured() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("stageuser").await;
     let project_id = "stage-single-1";
     cleanup_project_dir(project_id);
 
@@ -160,7 +140,7 @@ async fn single_stage_only_keeps_project_unconfigured() {
 
 #[tokio::test]
 async fn single_stage_only_seeds_service_row() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("stageuser").await;
     let project_id = "stage-svc-row-1";
     cleanup_project_dir(project_id);
 
@@ -195,7 +175,7 @@ async fn single_stage_only_seeds_service_row() {
 
 #[tokio::test]
 async fn stage_only_ignored_for_already_configured_project() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("stageuser").await;
     let project_id = "stage-redeploy-1";
     cleanup_project_dir(project_id);
 

@@ -15,19 +15,15 @@ use serde_json::json;
 
 use crate::AppState;
 use crate::demo;
+use litebin_common::error::ApiError;
 use litebin_common::types::Project;
 
-fn err(status: StatusCode, message: String) -> axum::response::Response {
-    (status, Json(json!({ "error": message }))).into_response()
-}
-
-async fn load_project(state: &AppState, id: &str) -> Result<Project, axum::response::Response> {
+async fn load_project(state: &AppState, id: &str) -> Result<Project, ApiError> {
     sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("project '{id}' not found")))
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("project '{id}' not found")))
 }
 
 /// GET /projects/:id/demo — demo config + live state (baseline, sessions).
@@ -39,12 +35,13 @@ async fn load_project(state: &AppState, id: &str) -> Result<Project, axum::respo
     tag = "manage",
     security(("session_auth" = []))
 )]
-pub async fn get_demo(State(state): State<AppState>, Path(project_id): Path<String>) -> axum::response::Response {
-    let Ok(config) = demo::get_config(&state.db, &project_id).await else {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "db error".into());
-    };
+pub async fn get_demo(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let config = demo::get_config(&state.db, &project_id).await?;
     let Some(config) = config else {
-        return (StatusCode::OK, Json(json!({ "enabled": false }))).into_response();
+        return Ok(Json(json!({ "enabled": false })));
     };
     let baseline = demo::baseline::load(&state, &project_id).await.ok();
     let active_sessions: i64 =
@@ -58,17 +55,13 @@ pub async fn get_demo(State(state): State<AppState>, Path(project_id): Path<Stri
         .fetch_one(&state.db)
         .await
         .unwrap_or(0);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "enabled": true,
-            "config": config,
-            "baseline_captured": baseline.as_ref().map(|b| !b.volumes.is_empty() || b.project_tar.is_some()).unwrap_or(false),
-            "active_sessions": active_sessions,
-            "instances": instances,
-        })),
-    )
-        .into_response()
+    Ok(Json(json!({
+        "enabled": true,
+        "config": config,
+        "baseline_captured": baseline.as_ref().map(|b| !b.volumes.is_empty() || b.project_tar.is_some()).unwrap_or(false),
+        "active_sessions": active_sessions,
+        "instances": instances,
+    })))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -104,30 +97,25 @@ pub async fn put_demo(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(payload): Json<DemoConfigRequest>,
-) -> axum::response::Response {
-    let project = match load_project(&state, &project_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = load_project(&state, &project_id).await?;
 
     if !payload.enabled {
-        if let Err(e) = disable_demo(&state, &project).await {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("disable failed: {e}"));
-        }
-        return (StatusCode::OK, Json(json!({ "enabled": false }))).into_response();
+        disable_demo(&state, &project).await.map_err(|e| ApiError::internal(format!("disable failed: {e}")))?;
+        return Ok(Json(json!({ "enabled": false })));
     }
 
     if project.is_background {
-        return err(StatusCode::BAD_REQUEST, "background projects have no public URL to demo".into());
+        return Err(ApiError::bad_request("background projects have no public URL to demo"));
     }
     let mode = payload.mode.as_deref().unwrap_or("shared");
     if !matches!(mode, "shared" | "session") {
-        return err(StatusCode::BAD_REQUEST, "mode must be 'shared' or 'session'".into());
+        return Err(ApiError::bad_request("mode must be 'shared' or 'session'"));
     }
     let mode_change = demo::get_config(&state.db, &project_id).await.ok().flatten().is_none_or(|c| c.mode != mode);
 
     let now = chrono::Utc::now().timestamp();
-    let updated = sqlx::query(
+    sqlx::query(
         "INSERT INTO demo_config (project_id, mode, max_instances, session_ttl_minutes, prewarm, \
          reset_interval_minutes, banner_text, bar_enabled, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
@@ -146,10 +134,7 @@ pub async fn put_demo(
     .bind(payload.bar_enabled.unwrap_or(true))
     .bind(now)
     .execute(&state.db)
-    .await;
-    if let Err(e) = updated {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}"));
-    }
+    .await?;
 
     // Seamless enable: snapshot the parent first (visitors see the app as of
     // now), then provision the instances seeded from that snapshot. The
@@ -193,7 +178,7 @@ pub async fn put_demo(
 
     tracing::info!(project = %project_id, mode, "demo mode enabled/updated");
     let _ = state.route_sync_tx.send(()); // re-route the demo host through the gatekeeper
-    (StatusCode::OK, Json(json!({ "enabled": true, "mode": mode }))).into_response()
+    Ok(Json(json!({ "enabled": true, "mode": mode })))
 }
 
 /// POST /projects/:id/demo/reset — reset the shared demo now (Mode A).
@@ -205,31 +190,25 @@ pub async fn put_demo(
     tag = "manage",
     security(("session_auth" = []))
 )]
-pub async fn reset_demo(State(state): State<AppState>, Path(project_id): Path<String>) -> axum::response::Response {
-    let project = match load_project(&state, &project_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+pub async fn reset_demo(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let project = load_project(&state, &project_id).await?;
     let Some(config) = demo::get_config(&state.db, &project_id).await.ok().flatten() else {
-        return err(StatusCode::BAD_REQUEST, "demo mode is not enabled".into());
+        return Err(ApiError::bad_request("demo mode is not enabled"));
     };
     if config.mode != "shared" {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "manual reset applies to shared mode — session instances reset by expiring".into(),
-        );
+        return Err(ApiError::bad_request("manual reset applies to shared mode — session instances reset by expiring"));
     }
     if demo::mid_operation(&project.status) {
-        return err(StatusCode::CONFLICT, format!("project is {} — wait for it to settle", project.status));
+        return Err(ApiError::conflict(format!("project is {} — wait for it to settle", project.status)));
     }
-    match demo::reset::reset_project(&state, &project_id).await {
-        Ok(()) => (
-            StatusCode::ACCEPTED,
-            Json(json!({ "status": "resetting", "restores_baseline": config.baseline_captured_at.is_some() })),
-        )
-            .into_response(),
-        Err(e) => err(StatusCode::CONFLICT, e.to_string()),
-    }
+    demo::reset::reset_project(&state, &project_id).await.map_err(|e| ApiError::conflict(e.to_string()))?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "status": "resetting", "restores_baseline": config.baseline_captured_at.is_some() })),
+    ))
 }
 
 /// POST /projects/:id/demo/baseline — freeze the base's current state.
@@ -244,16 +223,13 @@ pub async fn reset_demo(State(state): State<AppState>, Path(project_id): Path<St
 pub async fn capture_baseline(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> axum::response::Response {
-    let project = match load_project(&state, &project_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let project = load_project(&state, &project_id).await?;
     if demo::get_config(&state.db, &project_id).await.ok().flatten().is_none() {
-        return err(StatusCode::BAD_REQUEST, "enable demo mode first".into());
+        return Err(ApiError::bad_request("enable demo mode first"));
     }
     if demo::mid_operation(&project.status) {
-        return err(StatusCode::CONFLICT, format!("project is {} — wait for it to settle", project.status));
+        return Err(ApiError::conflict(format!("project is {} — wait for it to settle", project.status)));
     }
     let state_bg = state.clone();
     let id = project_id.clone();
@@ -266,7 +242,7 @@ pub async fn capture_baseline(
             Err(e) => tracing::error!(project = %id, error = %e, "baseline capture failed"),
         }
     });
-    (StatusCode::ACCEPTED, Json(json!({ "status": "capturing" }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "capturing" }))))
 }
 
 /// DELETE /projects/:id/demo/baseline — remove the seed (revert to image-only).
@@ -281,26 +257,19 @@ pub async fn capture_baseline(
 pub async fn delete_baseline(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> axum::response::Response {
-    let project = match load_project(&state, &project_id).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    match demo::baseline::remove(&state, &project).await {
-        Ok(()) => {
-            propagate_seed_change(&state, &project_id).await;
-            // The edit copy holds the discarded edits — wipe it to a clean
-            // boot so the next publish can't resurrect them.
-            if let Some(edit_id) =
-                demo::get_config(&state.db, &project_id).await.ok().flatten().and_then(|c| c.edit_instance_id)
-                && let Err(e) = demo::reset::wipe_instance(&state, &edit_id).await
-            {
-                tracing::warn!(project = %project_id, error = %e, "demo: edit-copy wipe failed");
-            }
-            (StatusCode::OK, Json(json!({ "status": "removed" }))).into_response()
-        }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let project = load_project(&state, &project_id).await?;
+    demo::baseline::remove(&state, &project).await?;
+    propagate_seed_change(&state, &project_id).await;
+    // The edit copy holds the discarded edits — wipe it to a clean
+    // boot so the next publish can't resurrect them.
+    if let Some(edit_id) =
+        demo::get_config(&state.db, &project_id).await.ok().flatten().and_then(|c| c.edit_instance_id)
+        && let Err(e) = demo::reset::wipe_instance(&state, &edit_id).await
+    {
+        tracing::warn!(project = %project_id, error = %e, "demo: edit-copy wipe failed");
     }
+    Ok(Json(json!({ "status": "removed" })))
 }
 
 /// GET /projects/:id/demo/sessions — live + ended sessions with instance state.
@@ -467,7 +436,7 @@ pub async fn list_sessions(State(state): State<AppState>, Path(project_id): Path
 pub async fn kill_session(
     State(state): State<AppState>,
     Path((project_id, session_id)): Path<(String, String)>,
-) -> axum::response::Response {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let instance: Option<String> =
         sqlx::query_scalar("SELECT instance_project_id FROM demo_sessions WHERE id = ? AND parent_project_id = ?")
             .bind(&session_id)
@@ -476,14 +445,14 @@ pub async fn kill_session(
             .await
             .unwrap_or(None);
     let Some(instance) = instance else {
-        return err(StatusCode::NOT_FOUND, format!("session '{session_id}' not found"));
+        return Err(ApiError::not_found(format!("session '{session_id}' not found")));
     };
     let _ = sqlx::query("UPDATE demo_sessions SET status = 'ended' WHERE id = ?")
         .bind(&session_id)
         .execute(&state.db)
         .await;
     demo::teardown_instance(&state, &instance).await;
-    (StatusCode::OK, Json(json!({ "status": "ended" }))).into_response()
+    Ok(Json(json!({ "status": "ended" })))
 }
 
 /// A baseline capture/removal changed the demo's seed — apply it to what's

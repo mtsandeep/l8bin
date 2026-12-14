@@ -100,7 +100,7 @@ async fn sweep(state: &AppState, router: &dyn litebin_common::routing::RoutingPr
         }
     }
 
-    // 1. Mark all idle projects as stopped in DB first
+    // Mark all idle projects as stopped in DB first
     for project in &idle_projects {
         status::transition(
             &state.db,
@@ -112,8 +112,8 @@ async fn sweep(state: &AppState, router: &dyn litebin_common::routing::RoutingPr
         .await?;
     }
 
-    // 2. Resync routes — stopped projects are now excluded, so requests hit the
-    //    waker instead of a dead upstream (eliminates the 502/timeout window)
+    // Resync routes — stopped projects are now excluded, so requests hit the
+    // waker instead of a dead upstream (eliminates the 502/timeout window)
     let orchestrator_upstream = format!("litebin-orchestrator:{}", state.config.port);
     let routes =
         crate::routing_helpers::resolve_all_routes(&state.db, &state.platform.domain(), &orchestrator_upstream).await?;
@@ -130,7 +130,7 @@ async fn sweep(state: &AppState, router: &dyn litebin_common::routing::RoutingPr
         )
         .await?;
 
-    // 3. Now safe to stop containers — routes already removed
+    // Now safe to stop containers — routes already removed
     // Use pre-loaded container_ids (transition already set services to 'stopped',
     // so querying status='running' would return nothing).
     for project in &idle_projects {
@@ -162,8 +162,7 @@ async fn sweep(state: &AppState, router: &dyn litebin_common::routing::RoutingPr
             // Single-service: stop the one container
             if is_local {
                 stop_local_container(state, &project.id, container_id).await;
-            } else {
-                let node_id = project.node_id.as_deref().unwrap();
+            } else if let Some(node_id) = project.node_id.as_deref() {
                 stop_remote_container(state, &project.id, node_id, container_id, false).await;
             }
         }
@@ -273,7 +272,7 @@ async fn stop_remote_container(state: &AppState, project_id: &str, node_id: &str
             tracing::info!(project = %project_id, "janitor: remote container stopped (idle)");
         }
         Err(crate::nodes::client::AgentClientError::Status { body, .. }) => {
-            tracing::warn!(project = %project_id, body = %body, "janitor: remote stop returned non-success");
+            tracing::warn!(project = %project_id, error = %litebin_common::error::error_message(&body), "janitor: remote stop returned non-success");
         }
         Err(e) => {
             tracing::error!(project = %project_id, error = %e, "janitor: failed to stop remote container");

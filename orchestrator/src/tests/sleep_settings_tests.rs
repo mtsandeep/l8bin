@@ -2,17 +2,7 @@ use axum::http::StatusCode;
 use serde_json::json;
 use std::path::PathBuf;
 
-use super::helpers::{TEST_SETUP_CODE, test_server_with_db};
-
-async fn logged_in_server_with_db() -> (axum_test::TestServer, sqlx::SqlitePool) {
-    let (server, db) = test_server_with_db().await;
-    server
-        .post("/auth/register")
-        .json(&json!({"username": "sleepuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": "sleepuser", "password": "pass"})).await;
-    (server, db)
-}
+use super::helpers::logged_in_server_with_db;
 
 fn cleanup_project_dir(project_id: &str) {
     let _ = std::fs::remove_dir_all(PathBuf::from("projects").join(project_id));
@@ -49,7 +39,7 @@ async fn stored_sleep(db: &sqlx::SqlitePool, project_id: &str) -> (bool, i64, bo
 
 #[tokio::test]
 async fn first_deploy_omitting_sleep_fields_gets_platform_defaults() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("sleepuser").await;
     let project_id = "sleep-new-1";
     cleanup_project_dir(project_id);
 
@@ -71,7 +61,7 @@ async fn first_deploy_omitting_sleep_fields_gets_platform_defaults() {
 
 #[tokio::test]
 async fn redeploy_omitting_sleep_fields_preserves_stored_settings() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("sleepuser").await;
     let project_id = "sleep-keep-1";
     cleanup_project_dir(project_id);
     insert_project(&db, project_id, false, 45, false).await;
@@ -93,7 +83,7 @@ async fn redeploy_omitting_sleep_fields_preserves_stored_settings() {
 
 #[tokio::test]
 async fn redeploy_explicit_timeout_overrides_only_that_field() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("sleepuser").await;
     let project_id = "sleep-partial-1";
     cleanup_project_dir(project_id);
     insert_project(&db, project_id, true, 45, true).await;
@@ -117,7 +107,7 @@ async fn redeploy_explicit_timeout_overrides_only_that_field() {
 
 #[tokio::test]
 async fn compose_redeploy_omitting_sleep_fields_preserves_stored_settings() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("sleepuser").await;
     let project_id = "sleep-compose-1";
     cleanup_project_dir(project_id);
     insert_project(&db, project_id, false, 45, false).await;

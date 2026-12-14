@@ -20,7 +20,7 @@ pub async fn select_node_for_sticky(
     sticky_node_id: Option<&str>,
     override_node_id: Option<String>,
 ) -> anyhow::Result<String> {
-    // 1. Override path — "auto" runs the least-loaded scheduler, an id must exist and be online
+    // Override path — "auto" runs the least-loaded scheduler, an id must exist and be online
     if let Some(override_id) = override_node_id {
         if override_id == AUTO_NODE {
             return pick_least_loaded(db).await;
@@ -37,7 +37,7 @@ pub async fn select_node_for_sticky(
         }
     }
 
-    // 2. Sticky path: if project has a node_id referencing an online node
+    // Sticky path: if project has a node_id referencing an online node
     if let Some(node_id) = sticky_node_id {
         let node = sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ? AND status = 'online'")
             .bind(node_id)
@@ -49,7 +49,7 @@ pub async fn select_node_for_sticky(
         }
     }
 
-    // 3. Default: the master. Placement is deliberate — opt into the scheduler with "auto".
+    // Default: the master. Placement is deliberate — opt into the scheduler with "auto".
     Ok(LOCAL_NODE.to_string())
 }
 

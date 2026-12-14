@@ -60,8 +60,9 @@ async fn resolve_custom_routes(
         placeholders
     );
 
-    let mut builder =
-        sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>, String, i64, i64)>(&query);
+    let mut builder = sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>, String, i64, i64)>(
+        sqlx::AssertSqlSafe(query),
+    );
     for pid in project_ids {
         builder = builder.bind(pid);
     }
@@ -116,7 +117,7 @@ pub async fn resolve_routes(projects: &[Project], db: &SqlitePool, domain: &str)
 
         let (upstream_name, internal_port, container_upstream) = match public_svc {
             Some(svc) => {
-                let port = svc.port.unwrap_or(project.internal_port.unwrap_or(0)) as u16;
+                let port = u16::try_from(svc.port.unwrap_or(project.internal_port.unwrap_or(0))).unwrap_or(0);
                 let cname = container_name(&project.id, &svc.service_name, None);
                 // container_upstream is the direct Docker-network address; set for ALL
                 // projects (the container name is deterministic). The master still dials

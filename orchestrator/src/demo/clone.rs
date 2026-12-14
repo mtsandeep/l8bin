@@ -11,6 +11,7 @@ use crate::AppState;
 use crate::copy_engine;
 use crate::demo::{self, baseline::Baseline};
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::ApiError;
 use litebin_common::types::{Project, ProjectStatus};
 
 /// Options for spawning a demo instance.
@@ -113,7 +114,7 @@ async fn run_clone(state: &AppState, job: &CloneJob) -> anyhow::Result<()> {
         logs(state, new_id, "starting");
         match start_with_name_conflict_retry(state, new_id).await {
             Ok(_) => logs(state, new_id, "started"),
-            Err((code, message)) => anyhow::bail!("start failed ({code}): {message}"),
+            Err(e) => anyhow::bail!("start failed ({}): {}", e.status(), e.message()),
         }
     }
 
@@ -144,10 +145,7 @@ async fn fail_instance(state: &AppState, project_id: &str) {
 
 /// The id allocator only checks the DB; a container from a torn-down instance
 /// can still hold the name. On a 409, clear stale containers and retry once.
-async fn start_with_name_conflict_retry(
-    state: &AppState,
-    new_id: &str,
-) -> Result<(), (axum::http::StatusCode, String)> {
+async fn start_with_name_conflict_retry(state: &AppState, new_id: &str) -> Result<(), ApiError> {
     match crate::routes::manage::handlers::start_project(
         axum::extract::State(state.clone()),
         axum::extract::Path(new_id.to_string()),
@@ -155,7 +153,7 @@ async fn start_with_name_conflict_retry(
     .await
     {
         Ok(_) => Ok(()),
-        Err((_code, message)) if message.contains("already in use") => {
+        Err(e) if e.message().contains("already in use") => {
             tracing::warn!(project = %new_id, "demo clone: name held by a stale container, clearing and retrying");
             // This instance's own containers only — never a sibling like `demo-10` for `demo-1`.
             for cid in state.docker.list_project_workload_containers(new_id).await.unwrap_or_default() {

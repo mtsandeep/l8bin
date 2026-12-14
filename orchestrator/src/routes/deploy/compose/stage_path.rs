@@ -1,9 +1,10 @@
-use axum::{Json, http::StatusCode, response::IntoResponse};
+use axum::Json;
 use serde_json::json;
 
 use crate::AppState;
 use crate::nodes;
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::{ApiError, error_message};
 use litebin_common::types::ProjectStatus;
 
 use super::form::ComposeForm;
@@ -17,7 +18,7 @@ pub(super) async fn stage_only_path(
     form: &ComposeForm,
     v: &ValidatedCompose,
     p: &PersistedCompose,
-) -> axum::response::Response {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let project_id = &form.project_id;
     let target_node_id = &p.target_node_id;
 
@@ -36,11 +37,7 @@ pub(super) async fn stage_only_path(
                 {
                     tracing::warn!(project_id = %project_id, error = %e, "compose stage: failed to transition to Error");
                 }
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error": format!("node client unavailable: {e}")})),
-                )
-                    .into_response();
+                return Err(ApiError::service_unavailable(format!("node client unavailable: {e}")));
             }
         };
 
@@ -75,7 +72,7 @@ pub(super) async fn stage_only_path(
                 {
                     tracing::warn!(project_id = %project_id, error = %e, "compose stage: failed to transition to Error");
                 }
-                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e.to_string()}))).into_response();
+                return Err(ApiError::service_unavailable(e.to_string()));
             }
         };
         if let Err(e) = agent.batch_run(&payload).await {
@@ -92,11 +89,7 @@ pub(super) async fn stage_only_path(
                 {
                     tracing::warn!(project_id = %project_id, error = %transition_error, "compose stage: failed to transition to Error");
                 }
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error": format!("remote stage failed: {body}")})),
-                )
-                    .into_response();
+                return Err(ApiError::service_unavailable(format!("remote stage failed: {}", error_message(body))));
             }
             tracing::error!(error = %e, "remote compose stage request failed");
             if let Err(transition_error) =
@@ -105,8 +98,7 @@ pub(super) async fn stage_only_path(
             {
                 tracing::warn!(project_id = %project_id, error = %transition_error, "compose stage: failed to transition to Error");
             }
-            let (status_code, message) = e.into_response_parts();
-            return (status_code, Json(json!({"error": message}))).into_response();
+            return Err(e.into());
         }
     }
 
@@ -115,11 +107,7 @@ pub(super) async fn stage_only_path(
             .await
     {
         tracing::error!(project_id = %project_id, error = %e, "compose stage: failed to mark project unconfigured");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "failed to persist staged deployment status"})),
-        )
-            .into_response();
+        return Err(ApiError::internal("failed to persist staged deployment status"));
     }
 
     tracing::info!(
@@ -146,18 +134,14 @@ pub(super) async fn stage_only_path(
         "Deployment staged. Grant the required capabilities (Settings → Capabilities), configure runtime secrets, then start the project.".to_string()
     };
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "unconfigured",
-            "project_id": project_id,
-            "node_id": target_node_id,
-            "url": if v.is_background { serde_json::Value::Null } else { json!(crate::routes::deploy::resolved_project_url(project_id, p.project.custom_domain.as_deref(), &state.platform.domain())) },
-            "custom_domain": p.project.custom_domain,
-            "deferred_capabilities": deferred_ids,
-            "warnings": warnings,
-            "message": message,
-        })),
-    )
-        .into_response()
+    Ok(Json(json!({
+        "status": "unconfigured",
+        "project_id": project_id,
+        "node_id": target_node_id,
+        "url": if v.is_background { serde_json::Value::Null } else { json!(crate::routes::deploy::resolved_project_url(project_id, p.project.custom_domain.as_deref(), &state.platform.domain())) },
+        "custom_domain": p.project.custom_domain,
+        "deferred_capabilities": deferred_ids,
+        "warnings": warnings,
+        "message": message,
+    })))
 }

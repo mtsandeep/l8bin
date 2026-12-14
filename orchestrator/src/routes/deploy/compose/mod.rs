@@ -11,9 +11,10 @@ use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use axum_login::AuthSession;
+use litebin_common::error::ApiError;
 use serde_json::json;
 
 use crate::AppState;
@@ -43,7 +44,7 @@ pub async fn deploy_compose(
     State(state): State<AppState>,
     headers: HeaderMap,
     mut multipart: Multipart,
-) -> impl IntoResponse {
+) -> Result<Response, ApiError> {
     // Parse multipart fields
     let mut project_id = None;
     let mut name = None;
@@ -137,49 +138,35 @@ pub async fn deploy_compose(
 
     let project_id = match project_id {
         Some(id) if !id.is_empty() => id,
-        _ => return (StatusCode::BAD_REQUEST, Json(json!({"error": "project_id is required"}))).into_response(),
+        _ => return Err(ApiError::bad_request("project_id is required")),
     };
 
     let compose_bytes = match compose_content {
         Some(b) if !b.is_empty() => b,
-        _ => return (StatusCode::BAD_REQUEST, Json(json!({"error": "compose file is required"}))).into_response(),
+        _ => return Err(ApiError::bad_request("compose file is required")),
     };
 
-    let compose_yaml = match String::from_utf8(compose_bytes.to_vec()) {
-        Ok(s) => s,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("compose file is not valid UTF-8: {e}")})))
-                .into_response();
-        }
-    };
+    let compose_yaml = String::from_utf8(compose_bytes.to_vec())
+        .map_err(|e| ApiError::bad_request(format!("compose file is not valid UTF-8: {e}")))?;
 
     // Authenticate
-    let user_id = match auth_session.user {
+    let user_id = match auth_session.user().await {
         Some(u) => u.id.clone(),
         None => match crate::auth::extract_deploy_token(&state, &headers, &project_id).await {
             Some(uid) => uid,
             None => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "Authentication required. Use session login or provide a deploy token."})),
-                )
-                    .into_response();
+                return Err(ApiError::unauthorized(
+                    "Authentication required. Use session login or provide a deploy token.",
+                ));
             }
         },
     };
 
     let env = match env_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
-            let map: std::collections::BTreeMap<String, String> = match serde_json::from_str(raw) {
-                Ok(m) => m,
-                Err(e) => {
-                    return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("invalid env JSON: {e}")})))
-                        .into_response();
-                }
-            };
-            if let Err((code, msg)) = crate::routes::env::validate_env_map(&map) {
-                return (code, Json(json!({"error": msg}))).into_response();
-            }
+            let map: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(raw).map_err(|e| ApiError::bad_request(format!("invalid env JSON: {e}")))?;
+            crate::routes::env::validate_env_map(&map)?;
             Some(map)
         }
         None => None,
@@ -209,19 +196,17 @@ pub async fn deploy_compose(
 
     let v = match validate_compose_request(&state, &form).await {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(validate::ValidationRejection::Error(e)) => return Err(e),
+        Err(validate::ValidationRejection::Detailed(resp)) => return Ok(resp),
     };
 
     let now = chrono::Utc::now().timestamp();
 
-    let p = match persist_compose_deploy(&state, &user_id, &form, &v, now).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+    let p = persist_compose_deploy(&state, &user_id, &form, &v, now).await?;
 
     // First-deploy staging: prepare compose + runtime .env, do not start containers.
     if v.stage_only {
-        return stage_only_path(&state, &form, &v, &p).await;
+        return stage_only_path(&state, &form, &v, &p).await.map(IntoResponse::into_response);
     }
 
     // Local vs remote deploy path
@@ -278,7 +263,7 @@ pub async fn deploy_compose(
             .push(format!("Host port bindings removed (container-only): {}.", strip_summary(&v.stripped_ports)));
     }
 
-    (
+    Ok((
         StatusCode::OK,
         Json(json!({
             "status": "deploying",
@@ -289,5 +274,5 @@ pub async fn deploy_compose(
             "warnings": sock_warnings,
         })),
     )
-        .into_response()
+        .into_response())
 }

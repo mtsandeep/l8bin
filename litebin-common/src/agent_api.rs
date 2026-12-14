@@ -60,12 +60,6 @@ pub fn default_false() -> bool {
     false
 }
 
-/// Uniform error body returned by agent endpoints on failure.
-#[derive(Serialize, Deserialize)]
-pub struct ErrorResponse {
-    pub error: String,
-}
-
 // ── Single-container lifecycle (/containers/run|recreate|start|…) ─────────────
 
 #[derive(Serialize, Deserialize)]
@@ -601,12 +595,10 @@ mod tests {
     }
 
     #[test]
-    fn error_and_batch_error_bodies_round_trip() {
-        let e: ErrorResponse = serde_json::from_str(r#"{"error":"boom"}"#).unwrap();
-        assert_eq!(e.error, "boom");
-
+    fn batch_error_body_round_trips() {
         let v: BatchRunErrorResponse =
             serde_json::from_str(r#"{"error":"failed","affected_services":["db"]}"#).unwrap();
+        assert_eq!(v.error, "failed");
         assert_eq!(v.affected_services, vec!["db".to_string()]);
 
         let omitted =

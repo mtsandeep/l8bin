@@ -243,7 +243,7 @@ async fn project_dir_sent_to_an_agent_is_kept_on_the_orchestrator() {
 #[tokio::test]
 async fn remote_start_takes_a_missing_compose_file_from_the_node() {
     let (state, db) = build_test_state(test_config()).await;
-    let server = TestServer::new(build_router(state.clone())).unwrap();
+    let server = TestServer::new(build_router(state.clone()));
     let requests: Requests = Arc::default();
     let node = register_agent(&state, &db, spawn_stand_in_agent(requests.clone()).await).await;
     let id = format!("remote-start-{}", uuid::Uuid::new_v4().simple());
@@ -280,7 +280,7 @@ async fn remote_start_takes_a_missing_compose_file_from_the_node() {
 #[tokio::test]
 async fn stopped_compose_project_on_a_node_wakes_as_its_stack() {
     let (state, db) = build_test_state(test_config()).await;
-    let server = TestServer::new(build_router(state.clone())).unwrap();
+    let server = TestServer::new(build_router(state.clone()));
     let requests: Requests = Arc::default();
     let node = register_agent(&state, &db, spawn_stand_in_agent(requests.clone()).await).await;
     let id = format!("remote-wake-{}", uuid::Uuid::new_v4().simple());

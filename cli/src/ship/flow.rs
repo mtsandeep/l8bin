@@ -132,9 +132,7 @@ pub async fn run(
     choices.push("Existing project".to_string());
     let selection = Select::new().with_prompt("Deploy to").items(&choices).default(0).interact()?;
 
-    if selection == stored_idx.unwrap_or(usize::MAX) {
-        let project = &projects
-            [projects.iter().position(|p| stored.as_deref() == Some(p.id.as_str())).expect("offered only when found")];
+    if let Some(project) = stored_idx.filter(|idx| *idx == selection).and_then(|idx| projects.get(idx)) {
         choose_action(&client, &server, project_dir, port_override, compose_file, &env_source, project, Access::Full)
             .await
     } else if selection == new_idx {
@@ -475,7 +473,7 @@ async fn run_project_action(
 
 fn select_background_project() -> Result<bool> {
     let choices = ["Web app / HTTP API — expose a managed URL", "Background project — no managed URL; stays running"];
-    let selection = Select::new().with_prompt("Project type").items(&choices).default(0).interact()?;
+    let selection = Select::new().with_prompt("Project type").items(choices).default(0).interact()?;
     Ok(selection == 1)
 }
 
@@ -694,7 +692,7 @@ pub(super) fn resolve_upload_mode(
         && n.public_ip.as_deref().filter(|s| !s.is_empty()).is_some()
     {
         let items = ["Direct to agent (recommended)", "Relay via master"];
-        let idx = Select::new().with_prompt("Upload path").items(&items).default(0).interact().unwrap_or(0);
+        let idx = Select::new().with_prompt("Upload path").items(items).default(0).interact().unwrap_or(0);
         return if idx == 0 { UploadMode::Direct } else { UploadMode::Relay };
     }
     UploadMode::Auto

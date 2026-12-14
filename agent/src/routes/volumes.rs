@@ -6,11 +6,12 @@ use axum::{
     body::Body,
     extract::{Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use litebin_common::agent_api::{ErrorResponse, TransferRequest};
+use litebin_common::agent_api::TransferRequest;
 use litebin_common::docker::TransferKind;
+use litebin_common::error::ApiError;
 
 use crate::AgentState;
 
@@ -27,24 +28,27 @@ fn resolve_mount(state: &AgentState, name: &str) -> String {
 }
 
 /// POST /volumes/export?kind=&name=
-pub async fn export_volume(State(state): State<AgentState>, Query(req): Query<TransferRequest>) -> impl IntoResponse {
+pub async fn export_volume(
+    State(state): State<AgentState>,
+    Query(req): Query<TransferRequest>,
+) -> Result<Response, ApiError> {
     let Some(kind) = TransferKind::parse(&req.kind, &req.name) else {
-        return error_response(StatusCode::BAD_REQUEST, format!("unknown transfer kind '{}'", req.kind));
+        return Err(ApiError::bad_request(format!("unknown transfer kind '{}'", req.kind)));
     };
     if matches!(kind, TransferKind::Image(_)) {
-        return error_response(StatusCode::BAD_REQUEST, "image transfers use /images/export".to_string());
+        return Err(ApiError::bad_request("image transfers use /images/export"));
     }
     let kind = match kind {
         TransferKind::Volume(v) => TransferKind::Volume(resolve_mount(&state, &v)),
         other => other,
     };
-    match state.docker.transfer_export(&kind, state.docker.projects_host_dir()).await {
-        Ok(stream) => {
-            let body = Body::from_stream(stream);
-            (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/x-tar")], body).into_response()
-        }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("export failed: {e}")),
-    }
+    let stream = state
+        .docker
+        .transfer_export(&kind, state.docker.projects_host_dir())
+        .await
+        .map_err(|e| ApiError::internal(format!("export failed: {e}")))?;
+    let body = Body::from_stream(stream);
+    Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/x-tar")], body).into_response())
 }
 
 /// POST /volumes/import?kind=&name=  (body: tar stream)
@@ -52,38 +56,39 @@ pub async fn import_volume(
     State(state): State<AgentState>,
     Query(req): Query<TransferRequest>,
     body: Body,
-) -> impl IntoResponse {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let Some(kind) = TransferKind::parse(&req.kind, &req.name) else {
-        return error_response(StatusCode::BAD_REQUEST, format!("unknown transfer kind '{}'", req.kind));
+        return Err(ApiError::bad_request(format!("unknown transfer kind '{}'", req.kind)));
     };
     if matches!(kind, TransferKind::Image(_)) {
-        return error_response(StatusCode::BAD_REQUEST, "image transfers use /images/load".to_string());
+        return Err(ApiError::bad_request("image transfers use /images/load"));
     }
     let kind = match kind {
         TransferKind::Volume(v) => TransferKind::Volume(resolve_mount(&state, &v)),
         other => other,
     };
     let tar = body.into_data_stream().map(strip_body_error);
-    match state.docker.transfer_import(&kind, state.docker.projects_host_dir(), tar).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"imported": req.name}))).into_response(),
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("import failed: {e}")),
-    }
+    state
+        .docker
+        .transfer_import(&kind, state.docker.projects_host_dir(), tar)
+        .await
+        .map_err(|e| ApiError::internal(format!("import failed: {e}")))?;
+    Ok(Json(serde_json::json!({"imported": req.name})))
 }
 
 /// POST /images/export?name=  (docker-save tar stream)
-pub async fn export_image(State(state): State<AgentState>, Query(req): Query<TransferRequest>) -> impl IntoResponse {
+pub async fn export_image(
+    State(state): State<AgentState>,
+    Query(req): Query<TransferRequest>,
+) -> Result<Response, ApiError> {
     let kind = TransferKind::Image(req.name.clone());
-    match state.docker.transfer_export(&kind, state.docker.projects_host_dir()).await {
-        Ok(stream) => {
-            let body = Body::from_stream(stream);
-            (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/x-tar")], body).into_response()
-        }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("export failed: {e}")),
-    }
-}
-
-fn error_response(status: StatusCode, message: String) -> axum::response::Response {
-    (status, Json(ErrorResponse { error: message })).into_response()
+    let stream = state
+        .docker
+        .transfer_export(&kind, state.docker.projects_host_dir())
+        .await
+        .map_err(|e| ApiError::internal(format!("export failed: {e}")))?;
+    let body = Body::from_stream(stream);
+    Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/x-tar")], body).into_response())
 }
 
 /// GET /containers/anonymous-volumes?container_id={id}
@@ -95,44 +100,41 @@ pub struct AnonymousVolumesQuery {
 pub async fn anonymous_volumes(
     State(state): State<AgentState>,
     Query(q): Query<AnonymousVolumesQuery>,
-) -> impl IntoResponse {
-    match state.docker.anonymous_volume_names(&q.container_id).await {
-        Ok(volumes) => (StatusCode::OK, Json(serde_json::json!({ "volumes": volumes }))).into_response(),
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("inspect failed: {e}")),
-    }
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let volumes = state
+        .docker
+        .anonymous_volume_names(&q.container_id)
+        .await
+        .map_err(|e| ApiError::internal(format!("inspect failed: {e}")))?;
+    Ok(Json(serde_json::json!({ "volumes": volumes })))
 }
 
 /// POST /volumes/remove — delete one named Docker volume (already gone is a success).
 pub async fn remove_volume(
     State(state): State<AgentState>,
     Json(req): Json<litebin_common::agent_api::RemoveVolumeRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<serde_json::Value>, ApiError> {
     use litebin_common::types::VolumeKind;
     if litebin_common::types::classify_volume(&req.volume) != VolumeKind::DockerVolume {
-        return error_response(StatusCode::BAD_REQUEST, "not a named volume".to_string());
+        return Err(ApiError::bad_request("not a named volume"));
     }
-    match state.docker.remove_volume(&req.volume).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "removed": req.volume }))).into_response(),
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("remove failed: {e}")),
-    }
+    state.docker.remove_volume(&req.volume).await.map_err(|e| ApiError::internal(format!("remove failed: {e}")))?;
+    Ok(Json(serde_json::json!({ "removed": req.volume })))
 }
 
 /// GET /volumes/usage?name={volume|projects/…}
 pub async fn volume_usage(
     State(state): State<AgentState>,
     Query(req): Query<litebin_common::agent_api::TransferRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if req.name.starts_with('/') || req.name.split('/').any(|c| c == "..") {
-        return error_response(StatusCode::BAD_REQUEST, "invalid path".to_string());
+        return Err(ApiError::bad_request("invalid path"));
     }
     let mount = resolve_mount(&state, &req.name);
-    match state.docker.volume_usage_bytes(&mount).await {
-        Ok(bytes) => {
-            state.volume_usage_cache.insert(req.name, (bytes, std::time::Instant::now()));
-            (StatusCode::OK, Json(serde_json::json!({ "bytes": bytes }))).into_response()
-        }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("usage failed: {e}")),
-    }
+    let bytes =
+        state.docker.volume_usage_bytes(&mount).await.map_err(|e| ApiError::internal(format!("usage failed: {e}")))?;
+    state.volume_usage_cache.insert(req.name, (bytes, std::time::Instant::now()));
+    Ok(Json(serde_json::json!({ "bytes": bytes })))
 }
 
 /// POST /volumes/batch-usage — return cached `du` sizes immediately and refresh stale/missing in background.

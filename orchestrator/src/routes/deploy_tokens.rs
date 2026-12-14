@@ -2,7 +2,6 @@ use axum::{
     Json,
     extract::{Query, State},
     http::StatusCode,
-    response::IntoResponse,
 };
 use axum_login::AuthSession;
 use serde::{Deserialize, Serialize};
@@ -11,6 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::db::models::{DeployToken, DeployTokenResponse};
+use litebin_common::error::ApiError;
 use litebin_common::types::TokenScope;
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -51,33 +51,26 @@ pub async fn create_token(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Json(payload): Json<CreateTokenRequest>,
-) -> impl IntoResponse {
-    let user_id = match auth_session.user {
+) -> Result<(StatusCode, Json<CreateTokenResponse>), ApiError> {
+    let user_id = match auth_session.user().await {
         Some(u) => u.id,
-        None => {
-            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-                .into_response();
-        }
+        None => return Err(ApiError::unauthorized("Authentication required")),
     };
 
     // If project-scoped, verify project belongs to user
     if let Some(ref pid) = payload.project_id {
-        let project: Option<(String,)> = match sqlx::query_as("SELECT id FROM projects WHERE id = ? AND user_id = ?")
+        let project: Option<(String,)> = sqlx::query_as("SELECT id FROM projects WHERE id = ? AND user_id = ?")
             .bind(pid)
             .bind(&user_id)
             .fetch_optional(&state.db)
             .await
-        {
-            Ok(p) => p,
-            Err(e) => {
+            .map_err(|e| {
                 tracing::error!(error = %e, project_id = %pid, "failed to look up project for deploy token");
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"})))
-                    .into_response();
-            }
-        };
+                ApiError::from(e)
+            })?;
 
         if project.is_none() {
-            return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Project not found"}))).into_response();
+            return Err(ApiError::not_found("Project not found"));
         }
     }
 
@@ -92,7 +85,7 @@ pub async fn create_token(
     let token_id = uuid::Uuid::new_v4().to_string();
     let scope = payload.scope.unwrap_or_default();
 
-    if let Err(e) = sqlx::query(
+    sqlx::query(
         "INSERT INTO deploy_tokens (id, user_id, project_id, token_hash, name, created_at, expires_at, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&token_id)
@@ -105,14 +98,10 @@ pub async fn create_token(
     .bind(scope)
     .execute(&state.db)
     .await
-    {
+    .map_err(|e| {
         tracing::error!(error = %e, "failed to create deploy token");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("failed to create token: {e}")})),
-        )
-            .into_response();
-    }
+        ApiError::internal(format!("failed to create token: {e}"))
+    })?;
 
     let token_info = DeployTokenResponse {
         id: token_id,
@@ -124,7 +113,7 @@ pub async fn create_token(
         created_at: now,
     };
 
-    (StatusCode::CREATED, Json(CreateTokenResponse { token, token_info })).into_response()
+    Ok((StatusCode::CREATED, Json(CreateTokenResponse { token, token_info })))
 }
 
 #[utoipa::path(
@@ -145,13 +134,10 @@ pub async fn list_tokens(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Query(params): Query<ListTokensQuery>,
-) -> impl IntoResponse {
-    let user_id = match auth_session.user {
+) -> Result<Json<Vec<DeployTokenResponse>>, ApiError> {
+    let user_id = match auth_session.user().await {
         Some(u) => u.id,
-        None => {
-            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-                .into_response();
-        }
+        None => return Err(ApiError::unauthorized("Authentication required")),
     };
 
     let tokens: Vec<DeployToken> = if let Some(ref pid) = params.project_id {
@@ -174,7 +160,7 @@ pub async fn list_tokens(
     };
 
     let response: Vec<DeployTokenResponse> = tokens.into_iter().map(Into::into).collect();
-    Json(response).into_response()
+    Ok(Json(response))
 }
 
 #[utoipa::path(
@@ -197,32 +183,25 @@ pub async fn revoke_token(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     axum::extract::Path(token_id): axum::extract::Path<String>,
-) -> impl IntoResponse {
-    let user_id = match auth_session.user {
+) -> Result<StatusCode, ApiError> {
+    let user_id = match auth_session.user().await {
         Some(u) => u.id,
-        None => {
-            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-                .into_response();
-        }
+        None => return Err(ApiError::unauthorized("Authentication required")),
     };
 
-    let result = match sqlx::query("DELETE FROM deploy_tokens WHERE id = ? AND user_id = ?")
+    let result = sqlx::query("DELETE FROM deploy_tokens WHERE id = ? AND user_id = ?")
         .bind(&token_id)
         .bind(&user_id)
         .execute(&state.db)
         .await
-    {
-        Ok(r) => r,
-        Err(e) => {
+        .map_err(|e| {
             tracing::warn!(token_id = %token_id, error = %e, "failed to revoke deploy token");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"})))
-                .into_response();
-        }
-    };
+            ApiError::from(e)
+        })?;
 
     if result.rows_affected() == 0 {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Token not found"}))).into_response();
+        return Err(ApiError::not_found("Token not found"));
     }
 
-    (StatusCode::NO_CONTENT, "").into_response()
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -183,8 +183,8 @@ impl MasterProxyRouter {
             // otherwise fall back to host upstream.
             let dial = if p.gatekeeper { &p.upstream } else { p.container_upstream.as_deref().unwrap_or(&p.upstream) };
 
-            // 0. Custom routes: path-based and subdomain-based (sorted by priority within
-            //    this project). Must come BEFORE the catch-all host route.
+            // Custom routes come first: path-based and subdomain-based (sorted by
+            // priority within this project). They must precede the catch-all host route.
             let mut sorted_custom: Vec<_> = p.custom_routes.iter().collect();
             sorted_custom.sort_by_key(|cr| cr.priority);
             for cr in &sorted_custom {
@@ -231,7 +231,7 @@ impl MasterProxyRouter {
                 }
             }
 
-            // 1. Subdomain route: {project_id}.{domain} → upstream
+            // Subdomain route: {project_id}.{domain} → upstream
             let fallback = wake_fallback_handle(orchestrator_upstream);
             let mut handle = json!({
                 "handler": "reverse_proxy",
@@ -259,7 +259,7 @@ impl MasterProxyRouter {
                 "handle": [handle]
             }));
 
-            // 2. Custom domain route + www redirect
+            // Custom domain route + www redirect
             if let Some(cd) = &p.custom_domain {
                 if let Some(ref rewrite) = p.host_rewrite {
                     // Sleeping custom domain: proxy to orchestrator waker with Host rewrite

@@ -172,7 +172,7 @@ pub(super) async fn import_single_group(
         }
     } else {
         // Remote agent
-        let node = get_node_from_db(&state.db, &group.node_id).await.map_err(|(_, msg)| msg)?;
+        let node = get_node_from_db(&state.db, &group.node_id).await.map_err(|e| e.message().to_string())?;
         let client = nodes::client::get_node_client(&state.node_clients, &group.node_id)
             .map_err(|e| format!("no client for node {}: {e}", group.node_id))?;
         let agent = nodes::client::AgentClient::new(client, &node, &state.config);

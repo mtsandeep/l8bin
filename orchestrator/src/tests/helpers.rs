@@ -32,6 +32,30 @@ pub async fn test_server() -> TestServer {
     test_server_with_db_config(test_config()).await.0
 }
 
+/// Register `username` (the first account becomes the admin) and log in, so the
+/// server keeps a session cookie.
+pub async fn login(server: &TestServer, username: &str) {
+    server
+        .post("/auth/register")
+        .json(&serde_json::json!({"username": username, "password": "pass", "setup_code": TEST_SETUP_CODE}))
+        .await;
+    server.post("/auth/login").json(&serde_json::json!({"username": username, "password": "pass"})).await;
+}
+
+/// test_server() with a session for `username`.
+pub async fn logged_in_server_with(username: &str) -> TestServer {
+    let server = test_server().await;
+    login(&server, username).await;
+    server
+}
+
+/// test_server_with_db() with a session for `username`.
+pub async fn logged_in_server_with_db(username: &str) -> (TestServer, SqlitePool) {
+    let (server, db) = test_server_with_db().await;
+    login(&server, username).await;
+    (server, db)
+}
+
 /// test_server_with_db() with a caller-supplied Config
 /// (e.g. dashboard_upstream pointed at a local stub server).
 pub(crate) async fn test_server_with_db_config(config: Config) -> (TestServer, SqlitePool) {
@@ -39,7 +63,7 @@ pub(crate) async fn test_server_with_db_config(config: Config) -> (TestServer, S
     let app = build_router(state);
 
     let config = TestServerConfig { save_cookies: true, ..TestServerConfig::new() };
-    let server = TestServer::new_with_config(app, config).unwrap();
+    let server = TestServer::new_with_config(app, config);
     (server, db)
 }
 
@@ -173,6 +197,7 @@ pub fn build_router(state: AppState) -> Router {
     // Manage routes (session OR deploy token with scope >= manage)
     let manage_routes = Router::new()
         .route("/projects/{id}/settings", patch(routes::settings::update_project_settings))
+        .route("/projects/{id}/services/{name}/settings", patch(routes::settings::update_service_settings))
         .route("/projects/{id}/routes", post(routes::projects::create_route))
         .route("/projects/{id}/env", axum::routing::put(routes::env::update_project_env))
         .route("/projects/{id}/stop", post(routes::manage::handlers::stop_project))
@@ -222,6 +247,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/deploy-tokens/{id}", delete(routes::deploy_tokens::revoke_token))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_auth_or_401));
 
+    // Registry management (session auth)
+    let registry_routes = Router::new()
+        .route("/registries", get(routes::registries::list_registries))
+        .route("/registries", post(routes::registries::create_registry))
+        .route("/registries/{id}", put(routes::registries::update_registry))
+        .route("/registries/{id}", delete(routes::registries::delete_registry))
+        .route("/registries/{id}/test", post(routes::registries::test_registry))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_auth_or_401));
+
     let api = Router::new()
         .merge(auth_public)
         .merge(auth_protected)
@@ -230,6 +264,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(admin_routes)
         .merge(deploy_routes)
         .merge(token_routes)
+        .merge(registry_routes)
         .route("/health", get(routes::health::health_check))
         .route("/internal/wake-report", post(routes::wake_report::wake_report));
 
@@ -249,7 +284,7 @@ async fn require_auth_or_401(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> impl IntoResponse {
-    if auth_session.user.is_none() {
+    if auth_session.user().await.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(request).await

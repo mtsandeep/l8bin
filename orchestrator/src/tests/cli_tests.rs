@@ -15,7 +15,7 @@ async fn migrated_db() -> SqlitePool {
 }
 
 async fn count(db: &SqlitePool, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(db).await.unwrap()
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}"))).fetch_one(db).await.unwrap()
 }
 
 async fn stored_code_hash(db: &SqlitePool) -> Option<String> {

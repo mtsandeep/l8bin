@@ -3,16 +3,14 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
 };
 use axum_login::AuthSession;
 use compose_bollard::{CompatibilityReport, analyze_compose_yaml_for_workload};
 use litebin_common::capabilities::{
     CapabilityInfo, ProjectCapability, ProjectCapabilityStatus, capability_catalog, parse_capability_ids,
 };
+use litebin_common::error::{ApiError, error_message};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::auth::backend::PasswordBackend;
 use crate::{AppState, capabilities};
@@ -55,46 +53,32 @@ pub async fn validate_compose(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<ValidateComposeRequest>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() {
+) -> Result<Json<ValidateComposeResponse>, ApiError> {
+    if auth_session.user().await.is_none() {
         let pid = payload.project_id.as_deref().unwrap_or("");
         if crate::auth::extract_deploy_token(&state, &headers, pid).await.is_none() {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Authentication required"}))).into_response();
+            return Err(ApiError::unauthorized("Authentication required"));
         }
     }
 
-    let (_compose, report) = match analyze_compose_yaml_for_workload(
+    let (_compose, report) = analyze_compose_yaml_for_workload(
         &payload.compose,
         if payload.is_background { None } else { payload.public_service.as_deref() },
         payload.project_id.as_deref(),
         payload.is_background,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response();
-        }
-    };
+    )
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let missing = if let Some(ref project_id) = payload.project_id {
-        match capabilities::granted_ids(&state.db, project_id).await {
-            Ok(granted) => capabilities::missing_capabilities(&report.required_capabilities, &granted),
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": format!("failed to read grants: {e}")})),
-                )
-                    .into_response();
-            }
-        }
+        let granted = capabilities::granted_ids(&state.db, project_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to read grants: {e}")))?;
+        capabilities::missing_capabilities(&report.required_capabilities, &granted)
     } else {
         report.required_capabilities.clone()
     };
 
-    (
-        StatusCode::OK,
-        Json(ValidateComposeResponse { report, missing_capabilities: missing, catalog: capability_catalog() }),
-    )
-        .into_response()
+    Ok(Json(ValidateComposeResponse { report, missing_capabilities: missing, catalog: capability_catalog() }))
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -113,7 +97,7 @@ pub struct GrantCapabilitiesRequest {
 pub async fn list_project_capabilities(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Vec<ProjectCapabilityStatus>>, (StatusCode, String)> {
+) -> Result<Json<Vec<ProjectCapabilityStatus>>, ApiError> {
     ensure_project(&state, &id).await?;
     let list = capabilities::status_list_for_project(&state.db, &id).await.map_err(capabilities::db_err)?;
     Ok(Json(list))
@@ -133,9 +117,9 @@ pub async fn grant_project_capabilities(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(payload): Json<GrantCapabilitiesRequest>,
-) -> Result<Json<Vec<ProjectCapabilityStatus>>, (StatusCode, String)> {
+) -> Result<Json<Vec<ProjectCapabilityStatus>>, ApiError> {
     ensure_project(&state, &id).await?;
-    let caps = parse_capability_ids(&payload.capabilities).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let caps = parse_capability_ids(&payload.capabilities).map_err(ApiError::bad_request)?;
     if caps.contains(&ProjectCapability::HostNetwork) {
         let is_background: bool = sqlx::query_scalar("SELECT is_background FROM projects WHERE id = ?")
             .bind(&id)
@@ -143,10 +127,10 @@ pub async fn grant_project_capabilities(
             .await
             .map_err(capabilities::db_err)?;
         if !is_background {
-            return Err((StatusCode::BAD_REQUEST, "host networking is restricted to background projects".into()));
+            return Err(ApiError::bad_request("host networking is restricted to background projects"));
         }
     }
-    let granted_by = auth_session.user.map(|u| u.id);
+    let granted_by = auth_session.user().await.map(|u| u.id);
     capabilities::grant_many(&state.db, &id, &caps, granted_by.as_deref()).await.map_err(capabilities::db_err)?;
     // Any capability change affects pushed agent meta — always refresh it.
     let node_id: Option<String> = sqlx::query_scalar("SELECT node_id FROM projects WHERE id = ?")
@@ -176,10 +160,10 @@ pub async fn grant_project_capabilities(
 pub async fn revoke_project_capability(
     State(state): State<AppState>,
     Path((id, capability)): Path<(String, String)>,
-) -> Result<Json<Vec<ProjectCapabilityStatus>>, (StatusCode, String)> {
+) -> Result<Json<Vec<ProjectCapabilityStatus>>, ApiError> {
     ensure_project(&state, &id).await?;
     let cap = ProjectCapability::parse(&capability)
-        .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("unknown capability '{capability}'")))?;
+        .ok_or_else(|| ApiError::bad_request(format!("unknown capability '{capability}'")))?;
     if cap == ProjectCapability::HostNetwork {
         let node_id: Option<String> = sqlx::query_scalar("SELECT node_id FROM projects WHERE id = ?")
             .bind(&id)
@@ -199,25 +183,24 @@ pub async fn revoke_project_capability(
                     && litebin_common::docker::DockerErrorKind::from_anyhow(&error)
                         != litebin_common::docker::DockerErrorKind::NotFound
                 {
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("failed to stop host-network workload before revocation: {error}"),
-                    ));
+                    return Err(ApiError::internal(format!(
+                        "failed to stop host-network workload before revocation: {error}"
+                    )));
                 }
             }
         } else if let Some(node_id) = node_id.as_deref() {
             let agent = crate::nodes::client::AgentClient::resolve(&state, node_id)
                 .await
-                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("{e:?}")))?;
+                .map_err(|e| ApiError::service_unavailable(format!("{e:?}")))?;
             for container_id in &container_ids {
                 if let Err(e) =
                     agent.stop(&litebin_common::agent_api::StopRequest { container_id: container_id.clone() }).await
                 {
                     return Err(match e {
                         crate::nodes::client::AgentClientError::Status { .. } => {
-                            (StatusCode::BAD_GATEWAY, "failed to stop host-network workload before revocation".into())
+                            ApiError::bad_gateway("failed to stop host-network workload before revocation")
                         }
-                        e => (StatusCode::SERVICE_UNAVAILABLE, format!("failed to stop host-network workload: {e}")),
+                        e => ApiError::service_unavailable(format!("failed to stop host-network workload: {e}")),
                     });
                 }
             }
@@ -243,20 +226,25 @@ pub async fn revoke_project_capability(
             .map_err(capabilities::db_err)?;
         let proxy_name = litebin_common::types::container_name(&id, litebin_common::types::DOCKER_PROXY_SERVICE, None);
         if node_id.as_deref().unwrap_or("local") == "local" {
-            state.docker.remove_by_service_name(&id, litebin_common::types::DOCKER_PROXY_SERVICE, None).await.map_err(
-                |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to remove Docker observation proxy: {e}")),
-            )?;
+            state
+                .docker
+                .remove_by_service_name(&id, litebin_common::types::DOCKER_PROXY_SERVICE, None)
+                .await
+                .map_err(|e| ApiError::internal(format!("failed to remove Docker observation proxy: {e}")))?;
         } else {
-            let node_id = node_id.as_deref().unwrap();
+            let Some(node_id) = node_id.as_deref() else {
+                return Err(ApiError::bad_request("project has no node"));
+            };
             let agent = crate::nodes::client::AgentClient::resolve(&state, node_id)
                 .await
-                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("{e:?}")))?;
+                .map_err(|e| ApiError::service_unavailable(format!("{e:?}")))?;
             if let Err(e) = agent.remove(&litebin_common::agent_api::RemoveRequest { container_id: proxy_name }).await {
                 return Err(match e {
-                    crate::nodes::client::AgentClientError::Status { body, .. } => {
-                        (StatusCode::BAD_GATEWAY, format!("failed to remove Docker observation proxy: {body}"))
-                    }
-                    e => (StatusCode::SERVICE_UNAVAILABLE, format!("failed to contact agent: {e}")),
+                    crate::nodes::client::AgentClientError::Status { body, .. } => ApiError::bad_gateway(format!(
+                        "failed to remove Docker observation proxy: {}",
+                        error_message(&body)
+                    )),
+                    e => ApiError::service_unavailable(format!("failed to contact agent: {e}")),
                 });
             }
         }
@@ -289,35 +277,35 @@ pub async fn revoke_project_capability(
 pub async fn strip_project_host_ports(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Vec<ProjectCapabilityStatus>>, (StatusCode, String)> {
+) -> Result<Json<Vec<ProjectCapabilityStatus>>, ApiError> {
     ensure_project(&state, &id).await?;
     let current = capabilities::status_list_for_project(&state.db, &id).await.map_err(capabilities::db_err)?;
     if !current.iter().any(|s| s.info.id == "raw-ports" && s.requested_reason.is_some()) {
-        return Err((StatusCode::BAD_REQUEST, "this compose does not request raw-ports".into()));
+        return Err(ApiError::bad_request("this compose does not request raw-ports"));
     }
     let compose_path = std::path::PathBuf::from("projects").join(&id).join("compose.yaml");
     let yaml = std::fs::read_to_string(&compose_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to read compose: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("failed to read compose: {e}")))?;
     let strip = compose_bollard::strip_host_port_bindings(&yaml)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("failed to rewrite compose: {e}")))?;
+        .map_err(|e| ApiError::bad_request(format!("failed to rewrite compose: {e}")))?;
     if strip.removed.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "no host port bindings found".into()));
+        return Err(ApiError::bad_request("no host port bindings found"));
     }
     std::fs::write(&compose_path, &strip.yaml)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to write compose: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("failed to write compose: {e}")))?;
     tracing::info!(project_id = %id, removed = strip.removed.len(), "capabilities: host ports stripped from stored compose");
     let list = capabilities::status_list_for_project(&state.db, &id).await.map_err(capabilities::db_err)?;
     Ok(Json(list))
 }
 
-async fn ensure_project(state: &AppState, id: &str) -> Result<(), (StatusCode, String)> {
+async fn ensure_project(state: &AppState, id: &str) -> Result<(), ApiError> {
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM projects WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if exists.is_none() {
-        return Err((StatusCode::NOT_FOUND, "project not found".into()));
+        return Err(ApiError::not_found("project not found"));
     }
     Ok(())
 }
@@ -460,7 +448,7 @@ mod tests {
             let response =
                 revoke_project_capability(State(state.clone()), Path((project_id.clone(), "docker-observe".into())))
                     .await
-                    .map_err(|(status, error)| anyhow::anyhow!("{status}: {error}"))?;
+                    .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
             anyhow::ensure!(
                 response.0.iter().find(|entry| entry.info.id == "docker-observe").is_some_and(|entry| !entry.granted),
                 "handler response retained the grant"

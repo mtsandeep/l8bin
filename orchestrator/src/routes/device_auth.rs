@@ -7,14 +7,13 @@
 use axum::{
     Json,
     extract::{Query, State},
-    http::StatusCode,
-    response::IntoResponse,
 };
 use axum_login::AuthSession;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use litebin_common::error::ApiError;
 use litebin_common::types::TokenScope;
 
 use crate::AppState;
@@ -74,10 +73,9 @@ pub async fn start_device_flow(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<DeviceStartRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<DeviceStartResponse>, ApiError> {
     if !crate::rate_limit::allow(&headers, crate::rate_limit::Policy::DeviceStart) {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "too many pairing requests; retry in a minute"})))
-            .into_response();
+        return Err(ApiError::too_many_requests("too many pairing requests; retry in a minute"));
     }
     purge_expired(&state.db).await;
 
@@ -88,11 +86,7 @@ pub async fn start_device_flow(
             .await
             .unwrap_or(0);
     if pending > 100 {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error": "too many pending pairing requests; retry shortly"})),
-        )
-            .into_response();
+        return Err(ApiError::too_many_requests("too many pending pairing requests; retry shortly"));
     }
 
     let user_code = generate_user_code();
@@ -112,24 +106,16 @@ pub async fn start_device_flow(
     .await
     {
         tracing::error!(error = %e, "device pairing: failed to insert code");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "failed to start pairing"})),
-        )
-            .into_response();
+        return Err(ApiError::internal("failed to start pairing"));
     }
 
-    (
-        StatusCode::OK,
-        Json(DeviceStartResponse {
-            device_code: id,
-            user_code,
-            verification_url: "/connect".to_string(),
-            expires_in: CODE_TTL_SECS,
-            interval: POLL_INTERVAL_SECS,
-        }),
-    )
-        .into_response()
+    Ok(Json(DeviceStartResponse {
+        device_code: id,
+        user_code,
+        verification_url: "/connect".to_string(),
+        expires_in: CODE_TTL_SECS,
+        interval: POLL_INTERVAL_SECS,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -163,9 +149,9 @@ pub async fn lookup_device_request(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Query(q): Query<DeviceLookupQuery>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Authentication required"}))).into_response();
+) -> Result<Json<DeviceRequestInfo>, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
     }
 
     let row: Option<(Option<String>, String, i64)> = sqlx::query_as(
@@ -179,13 +165,9 @@ pub async fn lookup_device_request(
     match row {
         Some((client_name, suggested_scope, expires_at)) if expires_at > now() => {
             let scope = TokenScope::parse_or_default(&suggested_scope);
-            (
-                StatusCode::OK,
-                Json(DeviceRequestInfo { user_code: q.user_code, client_name, suggested_scope: scope, expires_at }),
-            )
-                .into_response()
+            Ok(Json(DeviceRequestInfo { user_code: q.user_code, client_name, suggested_scope: scope, expires_at }))
         }
-        _ => (StatusCode::NOT_FOUND, Json(json!({"error": "no pending request for that code"}))).into_response(),
+        _ => Err(ApiError::not_found("no pending request for that code")),
     }
 }
 
@@ -216,9 +198,9 @@ pub async fn approve_device_request(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Json(payload): Json<DeviceApproveRequest>,
-) -> impl IntoResponse {
-    let Some(user) = auth_session.user else {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Authentication required"}))).into_response();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(user) = auth_session.user().await else {
+        return Err(ApiError::unauthorized("Authentication required"));
     };
 
     // A project binding must reference a real project.
@@ -229,8 +211,7 @@ pub async fn approve_device_request(
             .await
             .unwrap_or(None);
         if exists.is_none() {
-            return (StatusCode::NOT_FOUND, Json(json!({"error": format!("project '{pid}' not found")})))
-                .into_response();
+            return Err(ApiError::not_found(format!("project '{pid}' not found")));
         }
     }
 
@@ -245,25 +226,21 @@ pub async fn approve_device_request(
     .bind(payload.user_code.trim().to_uppercase())
     .bind(now())
     .execute(&state.db)
-    .await;
+    .await
+    .map_err(ApiError::from)?;
 
-    match result {
-        Ok(r) if r.rows_affected() == 1 => {
-            tracing::info!(
-                user = %user.username,
-                code = %payload.user_code,
-                approved = payload.approve,
-                scope = %payload.scope,
-                project_id = ?payload.project_id,
-                "device pairing decision"
-            );
-            (StatusCode::OK, Json(json!({"status": status}))).into_response()
-        }
-        Ok(_) => (StatusCode::NOT_FOUND, Json(json!({"error": "no pending request for that code"}))).into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "device pairing: approve failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "database error"}))).into_response()
-        }
+    if result.rows_affected() == 1 {
+        tracing::info!(
+            user = %user.username,
+            code = %payload.user_code,
+            approved = payload.approve,
+            scope = %payload.scope,
+            project_id = ?payload.project_id,
+            "device pairing decision"
+        );
+        Ok(Json(json!({"status": status})))
+    } else {
+        Err(ApiError::not_found("no pending request for that code"))
     }
 }
 
@@ -296,10 +273,9 @@ pub async fn poll_device_token(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<DeviceTokenRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<DeviceTokenResponse>, ApiError> {
     if !crate::rate_limit::allow(&headers, crate::rate_limit::Policy::DeviceToken) {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "polling too fast; retry in a minute"})))
-            .into_response();
+        return Err(ApiError::too_many_requests("polling too fast; retry in a minute"));
     }
     purge_expired(&state.db).await;
 
@@ -311,11 +287,7 @@ pub async fn poll_device_token(
             .unwrap_or(None);
 
     let Some((status, user_id, project_id, scope, expires_at)) = row else {
-        return (
-            StatusCode::OK,
-            Json(DeviceTokenResponse { status: "expired".into(), token: None, scope: None, project_id: None }),
-        )
-            .into_response();
+        return Ok(Json(DeviceTokenResponse { status: "expired".into(), token: None, scope: None, project_id: None }));
     };
 
     let response = match status.as_str() {
@@ -341,16 +313,12 @@ pub async fn poll_device_token(
                             .bind(hash)
                             .execute(&state.db)
                             .await;
-                        return (
-                            StatusCode::OK,
-                            Json(DeviceTokenResponse {
-                                status: "expired".into(),
-                                token: None,
-                                scope: None,
-                                project_id: None,
-                            }),
-                        )
-                            .into_response();
+                        return Ok(Json(DeviceTokenResponse {
+                            status: "expired".into(),
+                            token: None,
+                            scope: None,
+                            project_id: None,
+                        }));
                     }
                     tracing::info!(user_id = %user_id, scope = %scope, project_id = ?project_id, "device pairing token issued");
                     DeviceTokenResponse { status: "ok".into(), token: Some(token), scope: Some(scope), project_id }
@@ -364,7 +332,7 @@ pub async fn poll_device_token(
         _ => DeviceTokenResponse { status: "expired".into(), token: None, scope: None, project_id: None },
     };
 
-    (StatusCode::OK, Json(response)).into_response()
+    Ok(Json(response))
 }
 
 /// Mint a deploy token bound to the approval. Plaintext is returned once.

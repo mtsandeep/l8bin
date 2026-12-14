@@ -2,14 +2,13 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use serde::Serialize;
 
 use crate::AppState;
+use litebin_common::error::ApiError;
 use litebin_common::types::{ImageStats, Node};
-
-use super::ErrorResponse;
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct NodeImageStatsResponse {
@@ -101,57 +100,29 @@ pub async fn node_image_stats(State(state): State<AppState>) -> impl IntoRespons
     tag = "nodes",
     security(("session_auth" = [])),
 )]
-pub async fn prune_node_images(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+pub async fn prune_node_images(State(state): State<AppState>, Path(id): Path<String>) -> Result<Response, ApiError> {
     if id == "local" {
-        match state.docker.prune_dangling_images().await {
-            Ok(reclaimed) => {
-                (StatusCode::OK, Json(serde_json::json!({ "bytes_reclaimed": reclaimed }))).into_response()
-            }
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: format!("failed to prune images: {e}") }),
-            )
-                .into_response(),
-        }
+        let reclaimed = state
+            .docker
+            .prune_dangling_images()
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to prune images: {e}")))?;
+        Ok((StatusCode::OK, Json(serde_json::json!({ "bytes_reclaimed": reclaimed }))).into_response())
     } else {
-        let node = match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
+        let node = sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
             .bind(&id)
             .fetch_optional(&state.db)
-            .await
-        {
-            Ok(Some(node)) => node,
-            Ok(None) => {
-                return (StatusCode::NOT_FOUND, Json(ErrorResponse { error: format!("node '{}' not found", id) }))
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse { error: format!("database error: {e}") }),
-                )
-                    .into_response();
-            }
-        };
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("node '{}' not found", id)))?;
 
-        let client = match crate::nodes::client::get_node_client(&state.node_clients, &id) {
-            Ok(client) => client,
-            Err(e) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(ErrorResponse { error: format!("node client not available: {e}") }),
-                )
-                    .into_response();
-            }
-        };
+        let client = crate::nodes::client::get_node_client(&state.node_clients, &id)
+            .map_err(|e| ApiError::service_unavailable(format!("node client not available: {e}")))?;
 
         let agent = crate::nodes::client::AgentClient::new(client, &node, &state.config);
-        match agent.prune_images().await {
-            Ok(body) => (StatusCode::OK, body).into_response(),
-            Err(e) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse { error: format!("failed to prune images on agent: {e}") }),
-            )
-                .into_response(),
-        }
+        let body = agent
+            .prune_images()
+            .await
+            .map_err(|e| ApiError::service_unavailable(format!("failed to prune images on agent: {e}")))?;
+        Ok((StatusCode::OK, body).into_response())
     }
 }

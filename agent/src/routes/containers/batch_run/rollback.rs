@@ -17,7 +17,10 @@ pub(super) async fn wait_for_proxy_ready(
     docker.wait_for_healthy(container_id, true).await
 }
 
+/// Build the failure response. Its body carries `affected_services` besides
+/// `error`, so it is not an `ApiError`; the failure is logged here instead.
 pub(super) fn batch_run_error(
+    project_id: &str,
     status: StatusCode,
     error: impl Into<String>,
     affected_services: &[String],
@@ -25,7 +28,9 @@ pub(super) fn batch_run_error(
     let mut affected_services = affected_services.to_vec();
     affected_services.sort();
     affected_services.dedup();
-    (status, Json(BatchRunErrorResponse { error: error.into(), affected_services })).into_response()
+    let error = error.into();
+    tracing::error!(project = %project_id, status = %status, error = %error, affected_services = ?affected_services, "batch-run failed");
+    (status, Json(BatchRunErrorResponse { error, affected_services })).into_response()
 }
 
 pub(super) async fn rollback_started_containers(

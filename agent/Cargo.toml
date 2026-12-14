@@ -7,58 +7,61 @@ edition = { workspace = true }
 name = "litebin-agent"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 # Shared common crate
 litebin-common = { path = "../litebin-common" }
 compose-bollard = { path = "../compose-bollard" }
 
 # Web framework
-axum = { version = "0.8", features = ["macros"] }
-axum-server = { version = "0.7", features = ["tls-rustls"] }
-tower-http = { version = "0.6", features = ["catch-panic"] }
-tokio = { version = "1.51", features = ["full"] }
+axum = { workspace = true, features = ["macros"] }
+axum-server = { workspace = true, features = ["tls-rustls-ring"] }
+tower-http = { workspace = true, features = ["catch-panic"] }
+tokio = { workspace = true, features = ["full"] }
 
 # TLS
-rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2.0"
+rustls = { workspace = true, features = ["ring"] }
+rustls-pemfile = { workspace = true }
 
 # System info
-sysinfo = "0.33"
+sysinfo = { workspace = true }
 
 # Docker
-bollard = "0.20"
-futures-util = "0.3"
+bollard = { workspace = true }
+futures-util = { workspace = true }
 
 # Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 
 # Config
-dotenvy = "0.15"
+dotenvy = { workspace = true }
 
 # Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 # Misc
-anyhow = "1.0"
+anyhow = { workspace = true }
 
 # HTTP client (for wake report to orchestrator)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
 
 # HMAC signing for wake report
-hmac = "0.12"
-sha2 = "0.10"
-hex = "0.4"
-rand = "0.10"
-chrono = "0.4"
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+chrono = { workspace = true }
 
 # Node client pool (for wake locks)
-dashmap = "6"
+dashmap = { workspace = true }
 
 # Global allocator (see main.rs) — eager return of freed memory to the OS. Not on MSVC.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.6"
+tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
-proptest = "1.0"
+proptest = { workspace = true }

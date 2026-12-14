@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod repos;
 pub mod workflow;
 
+use litebin_common::error::ApiError;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
@@ -62,6 +63,13 @@ impl std::error::Error for GitHubApiError {
 impl From<reqwest::Error> for GitHubApiError {
     fn from(e: reqwest::Error) -> Self {
         Self::Network(e)
+    }
+}
+
+/// A GitHub failure reaches the client with GitHub's own status and message.
+impl From<GitHubApiError> for ApiError {
+    fn from(e: GitHubApiError) -> Self {
+        Self::new(e.status_code(), e.to_string())
     }
 }
 
@@ -232,7 +240,7 @@ fn row_from(t: ConnectionTuple) -> ConnectionRow {
 
 pub async fn list_connections(db: &SqlitePool) -> Result<Vec<ConnectionRow>, GitHubApiError> {
     let rows: Vec<ConnectionTuple> =
-        sqlx::query_as(&format!("SELECT {CONNECTION_COLUMNS} FROM github_connection ORDER BY id"))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {CONNECTION_COLUMNS} FROM github_connection ORDER BY id")))
             .fetch_all(db)
             .await
             .map_err(|e| GitHubApiError::Api { status: 500, message: e.to_string() })?;
@@ -241,7 +249,7 @@ pub async fn list_connections(db: &SqlitePool) -> Result<Vec<ConnectionRow>, Git
 
 pub async fn connection_by_id(db: &SqlitePool, id: i64) -> Result<Option<ConnectionRow>, GitHubApiError> {
     let row: Option<ConnectionTuple> =
-        sqlx::query_as(&format!("SELECT {CONNECTION_COLUMNS} FROM github_connection WHERE id = ?"))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {CONNECTION_COLUMNS} FROM github_connection WHERE id = ?")))
             .bind(id)
             .fetch_optional(db)
             .await

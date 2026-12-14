@@ -1,94 +1,65 @@
-use axum::{Json, http::StatusCode, response::IntoResponse};
+use axum::{http::StatusCode, response::IntoResponse};
+use litebin_common::error::ApiError;
 
 use crate::AgentState;
 
 use super::super::env::read_project_env;
-use super::super::types::ErrorResponse;
 use super::rollback::batch_run_error;
 use super::types::{BatchRunRequest, host_network_authorized};
+use litebin_common::sync;
 
 /// Parse the compose plan and authorize host networking before any
 /// filesystem, metadata, network, or container mutation at the agent trust boundary.
 pub(super) async fn analyze_and_authorize(
     state: &AgentState,
     req: &BatchRunRequest,
-) -> Result<litebin_common::compose_run::ComposeRunPlan, axum::response::Response> {
-    let compatibility = match compose_bollard::analyze_compose_yaml_for_workload(
+) -> Result<litebin_common::compose_run::ComposeRunPlan, ApiError> {
+    let (_, compatibility) = compose_bollard::analyze_compose_yaml_for_workload(
         &req.compose_yaml,
         None,
         Some(&req.project_id),
         req.is_background,
-    ) {
-        Ok((_, report)) => report,
-        Err(error) => {
-            return Err((StatusCode::BAD_REQUEST, Json(ErrorResponse { error: format!("invalid compose: {error}") }))
-                .into_response());
-        }
-    };
+    )
+    .map_err(|error| ApiError::bad_request(format!("invalid compose: {error}")))?;
     if !compatibility.ok {
         let reasons = compatibility
             .unsupported()
             .map(|finding| format!("{}: {}", finding.path, finding.message))
             .collect::<Vec<_>>()
             .join("; ");
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse { error: format!("unsupported compose configuration: {reasons}") }),
-        )
-            .into_response());
+        return Err(ApiError::bad_request(format!("unsupported compose configuration: {reasons}")));
     }
     let extra_env = read_project_env(&req.project_id);
     // `${VAR:?}` is enforced at start, not staging (the node .env isn't complete yet).
     let strict = !req.stage_only;
-    let plan = match litebin_common::compose_run::build_compose_run_plan(
+    let plan = litebin_common::compose_run::build_compose_run_plan(
         &req.compose_yaml,
         &req.project_id,
         &extra_env,
         None,
         strict,
-    ) {
-        Ok(plan) => plan,
-        Err(e) => {
-            return Err((StatusCode::BAD_REQUEST, Json(ErrorResponse { error: format!("invalid compose: {e}") }))
-                .into_response());
-        }
-    };
+    )
+    .map_err(|e| ApiError::bad_request(format!("invalid compose: {e}")))?;
     let requests_host_network = plan.configs.iter().any(|config| config.host_network);
     if requests_host_network {
         if !req.host_network.unwrap_or(false) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(ErrorResponse { error: "host-network capability was not authorized".into() }),
-            )
-                .into_response());
+            return Err(ApiError::forbidden("host-network capability was not authorized"));
         }
         if !host_network_authorized(req.host_network.unwrap_or(false), req.is_background) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse { error: "host networking is restricted to background projects".into() }),
-            )
-                .into_response());
+            return Err(ApiError::bad_request("host networking is restricted to background projects"));
         }
         let host = state.docker.host_info().await.ok();
-        if let Err(error) =
-            litebin_common::docker::require_host_network_eligible(host.as_ref().and_then(|info| info.rootless), Some(3))
-        {
-            return Err(
-                (StatusCode::UNPROCESSABLE_ENTITY, Json(ErrorResponse { error: error.to_string() })).into_response()
-            );
-        }
+        litebin_common::docker::require_host_network_eligible(host.as_ref().and_then(|info| info.rootless), Some(3))
+            .map_err(|error| ApiError::unprocessable_entity(error.to_string()))?;
     }
     Ok(plan)
 }
 
 /// Ensure the project directory exists, update project metadata, and store compose.yaml.
-pub(super) async fn persist_project_files(
-    state: &AgentState,
-    req: &BatchRunRequest,
-) -> Result<(), axum::response::Response> {
+pub(super) async fn persist_project_files(state: &AgentState, req: &BatchRunRequest) -> Result<(), ApiError> {
     super::super::env::ensure_project_dir_and_env(&req.project_id);
     {
-        let mut meta = state.project_meta.write().unwrap();
+        let mut meta = sync::write(&state.project_meta);
         let entry = meta.entry(req.project_id.clone()).or_default();
         entry.is_background = req.is_background;
         entry.docker_observe = req.docker_observe.unwrap_or(false);
@@ -97,18 +68,13 @@ pub(super) async fn persist_project_files(
             entry.auto_start_enabled = false;
         }
     }
-    let snapshot = state.project_meta.read().unwrap().clone();
+    let snapshot = sync::read(&state.project_meta).clone();
     crate::save_project_meta_to_file(&snapshot);
 
     // Store compose.yaml
     let compose_path = super::super::env::projects_dir().join(&req.project_id).join("compose.yaml");
-    if let Err(e) = std::fs::write(&compose_path, &req.compose_yaml) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: format!("failed to store compose.yaml: {e}") }),
-        )
-            .into_response());
-    }
+    std::fs::write(&compose_path, &req.compose_yaml)
+        .map_err(|e| ApiError::internal(format!("failed to store compose.yaml: {e}")))?;
     Ok(())
 }
 
@@ -126,7 +92,7 @@ pub(super) async fn mutate_plan(
     state: &AgentState,
     req: &BatchRunRequest,
     plan: &mut litebin_common::compose_run::ComposeRunPlan,
-) -> Result<PlanMutations, axum::response::Response> {
+) -> Result<PlanMutations, ApiError> {
     if req.is_background {
         plan.pub_service_name = None;
         for config in plan.configs.iter_mut() {
@@ -144,16 +110,8 @@ pub(super) async fn mutate_plan(
     // Inject the read-only observation proxy only for the explicit new capability.
     let docker_observe = req.docker_observe.unwrap_or(false);
     let proxy_injected = if docker_observe {
-        match plan.inject_docker_observe_proxy(&req.project_id) {
-            Ok(injected) => injected,
-            Err(e) => {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse { error: format!("failed to configure Docker observation proxy: {e}") }),
-                )
-                    .into_response());
-            }
-        }
+        plan.inject_docker_observe_proxy(&req.project_id)
+            .map_err(|e| ApiError::internal(format!("failed to configure Docker observation proxy: {e}")))?
     } else {
         false
     };
@@ -161,16 +119,11 @@ pub(super) async fn mutate_plan(
         req.target_services.as_ref().map(|services| services.iter().cloned().collect());
     let host_observers = plan.host_docker_observer_names();
     let current_proxy = if proxy_injected {
-        match state.docker.current_docker_observe_proxy(&req.project_id).await {
-            Ok(proxy) => proxy,
-            Err(e) => {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse { error: format!("failed to inspect Docker observation proxy: {e}") }),
-                )
-                    .into_response());
-            }
-        }
+        state
+            .docker
+            .current_docker_observe_proxy(&req.project_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to inspect Docker observation proxy: {e}")))?
     } else {
         None
     };
@@ -190,38 +143,27 @@ pub(super) async fn mutate_plan(
         if let Some(ref mut targets) = target_set {
             plan.expand_for_docker_proxy_replacement(targets);
         }
-    } else if target_set.is_none()
-        && let Err(e) = state
+    } else if target_set.is_none() {
+        state
             .docker
             .remove_by_service_name(&req.project_id, litebin_common::types::DOCKER_PROXY_SERVICE, None)
             .await
-    {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: format!("failed to clean up previous Docker observation proxy: {e}") }),
-        )
-            .into_response());
+            .map_err(|e| ApiError::internal(format!("failed to clean up previous Docker observation proxy: {e}")))?;
     }
     let proxy_created = proxy_injected && !reusable_proxy;
     if proxy_created {
-        if let Err(e) =
-            state.docker.pull_image_with_opts(litebin_common::types::DOCKER_OBSERVE_PROXY_IMAGE, false).await
-        {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: format!("failed to prepare Docker observation proxy: {e}") }),
-            )
-                .into_response());
-        }
+        state
+            .docker
+            .pull_image_with_opts(litebin_common::types::DOCKER_OBSERVE_PROXY_IMAGE, false)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to prepare Docker observation proxy: {e}")))?;
     } else if !proxy_injected && target_set.is_none() {
         let network = litebin_common::types::docker_observe_network_name(&req.project_id, None);
-        if let Err(e) = state.docker.remove_named_network(&network).await {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: format!("failed to remove Docker observation network: {e}") }),
-            )
-                .into_response());
-        }
+        state
+            .docker
+            .remove_named_network(&network)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to remove Docker observation network: {e}")))?;
     }
 
     // Apply per-service resource overrides from orchestrator (dashboard-set memory/CPU)
@@ -256,6 +198,7 @@ pub(super) async fn mutate_plan(
 /// Remove existing project containers (targeted on partial redeploy), ensure
 /// networks, connect the agent Caddy, and pull images in parallel.
 /// Returns the removed service names (for failure metadata).
+#[allow(clippy::result_large_err)] // the error is the ready-made axum response
 pub(super) async fn cleanup_and_prepare(
     state: &AgentState,
     req: &BatchRunRequest,
@@ -269,11 +212,7 @@ pub(super) async fn cleanup_and_prepare(
     let all_containers = match state.docker.list_containers_by_prefix(&prefix).await {
         Ok(containers) => containers,
         Err(e) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: format!("failed to list existing project containers: {e}") }),
-            )
-                .into_response());
+            return Err(ApiError::internal(format!("failed to list existing project containers: {e}")).into_response());
         }
     };
     let mut removed_services = Vec::new();
@@ -282,6 +221,7 @@ pub(super) async fn cleanup_and_prepare(
             Ok(inspect) => inspect,
             Err(e) => {
                 return Err(batch_run_error(
+                    &req.project_id,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("failed to inspect existing project container: {e}"),
                     &removed_services,
@@ -301,6 +241,7 @@ pub(super) async fn cleanup_and_prepare(
         if should_remove {
             if let Err(e) = state.docker.remove_container(cid).await {
                 return Err(batch_run_error(
+                    &req.project_id,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("failed to remove existing project container: {e}"),
                     &removed_services,
@@ -315,6 +256,7 @@ pub(super) async fn cleanup_and_prepare(
     // Ensure per-project network
     if let Err(e) = state.docker.ensure_project_network(&req.project_id, None).await {
         return Err(batch_run_error(
+            &req.project_id,
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to create project network: {e}"),
             &removed_services,
@@ -324,6 +266,7 @@ pub(super) async fn cleanup_and_prepare(
         let network = litebin_common::types::docker_observe_network_name(&req.project_id, None);
         if let Err(e) = state.docker.ensure_named_network(&network).await {
             return Err(batch_run_error(
+                &req.project_id,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("failed to create Docker observation network: {e}"),
                 &removed_services,

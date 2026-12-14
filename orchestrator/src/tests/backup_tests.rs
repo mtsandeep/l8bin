@@ -115,5 +115,7 @@ async fn backup_point_requires_replica_data() {
 #[tokio::test]
 async fn backup_point_delete_missing_is_404() {
     let (server, auth) = admin_server().await;
-    server.delete("/backup/points/999").add_header("authorization", auth).await.assert_status(StatusCode::NOT_FOUND);
+    let resp = server.delete("/backup/points/999").add_header("authorization", auth).await;
+    resp.assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(resp.json::<Value>(), json!({"error": "backup point not found"}));
 }

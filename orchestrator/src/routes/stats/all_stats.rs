@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, extract::State};
 use futures_util::future::join_all;
 
 use super::super::manage::{get_node_from_db, node_is_online, sync_caddy};
@@ -12,6 +12,8 @@ use super::types::{BatchStatsResponse, LiveStats, ServiceInfo, StatsResponse};
 use crate::AppState;
 use crate::nodes;
 use crate::status;
+use litebin_common::error::ApiError;
+use litebin_common::sync;
 use litebin_common::types::ProjectStatus;
 
 /// A cached response younger than this is served without recomputing.
@@ -33,9 +35,7 @@ type ServicesRaw = Vec<(ServiceInfo, Option<String>)>;
     tag = "stats",
     security(("session_auth" = []))
 )]
-pub async fn all_project_stats(
-    State(state): State<AppState>,
-) -> Result<Json<BatchStatsResponse>, (StatusCode, String)> {
+pub async fn all_project_stats(State(state): State<AppState>) -> Result<Json<BatchStatsResponse>, ApiError> {
     // Serve cached response immediately; if stale, refresh in the background (stale-while-revalidate).
     if let Some((at, resp)) = cached_stats(&state) {
         if at.elapsed() >= STATS_CACHE_FRESH
@@ -46,10 +46,10 @@ pub async fn all_project_stats(
                 let _guard = guard;
                 match compute_all_project_stats(&bg_state).await {
                     Ok(fresh) => {
-                        *bg_state.stats_cache.write().unwrap() = Some((Instant::now(), fresh));
+                        *sync::write(&bg_state.stats_cache) = Some((Instant::now(), fresh));
                     }
-                    Err((_, e)) => {
-                        tracing::warn!(error = %e, "stats: background refresh failed");
+                    Err(e) => {
+                        tracing::warn!(status = %e.status(), error = %e, "stats: background refresh failed");
                     }
                 }
             });
@@ -62,15 +62,15 @@ pub async fn all_project_stats(
         return Ok(Json(resp));
     }
     let resp = compute_all_project_stats(&state).await?;
-    *state.stats_cache.write().unwrap() = Some((Instant::now(), resp.clone()));
+    *sync::write(&state.stats_cache) = Some((Instant::now(), resp.clone()));
     Ok(Json(resp))
 }
 
 fn cached_stats(state: &AppState) -> Option<(Instant, BatchStatsResponse)> {
-    state.stats_cache.read().unwrap().clone()
+    sync::read(&state.stats_cache).clone()
 }
 
-async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsResponse, (StatusCode, String)> {
+async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsResponse, ApiError> {
     let t_total = Instant::now();
 
     // Periodic background sync (60s) handles Docker reconciliation.
@@ -81,8 +81,7 @@ async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsRespons
     let projects =
         sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE demo_parent_id IS NULL")
             .fetch_all(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+            .await?;
 
     // Batch-load services for ALL projects upfront
     let all_ids: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
@@ -462,6 +461,8 @@ async fn fetch_node_stats(
             container_states_by_project.entry(project_id.clone()).or_default().push((cid.to_string(), is_running));
 
             if disk_gb > 0.0 {
+                // `as` saturates; disk sizes are far below i64::MAX bytes.
+                #[allow(clippy::cast_possible_truncation)]
                 state.disk_cache.insert(cid.to_string(), (disk_gb * 1024.0 * 1024.0 * 1024.0) as i64);
             }
 

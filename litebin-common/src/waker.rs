@@ -20,6 +20,7 @@ use crate::wake_wait::{
 use crate::waker_pages;
 
 /// A JSON body. Headers are set explicitly: a bare `String` would be answered as `text/plain`.
+#[allow(clippy::unwrap_used)] // the status and headers are constants; the builder cannot fail
 fn json_response(status: StatusCode, retry_after: Option<&str>, body: String) -> Response {
     let mut builder = Response::builder().status(status).header(header::CONTENT_TYPE, "application/json");
     if let Some(retry_after) = retry_after {
@@ -29,6 +30,7 @@ fn json_response(status: StatusCode, retry_after: Option<&str>, body: String) ->
 }
 
 /// Transient pages answer 503 (+Retry-After) so fetchers never treat them as content; browsers render the body identically. Not-found: 404.
+#[allow(clippy::unwrap_used)] // the status and headers are constants; the builder cannot fail
 fn page(status: StatusCode, retry_after: Option<&str>, body: String) -> Response {
     let mut builder = Response::builder().status(status).header(header::CONTENT_TYPE, "text/html; charset=utf-8");
     if let Some(retry_after) = retry_after {
@@ -102,6 +104,7 @@ pub async fn wake_wait_response(guards: &DashMap<String, Arc<WakeGuard>>, projec
         },
         None => "ready",
     };
+    #[allow(clippy::unwrap_used)] // the status and headers are constants; the builder cannot fail
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
@@ -126,6 +129,7 @@ pub fn retire_guard(guards: Arc<DashMap<String, Arc<WakeGuard>>>, project_id: &s
 }
 
 /// 502 for an upstream that did not answer.
+#[allow(clippy::unwrap_used)] // the status is a constant; the builder cannot fail
 fn bad_gateway() -> Response {
     Response::builder().status(StatusCode::BAD_GATEWAY).body(Body::from("Bad gateway")).unwrap()
 }

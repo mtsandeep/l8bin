@@ -27,7 +27,7 @@ pub async fn batch_run(State(state): State<AgentState>, Json(req): Json<BatchRun
     // or container mutation at the agent trust boundary.
     let mut plan = match analyze_and_authorize(&state, &req).await {
         Ok(plan) => plan,
-        Err(resp) => return resp,
+        Err(err) => return err.into_response(),
     };
 
     // Registry pull config from the deploy request; in-memory for the pulls only.
@@ -36,8 +36,8 @@ pub async fn batch_run(State(state): State<AgentState>, Json(req): Json<BatchRun
     }
 
     // Ensure project directory + metadata + compose.yaml on disk.
-    if let Err(resp) = persist_project_files(&state, &req).await {
-        return resp;
+    if let Err(err) = persist_project_files(&state, &req).await {
+        return err.into_response();
     }
 
     // First-deploy staging: prepare runtime files without starting anything.
@@ -48,7 +48,7 @@ pub async fn batch_run(State(state): State<AgentState>, Json(req): Json<BatchRun
 
     let mutations = match mutate_plan(&state, &req, &mut plan).await {
         Ok(mutations) => mutations,
-        Err(resp) => return resp,
+        Err(err) => return err.into_response(),
     };
 
     let removed_services = match cleanup_and_prepare(&state, &req, &plan, &mutations, mutations.proxy_injected).await {

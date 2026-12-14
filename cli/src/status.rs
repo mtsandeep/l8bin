@@ -207,18 +207,19 @@ pub async fn probe_url(url: &str) -> HealthResult {
     };
 
     let start = std::time::Instant::now();
+    let latency = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     match client.get(url).send().await {
         Ok(resp) => HealthResult {
             url: url.to_string(),
             http_status: Some(resp.status().as_u16()),
-            latency_ms: Some(start.elapsed().as_millis() as u64),
+            latency_ms: Some(latency()),
             ok: resp.status().is_success(),
             error: None,
         },
         Err(e) => HealthResult {
             url: url.to_string(),
             http_status: None,
-            latency_ms: Some(start.elapsed().as_millis() as u64),
+            latency_ms: Some(latency()),
             ok: false,
             error: Some(e.to_string()),
         },

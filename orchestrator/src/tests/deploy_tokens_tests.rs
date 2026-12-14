@@ -1,15 +1,7 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::{TEST_SETUP_CODE, test_server};
-
-async fn login(server: &axum_test::TestServer, username: &str) {
-    server
-        .post("/auth/register")
-        .json(&json!({"username": username, "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": username, "password": "pass"})).await;
-}
+use super::helpers::{login, test_server};
 
 #[tokio::test]
 async fn token_endpoints_require_auth() {

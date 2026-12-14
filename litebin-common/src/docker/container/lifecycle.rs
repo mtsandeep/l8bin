@@ -179,7 +179,7 @@ impl DockerManager {
         keep_project_dir: bool,
     ) -> anyhow::Result<()> {
         let mut cleanup_errors = Vec::new();
-        // 1. Stop + remove this project's service containers (`litebin-<id>.<service>`)
+        // Stop + remove this project's service containers (`litebin-<id>.<service>`)
         let [prefix, single_name] = project_cleanup_container_prefixes(project_id);
         match self.list_containers_by_prefix(&prefix).await {
             Ok(container_ids) => {
@@ -195,7 +195,7 @@ impl DockerManager {
             Err(e) => cleanup_errors.push(format!("list project containers: {e}")),
         }
 
-        // 2. Also the single-service container (`litebin-<id>`, no service suffix)
+        // Also the single-service container (`litebin-<id>`, no service suffix)
         match self.find_container_by_name(&single_name).await {
             Ok(Some(cid)) => {
                 let _ = self.stop_container(&cid).await;
@@ -209,7 +209,7 @@ impl DockerManager {
             Err(e) => cleanup_errors.push(format!("list single-service container: {e}")),
         }
 
-        // 3. Remove volumes
+        // Remove volumes
         for vol_name in volumes {
             if let Err(e) = self.remove_volume_by_name(vol_name).await {
                 tracing::warn!(project = %project_id, volume = %vol_name, error = %e, "cleanup: failed to remove volume");
@@ -217,7 +217,7 @@ impl DockerManager {
             }
         }
 
-        // 4. Remove per-project network
+        // Remove per-project network
         if let Err(e) = self.remove_project_network(project_id, None).await {
             cleanup_errors.push(format!("remove project network: {e}"));
         }
@@ -226,11 +226,11 @@ impl DockerManager {
             cleanup_errors.push(format!("remove Docker observation network: {e}"));
         }
 
-        // 5. Remove project directory if it exists
+        // Remove project directory if it exists
         let project_dir = crate::types::projects_dir().join(project_id);
         if !keep_project_dir
             && project_dir.is_dir()
-            && let Err(e) = std::fs::remove_dir_all(&project_dir)
+            && let Err(e) = tokio::fs::remove_dir_all(&project_dir).await
         {
             tracing::warn!(project = %project_id, error = %e, "cleanup: failed to remove project directory");
             cleanup_errors.push(format!("remove project directory: {e}"));

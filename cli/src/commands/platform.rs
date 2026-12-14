@@ -9,16 +9,6 @@ use crate::auth;
 use crate::config;
 use crate::out::{self, Out};
 
-/// Map 403s (embedded in api_* error text) to an admin-pairing hint.
-fn map_admin_err(e: anyhow::Error) -> anyhow::Error {
-    let msg = format!("{e:#}");
-    if msg.contains("(403") {
-        out::fail(msg, "admin scope required: l8b login --server <url> --pair (pick admin when approving)")
-    } else {
-        e
-    }
-}
-
 fn strings(v: &serde_json::Value, key: &str) -> Vec<String> {
     v[key].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
@@ -131,7 +121,7 @@ pub(crate) async fn domain_set(
 
     // sslip fallback: the server computes the domain from its public IP.
     let domain = if args.sslip {
-        let preview = auth::api_get(&client, &server, "/settings/domain/sslip").await.map_err(map_admin_err)?;
+        let preview = auth::api_get(&client, &server, "/settings/domain/sslip").await.map_err(auth::map_admin_err)?;
         let Some(sslip) = preview["domain"].as_str() else {
             bail!(out::fail(
                 "server could not determine its public IP",
@@ -159,7 +149,7 @@ pub(crate) async fn domain_set(
     let pre =
         auth::api_post_json(&client, &server, "/settings/domain/preflight", &serde_json::json!({ "domain": domain }))
             .await
-            .map_err(map_admin_err)?;
+            .map_err(auth::map_admin_err)?;
     let errors = strings(&pre, "errors");
     if !errors.is_empty() {
         bail!(out::fail(
@@ -204,7 +194,8 @@ pub(crate) async fn domain_set(
     if let Some(zone) = &args.cf_zone {
         body["cloudflare_zone_id"] = serde_json::json!(zone);
     }
-    let apply = auth::api_post_json(&client, &server, "/settings/domain/apply", &body).await.map_err(map_admin_err)?;
+    let apply =
+        auth::api_post_json(&client, &server, "/settings/domain/apply", &body).await.map_err(auth::map_admin_err)?;
     let Some(job_id) = apply["job_id"].as_str().map(str::to_string) else {
         bail!("server did not return a job_id");
     };

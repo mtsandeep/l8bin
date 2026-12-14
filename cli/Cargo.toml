@@ -7,36 +7,39 @@ edition = { workspace = true }
 name = "l8b"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
-dotenvy = "0.15"
+dotenvy = { workspace = true }
 litebin-common = { path = "../litebin-common" }
-clap = { version = "4", features = ["derive", "env"] }
-clap-markdown = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
-tokio = { version = "1.51", features = ["rt-multi-thread", "macros", "process", "fs"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-webbrowser = "1"
-anyhow = "1.0"
-dunce = "1"
-tracing = "0.1"
-tracing-subscriber = "0.3"
-dirs = "6"
-tokio-util = { version = "0.7", features = ["io", "compat"] }
-indicatif = "0.17"
-toml = "0.8"
-http-body-util = "0.1"
-bytes = "1"
-async-stream = "0.3"
-futures-core = "0.3"
-dialoguer = "0.11"
-colored = "3"
-serde_yaml = "0.9"
-flate2 = "1"
-rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2"
-sha2 = "0.10"
-hex = "0.4"
+clap = { workspace = true, features = ["derive", "env"] }
+clap-markdown = { workspace = true }
+reqwest = { workspace = true, features = ["json", "stream", "rustls-tls", "multipart"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "fs"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+webbrowser = { workspace = true }
+anyhow = { workspace = true }
+dunce = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dirs = { workspace = true }
+tokio-util = { workspace = true, features = ["io", "compat"] }
+indicatif = { workspace = true }
+toml = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+async-stream = { workspace = true }
+futures-core = { workspace = true }
+dialoguer = { workspace = true }
+colored = { workspace = true }
+serde_yaml = { workspace = true }
+flate2 = { workspace = true }
+rustls = { workspace = true, features = ["ring"] }
+rustls-pemfile = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 [package.metadata.release]
 # The changelog cut runs on stable releases only (prerelease defaults to false):

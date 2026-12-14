@@ -52,7 +52,7 @@ pub fn builder() -> reqwest::ClientBuilder {
 
 /// `reqwest::Client::new()` with the CLI's resolver applied.
 pub fn client() -> reqwest::Client {
-    builder().build().expect("client with default options always builds")
+    builder().build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 #[cfg(test)]

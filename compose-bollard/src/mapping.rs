@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use bollard::models::{ContainerCreateBody, HealthConfig, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 
-use crate::parse::ComposeService;
+use crate::parse::{ComposeService, float_to_i64, float_to_u64};
 
 /// Options for the compose-to-bollard mapping.
 #[derive(Debug, Clone, Default)]
@@ -178,13 +178,12 @@ fn parse_duration(v: &serde_yaml::Value) -> Option<i64> {
         (rest, 1_000_000_000i64)
     } else if let Some(rest) = s.strip_suffix('m') {
         (rest, 60_000_000_000i64)
-    } else if let Some(rest) = s.strip_suffix('h') {
-        (rest, 3_600_000_000_000i64)
     } else {
-        return None;
+        let rest = s.strip_suffix('h')?;
+        (rest, 3_600_000_000_000i64)
     };
     let num: f64 = num_str.trim().parse().ok()?;
-    Some((num * multiplier_ns as f64) as i64)
+    float_to_i64(num * multiplier_ns as f64)
 }
 
 /// Parse a size string like "256m", "1g" into bytes.
@@ -208,7 +207,7 @@ fn parse_size(s: &str) -> Option<u64> {
         (s.as_str(), 1)
     };
     let num: f64 = num_str.trim().parse().ok()?;
-    Some((num * multiplier as f64) as u64)
+    float_to_u64(num * multiplier as f64)
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::{Json, http::StatusCode};
+use axum::Json;
 use tokio::sync::Semaphore;
 
 use crate::AppState;
@@ -12,6 +12,7 @@ use crate::routes::manage::{capture_service_digests, cleanup_unused_image};
 
 use super::opts::StartServicesOpts;
 use super::start::start_services;
+use litebin_common::error::ApiError;
 
 // ── Recreate services ─────────────────────────────────────────────────────────
 
@@ -24,13 +25,13 @@ pub async fn recreate_services(
     project: &crate::db::models::Project,
     target_services: Option<Vec<String>>,
     pull_images: bool,
-) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+) -> Result<Json<MessageResponse>, ApiError> {
     let project_id = &project.id;
 
     // Acquire project lock
     let semaphore =
         state.project_locks.entry(project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-    let _permit = semaphore.acquire().await.unwrap();
+    let _permit = semaphore.acquire().await.map_err(|_| ApiError::internal("project lock closed"))?;
 
     let target_set: Option<HashSet<String>> = target_services.map(|v| v.into_iter().collect());
     let service_count = target_set.as_ref().map(|s| s.len()).unwrap_or(0);
@@ -48,8 +49,7 @@ pub async fn recreate_services(
         sqlx::query_as("SELECT * FROM project_services WHERE project_id = ?")
             .bind(project_id)
             .fetch_all(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+            .await?;
 
     for svc in &services {
         if let Some(ref filter) = target_set

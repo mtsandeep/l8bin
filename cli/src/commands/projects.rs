@@ -61,7 +61,7 @@ pub(crate) async fn list(server_flag: Option<&str>, token_flag: Option<&str>, ou
                 .to_string();
             let services = stat
                 .and_then(|s| s["services"].as_array().map(Vec::len))
-                .or_else(|| p["service_count"].as_u64().map(|c| c as usize))
+                .or_else(|| p["service_count"].as_u64().and_then(|c| usize::try_from(c).ok()))
                 .unwrap_or(if background { 0 } else { 1 });
             let url = if background {
                 None
@@ -309,19 +309,12 @@ pub(crate) async fn domain_set(
     token_flag: Option<&str>,
     out: &Out,
 ) -> Result<()> {
-    if domain.is_none() && !remove {
-        bail!("pass a domain, or --remove to clear the custom domain");
-    }
-    let value = if remove {
-        String::new()
-    } else {
-        domain
-            .unwrap()
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .to_string()
+    let value = match (remove, domain) {
+        (true, _) => String::new(),
+        (false, Some(domain)) => {
+            domain.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string()
+        }
+        (false, None) => bail!("pass a domain, or --remove to clear the custom domain"),
     };
 
     let cfg = config::CliConfig::load(server_flag, token_flag);

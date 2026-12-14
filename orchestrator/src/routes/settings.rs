@@ -1,8 +1,6 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
 };
 use axum_login::AuthSession;
 use serde::Deserialize;
@@ -10,6 +8,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::db::models::Project;
+use litebin_common::error::ApiError;
 use litebin_common::types::DeployType;
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -49,12 +48,12 @@ pub async fn update_project_settings(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(payload): Json<UpdateSettingsRequest>,
-) -> Result<Json<Project>, (StatusCode, String)> {
+) -> Result<Json<Project>, ApiError> {
     // Validate auto_stop_timeout_mins >= 1
     if let Some(mins) = payload.auto_stop_timeout_mins
         && mins < 1
     {
-        return Err((StatusCode::BAD_REQUEST, "auto_stop_timeout_mins must be at least 1".to_string()));
+        return Err(ApiError::bad_request("auto_stop_timeout_mins must be at least 1".to_string()));
     }
 
     // Normalize and validate custom_domain if provided
@@ -65,20 +64,18 @@ pub async fn update_project_settings(
             // Empty string means "clear the domain"
             Some(None)
         } else {
-            let trimmed =
-                crate::validation::validate_custom_domain(&trimmed).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let trimmed = crate::validation::validate_custom_domain(&trimmed).map_err(ApiError::bad_request)?;
             // Uniqueness check
             let conflict: Option<String> =
                 sqlx::query_scalar("SELECT id FROM projects WHERE custom_domain = ? AND id != ?")
                     .bind(&trimmed)
                     .bind(&id)
                     .fetch_optional(&state.db)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?
+                    .await?
                     .flatten();
 
             if let Some(conflict_id) = conflict {
-                return Err((StatusCode::CONFLICT, format!("domain already in use by project '{}'", conflict_id)));
+                return Err(ApiError::conflict(format!("domain already in use by project '{}'", conflict_id)));
             }
             Some(Some(trimmed))
         }
@@ -87,206 +84,121 @@ pub async fn update_project_settings(
     };
 
     // Check project exists
-    let existing = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?;
+    let existing =
+        sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?").bind(&id).fetch_optional(&state.db).await?;
 
-    if existing.is_none() {
-        return Err((StatusCode::NOT_FOUND, format!("project '{}' not found", id)));
-    }
-    if existing.as_ref().unwrap().is_background
-        && (payload.auto_stop_enabled == Some(true) || payload.auto_start_enabled == Some(true))
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
+    let Some(existing) = existing else {
+        return Err(ApiError::not_found(format!("project '{}' not found", id)));
+    };
+    if existing.is_background && (payload.auto_stop_enabled == Some(true) || payload.auto_start_enabled == Some(true)) {
+        return Err(ApiError::bad_request(
             "background projects cannot enable auto-stop or request-driven auto-start".to_string(),
         ));
     }
-    if existing.as_ref().unwrap().is_background && matches!(resolved_domain, Some(Some(_))) {
-        return Err((StatusCode::BAD_REQUEST, "background projects cannot configure a custom domain".to_string()));
+    if existing.is_background && matches!(resolved_domain, Some(Some(_))) {
+        return Err(ApiError::bad_request("background projects cannot configure a custom domain".to_string()));
     }
     // Port applies to single-service web projects only — compose ports come from the compose file.
     if let Some(port) = payload.port {
         if !(1..=65535).contains(&port) {
-            return Err((StatusCode::BAD_REQUEST, "port must be between 1 and 65535".to_string()));
+            return Err(ApiError::bad_request("port must be between 1 and 65535".to_string()));
         }
-        if existing.as_ref().unwrap().is_background {
-            return Err((StatusCode::BAD_REQUEST, "background projects have no HTTP port".to_string()));
+        if existing.is_background {
+            return Err(ApiError::bad_request("background projects have no HTTP port".to_string()));
         }
-        if existing.as_ref().unwrap().deploy_type == Some(DeployType::Compose) {
-            return Err((
-                StatusCode::BAD_REQUEST,
+        if existing.deploy_type == Some(DeployType::Compose) {
+            return Err(ApiError::bad_request(
                 "compose projects manage ports via compose.yaml — redeploy with an updated file".to_string(),
             ));
         }
     }
-    let old_domain = existing.as_ref().unwrap().custom_domain.clone();
-    let now = chrono::Utc::now().timestamp();
+    let old_domain = existing.custom_domain.clone();
+    let domain_changed = resolved_domain.as_ref().is_some_and(|domain| *domain != old_domain);
+    let new_port = payload.port.filter(|port| Some(*port) != existing.internal_port);
+
+    if payload.name.is_none()
+        && payload.description.is_none()
+        && resolved_domain.is_none()
+        && payload.auto_stop_enabled.is_none()
+        && payload.auto_stop_timeout_mins.is_none()
+        && payload.auto_start_enabled.is_none()
+        && payload.allow_raw_ports.is_none()
+        && payload.cmd.is_none()
+        && payload.memory_limit_mb.is_none()
+        && payload.cpu_limit.is_none()
+        && payload.port.is_none()
+    {
+        return Ok(Json(existing));
+    }
 
     // Build dynamic UPDATE — only set fields present in the request
-    let mut set_clauses: Vec<&str> = vec!["updated_at = ?"];
-    let mut has_name = false;
-    let mut has_description = false;
-    let mut has_custom_domain = false;
-    let mut has_auto_stop_enabled = false;
-    let mut has_auto_stop_timeout_mins = false;
-    let mut has_auto_start_enabled = false;
-    let mut has_allow_raw_ports = false;
-    let mut has_cmd = false;
-    let mut has_memory_limit_mb = false;
-    let mut has_cpu_limit = false;
-    let mut has_port = false;
-
-    if payload.name.is_some() {
-        set_clauses.push("name = ?");
-        has_name = true;
+    let mut update = sqlx::QueryBuilder::new("UPDATE projects SET updated_at = ");
+    update.push_bind(chrono::Utc::now().timestamp());
+    if let Some(name) = payload.name.as_deref() {
+        let name = (!name.trim().is_empty()).then(|| name.to_string());
+        update.push(", name = ").push_bind(name);
     }
-    if payload.description.is_some() {
-        set_clauses.push("description = ?");
-        has_description = true;
+    if let Some(description) = payload.description.as_deref() {
+        let description = (!description.trim().is_empty()).then(|| description.to_string());
+        update.push(", description = ").push_bind(description);
     }
-    if resolved_domain.is_some() {
-        set_clauses.push("custom_domain = ?");
-        has_custom_domain = true;
+    if let Some(domain) = resolved_domain {
+        update.push(", custom_domain = ").push_bind(domain);
     }
-    if payload.auto_stop_enabled.is_some() {
-        set_clauses.push("auto_stop_enabled = ?");
-        has_auto_stop_enabled = true;
+    if let Some(enabled) = payload.auto_stop_enabled {
+        update.push(", auto_stop_enabled = ").push_bind(enabled);
     }
-    if payload.auto_stop_timeout_mins.is_some() {
-        set_clauses.push("auto_stop_timeout_mins = ?");
-        has_auto_stop_timeout_mins = true;
+    if let Some(mins) = payload.auto_stop_timeout_mins {
+        update.push(", auto_stop_timeout_mins = ").push_bind(mins);
     }
-    if payload.auto_start_enabled.is_some() {
-        set_clauses.push("auto_start_enabled = ?");
-        has_auto_start_enabled = true;
+    if let Some(enabled) = payload.auto_start_enabled {
+        update.push(", auto_start_enabled = ").push_bind(enabled);
     }
-    if payload.allow_raw_ports.is_some() {
-        set_clauses.push("allow_raw_ports = ?");
-        has_allow_raw_ports = true;
+    if let Some(allowed) = payload.allow_raw_ports {
+        update.push(", allow_raw_ports = ").push_bind(allowed);
     }
-    if payload.cmd.is_some() {
-        set_clauses.push("cmd = ?");
-        has_cmd = true;
+    if let Some(cmd) = payload.cmd.as_deref() {
+        let cmd = (!cmd.is_empty()).then_some(cmd);
+        update.push(", cmd = ").push_bind(cmd);
     }
-    if payload.memory_limit_mb.is_some() {
-        set_clauses.push("memory_limit_mb = ?");
-        has_memory_limit_mb = true;
+    if let Some(mb) = payload.memory_limit_mb {
+        update.push(", memory_limit_mb = ").push_bind(mb);
     }
-    if payload.cpu_limit.is_some() {
-        set_clauses.push("cpu_limit = ?");
-        has_cpu_limit = true;
+    if let Some(limit) = payload.cpu_limit {
+        update.push(", cpu_limit = ").push_bind(limit);
     }
-    if payload.port.is_some() {
-        set_clauses.push("internal_port = ?");
-        has_port = true;
+    if let Some(port) = payload.port {
+        update.push(", internal_port = ").push_bind(port);
     }
-
-    if !has_name
-        && !has_description
-        && !has_custom_domain
-        && !has_auto_stop_enabled
-        && !has_auto_stop_timeout_mins
-        && !has_auto_start_enabled
-        && !has_allow_raw_ports
-        && !has_cmd
-        && !has_memory_limit_mb
-        && !has_cpu_limit
-        && !has_port
-    {
-        return Ok(Json(existing.unwrap()));
-    }
-
-    let sql = format!("UPDATE projects SET {} WHERE id = ?", set_clauses.join(", "));
-    let mut query = sqlx::query(&sql).bind(now);
-
-    // Track if domain changed (for Caddy resync) before consuming resolved_domain
-    let domain_changed = has_custom_domain && resolved_domain.as_ref().unwrap() != &old_domain;
-    let port_changed = has_port && payload.port != existing.as_ref().unwrap().internal_port;
-
-    // Bind order must match set_clauses order
-    if has_name {
-        let v = payload.name.unwrap();
-        query = query.bind(if v.trim().is_empty() { None } else { Some(v) });
-    }
-    if has_description {
-        let v = payload.description.unwrap();
-        query = query.bind(if v.trim().is_empty() { None } else { Some(v) });
-    }
-    if has_custom_domain {
-        // resolved_domain is Some(Some(domain)) or Some(None) for clearing
-        query = query.bind(resolved_domain.unwrap());
-    }
-    if has_auto_stop_enabled {
-        query = query.bind(payload.auto_stop_enabled.unwrap());
-    }
-    if has_auto_stop_timeout_mins {
-        query = query.bind(payload.auto_stop_timeout_mins.unwrap());
-    }
-    if has_auto_start_enabled {
-        query = query.bind(payload.auto_start_enabled.unwrap());
-    }
-    let sync_raw = payload.allow_raw_ports;
-    if has_allow_raw_ports {
-        query = query.bind(payload.allow_raw_ports.unwrap());
-    }
-    if has_cmd {
-        query = query.bind(payload.cmd.as_deref().filter(|s| !s.is_empty()));
-    }
-    if has_memory_limit_mb {
-        query = query.bind(payload.memory_limit_mb.unwrap());
-    }
-    if has_cpu_limit {
-        query = query.bind(payload.cpu_limit.unwrap());
-    }
-    if has_port {
-        query = query.bind(payload.port.unwrap());
-    }
-
-    query
-        .bind(&id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?;
+    update.push(" WHERE id = ").push_bind(&id).build().execute(&state.db).await?;
 
     // Keep capability grants in sync with legacy boolean settings.
-    if let Some(true) = sync_raw {
+    if let Some(true) = payload.allow_raw_ports {
         crate::capabilities::grant(&state.db, &id, litebin_common::capabilities::ProjectCapability::RawPorts, None)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    } else if let Some(false) = sync_raw {
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    } else if let Some(false) = payload.allow_raw_ports {
         crate::capabilities::revoke(&state.db, &id, litebin_common::capabilities::ProjectCapability::RawPorts)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(|e| ApiError::internal(e.to_string()))?;
     }
     // Propagate project-level resource limit edits to every service in project_services,
     // marking them as overridden so compose redeploys preserve the dashboard setting.
-    if has_memory_limit_mb || has_cpu_limit {
-        let mut set_svc: Vec<&str> = vec!["limits_overridden = 1"];
-        if has_memory_limit_mb {
-            set_svc.push("memory_limit_mb = ?");
+    if payload.memory_limit_mb.is_some() || payload.cpu_limit.is_some() {
+        let mut services = sqlx::QueryBuilder::new("UPDATE project_services SET limits_overridden = 1");
+        if let Some(mb) = payload.memory_limit_mb {
+            services.push(", memory_limit_mb = ").push_bind(mb);
         }
-        if has_cpu_limit {
-            set_svc.push("cpu_limit = ?");
+        if let Some(limit) = payload.cpu_limit {
+            services.push(", cpu_limit = ").push_bind(limit);
         }
-        let sql = format!("UPDATE project_services SET {} WHERE project_id = ?", set_svc.join(", "));
-        let mut svc_query = sqlx::query(&sql);
-        if has_memory_limit_mb {
-            svc_query = svc_query.bind(payload.memory_limit_mb.unwrap());
-        }
-        if has_cpu_limit {
-            svc_query = svc_query.bind(payload.cpu_limit.unwrap());
-        }
-        svc_query = svc_query.bind(&id);
-        let _ = svc_query.execute(&state.db).await;
+        let _ = services.push(" WHERE project_id = ").push_bind(&id).build().execute(&state.db).await;
     }
 
     // Route resolution prefers the public service row's port over projects.internal_port — update both + resync.
-    if port_changed {
+    if let Some(port) = new_port {
         if let Err(e) = sqlx::query("UPDATE project_services SET port = ? WHERE project_id = ? AND is_public = 1")
-            .bind(payload.port.unwrap())
+            .bind(port)
             .bind(&id)
             .execute(&state.db)
             .await
@@ -301,14 +213,11 @@ pub async fn update_project_settings(
     }
 
     // Fetch and return the updated project
-    let updated = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
-        .bind(&id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?;
+    let updated =
+        sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?").bind(&id).fetch_one(&state.db).await?;
 
     // Push project meta to agent if lifecycle or raw-port settings changed.
-    if (has_auto_start_enabled || has_allow_raw_ports)
+    if (payload.auto_start_enabled.is_some() || payload.allow_raw_ports.is_some())
         && let Some(ref node_id) = updated.node_id
         && node_id != "local"
     {
@@ -350,90 +259,55 @@ pub async fn update_service_settings(
     State(state): State<AppState>,
     Path((project_id, service_name)): Path<(String, String)>,
     Json(payload): Json<UpdateServiceSettingsRequest>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-            .into_response();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
     }
 
     // Verify project exists
-    let project = match sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
+    let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("db error: {e}")})))
-                .into_response();
-        }
-    };
+        .await?;
 
     if project.is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("project '{}' not found", project_id)})),
-        )
-            .into_response();
+        return Err(ApiError::not_found(format!("project '{}' not found", project_id)));
     }
 
     // Verify service exists in project_services
     let existing: Option<(i64,)> =
-        match sqlx::query_as("SELECT 1 FROM project_services WHERE project_id = ? AND service_name = ? LIMIT 1")
+        sqlx::query_as("SELECT 1 FROM project_services WHERE project_id = ? AND service_name = ? LIMIT 1")
             .bind(&project_id)
             .bind(&service_name)
             .fetch_optional(&state.db)
-            .await
-        {
-            Ok(x) => x,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": format!("db error: {e}")})),
-                )
-                    .into_response();
-            }
-        };
+            .await?;
 
     if existing.is_none() {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": format!("service '{}' not found in project '{}'", service_name, project_id)}))).into_response();
+        return Err(ApiError::not_found(format!("service '{}' not found in project '{}'", service_name, project_id)));
     }
 
-    let mut set_clauses: Vec<String> = Vec::new();
-    let mut has_memory = false;
-    let mut has_cpu = false;
-
-    if payload.memory_limit_mb.is_some() {
-        set_clauses.push("memory_limit_mb = ?".to_string());
-        has_memory = true;
-    }
-    if payload.cpu_limit.is_some() {
-        set_clauses.push("cpu_limit = ?".to_string());
-        has_cpu = true;
+    if payload.memory_limit_mb.is_none() && payload.cpu_limit.is_none() {
+        return Ok(Json(serde_json::json!({"updated": true})));
     }
 
-    if !has_memory && !has_cpu {
-        return (StatusCode::OK, Json(serde_json::json!({"updated": true}))).into_response();
+    let mut update = sqlx::QueryBuilder::new("UPDATE project_services SET ");
+    let mut set = update.separated(", ");
+    if let Some(memory_limit_mb) = payload.memory_limit_mb {
+        set.push("memory_limit_mb = ").push_bind_unseparated(memory_limit_mb);
     }
-
-    set_clauses.push("limits_overridden = 1".to_string());
-
-    let sql =
-        format!("UPDATE project_services SET {} WHERE project_id = ? AND service_name = ?", set_clauses.join(", "));
-    let mut query = sqlx::query(&sql);
-
-    if has_memory {
-        query = query.bind(payload.memory_limit_mb.unwrap());
+    if let Some(cpu_limit) = payload.cpu_limit {
+        set.push("cpu_limit = ").push_bind_unseparated(cpu_limit);
     }
-    if has_cpu {
-        query = query.bind(payload.cpu_limit.unwrap());
-    }
-    query = query.bind(&project_id).bind(&service_name);
+    set.push("limits_overridden = 1");
 
-    if let Err(e) = query.execute(&state.db).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")})))
-            .into_response();
-    }
+    update
+        .push(" WHERE project_id = ")
+        .push_bind(&project_id)
+        .push(" AND service_name = ")
+        .push_bind(&service_name)
+        .build()
+        .execute(&state.db)
+        .await?;
 
     let now = chrono::Utc::now().timestamp();
     // Update project's updated_at timestamp too
@@ -446,5 +320,5 @@ pub async fn update_service_settings(
         tracing::warn!(project_id = %project_id, error = %e, "settings: failed to update project timestamp");
     }
 
-    (StatusCode::OK, Json(serde_json::json!({"updated": true}))).into_response()
+    Ok(Json(serde_json::json!({"updated": true})))
 }

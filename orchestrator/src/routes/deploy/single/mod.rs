@@ -3,14 +3,9 @@ mod background;
 mod core;
 mod types;
 
-use axum::{
-    Json,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-};
+use axum::{Json, extract::State, http::HeaderMap};
 use axum_login::AuthSession;
-use serde_json::json;
+use litebin_common::error::ApiError;
 
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
@@ -39,31 +34,21 @@ pub async fn deploy_create(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<DeployRequest>,
-) -> impl IntoResponse {
-    let user_id = match authenticate(&auth_session, &state, &headers, &payload.project_id).await {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-
-    // Validate
-    if let Some(resp) = validate_project_id(&state, &payload).await {
-        return resp;
-    }
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = authenticate(&auth_session, &state, &headers, &payload.project_id).await?;
+    validate_project_id(&state, &payload).await?;
 
     // Check project doesn't already exist
-    let exists: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
+    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
         .bind(&payload.project_id)
         .fetch_one(&state.db)
         .await
-    {
-        Ok(count) => count,
-        Err(e) => {
+        .map_err(|e| {
             tracing::error!(project_id = %payload.project_id, error = %e, "deploy: failed to check project existence");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "database error"}))).into_response();
-        }
-    };
+            ApiError::from(e)
+        })?;
     if exists > 0 {
-        return (StatusCode::CONFLICT, Json(json!({"error": "Project already exists"}))).into_response();
+        return Err(ApiError::conflict("Project already exists"));
     }
 
     execute_deploy(state, user_id, payload, false).await
@@ -88,16 +73,8 @@ pub async fn deploy_update(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<DeployRequest>,
-) -> impl IntoResponse {
-    let user_id = match authenticate(&auth_session, &state, &headers, &payload.project_id).await {
-        Ok(id) => id,
-        Err(resp) => return resp,
-    };
-
-    // Validate
-    if let Some(resp) = validate_project_id(&state, &payload).await {
-        return resp;
-    }
-
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = authenticate(&auth_session, &state, &headers, &payload.project_id).await?;
+    validate_project_id(&state, &payload).await?;
     execute_deploy(state, user_id, payload, true).await
 }

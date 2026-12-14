@@ -7,13 +7,13 @@ pub mod repos;
 pub mod runs;
 pub mod webhook;
 
-use axum::http::StatusCode;
+use litebin_common::error::ApiError;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 /// Split "owner/repo" into its parts, rejecting malformed input (path traversal).
-pub(crate) fn split_repo(full_name: &str) -> Result<(String, String), (StatusCode, String)> {
-    let bad = || (StatusCode::BAD_REQUEST, format!("expected repository as 'owner/repo', got '{full_name}'"));
+pub(crate) fn split_repo(full_name: &str) -> Result<(String, String), ApiError> {
+    let bad = || ApiError::bad_request(format!("expected repository as 'owner/repo', got '{full_name}'"));
     let (owner, repo) = full_name.trim().split_once('/').ok_or_else(bad)?;
     let valid_owner = !owner.is_empty() && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     let valid_repo = !repo.is_empty() && repo.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));

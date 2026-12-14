@@ -1,11 +1,11 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use axum::http::StatusCode;
 use tokio::task::JoinSet;
 
 use crate::AppState;
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::ApiError;
 use litebin_common::types::ProjectStatus;
 
 use crate::routes::manage::helpers::{
@@ -24,32 +24,60 @@ struct StartedService {
     is_public: bool,
 }
 
+/// What a start did so far, shared with its tasks so a failure can undo it. The
+/// locks ignore poisoning: the rollback must still see what a panicked task did.
+#[derive(Default)]
+struct StartTracker {
+    /// `(service, container id)` of every container this start started.
+    started: Mutex<Vec<(String, String)>>,
+    /// Services that entered a create call — a cancelled one may still have
+    /// reached Docker, so cleanup goes by name. Merely inspected containers
+    /// are never listed and never touched.
+    create_attempted: Mutex<HashSet<String>>,
+    /// Services whose old container was removed; their row must not keep stale
+    /// runtime metadata if the replacement fails.
+    removed: Mutex<HashSet<String>>,
+}
+
+impl StartTracker {
+    fn record_started(&self, service: &str, container_id: &str) {
+        litebin_common::sync::lock(&self.started).push((service.to_string(), container_id.to_string()));
+    }
+
+    fn mark_create_attempted(&self, service: &str) {
+        litebin_common::sync::lock(&self.create_attempted).insert(service.to_string());
+    }
+
+    fn mark_removed(&self, service: &str) {
+        litebin_common::sync::lock(&self.removed).insert(service.to_string());
+    }
+}
+
 /// Read + parse compose.yaml (or build the single-service plan from the projects
 /// row), apply background/public rules, host-network gating, dashboard-set
 /// resource overrides, and the allow_raw_ports flag.
 async fn build_run_plan(
     state: &AppState,
     project: &crate::db::models::Project,
-) -> Result<(litebin_common::compose_run::ComposeRunPlan, bool), (StatusCode, String)> {
+) -> Result<(litebin_common::compose_run::ComposeRunPlan, bool), ApiError> {
     let project_id = &project.id;
 
-    // 1. Read + parse compose.yaml, or build single-service plan from projects row
+    // Read + parse compose.yaml, or build single-service plan from projects row
     let extra_env = read_local_project_env(project_id);
     let compose_yaml = litebin_common::docker::DockerManager::read_compose(project_id);
     let is_single_image = compose_yaml.is_none();
     // The single-service fallback would launch the public service's image alone and crash-loop it.
     if is_single_image && crate::routes::manage::handlers::uses_compose_lifecycle(project.deploy_type.as_ref()) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("compose.yaml not found for project '{project_id}' — re-deploy to restore it"),
-        ));
+        return Err(ApiError::internal(format!(
+            "compose.yaml not found for project '{project_id}' — re-deploy to restore it"
+        )));
     }
 
     let mut plan = if let Some(yaml) = compose_yaml {
         let compose = compose_bollard::ComposeParser::parse_with_interpolation(&yaml, &extra_env, true)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid compose.yaml: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("invalid compose.yaml: {e}")))?;
         litebin_common::compose_run::ComposeRunPlan::from_compose(&compose, project_id, &extra_env, None)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("compose error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("compose error: {e}")))?
     } else {
         // Single-service fallback: build from projects row (no compose.yaml)
         let config = litebin_common::types::RunServiceConfig::from_project(project, extra_env);
@@ -72,7 +100,7 @@ async fn build_run_plan(
     let requests_host_network = plan.configs.iter().any(|config| config.host_network);
     if requests_host_network {
         if !project.is_background {
-            return Err((StatusCode::BAD_REQUEST, "host networking is restricted to background projects".into()));
+            return Err(ApiError::bad_request("host networking is restricted to background projects"));
         }
         let authorized = crate::capabilities::has_capability(
             &state.db,
@@ -80,13 +108,13 @@ async fn build_run_plan(
             litebin_common::capabilities::ProjectCapability::HostNetwork,
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
         if !authorized {
-            return Err((StatusCode::FORBIDDEN, "host-network capability was not authorized".into()));
+            return Err(ApiError::forbidden("host-network capability was not authorized"));
         }
         let host = state.docker.host_info().await.ok();
         litebin_common::docker::require_host_network_eligible(host.as_ref().and_then(|info| info.rootless), Some(3))
-            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+            .map_err(|e| ApiError::unprocessable_entity(e.to_string()))?;
     }
 
     // 1b. Apply per-service overrides from project_services (dashboard-set memory/cpu)
@@ -131,7 +159,7 @@ async fn apply_docker_observe(
     project_id: &str,
     plan: &mut litebin_common::compose_run::ComposeRunPlan,
     opts: &mut StartServicesOpts,
-) -> Result<(bool, bool, HashSet<String>), (StatusCode, String)> {
+) -> Result<(bool, bool, HashSet<String>), ApiError> {
     // 1d. Inject read-only Docker observation only for an explicit normalized grant.
     let docker_observe = crate::capabilities::has_capability(
         &state.db,
@@ -139,19 +167,20 @@ async fn apply_docker_observe(
         litebin_common::capabilities::ProjectCapability::DockerObserve,
     )
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+    .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
     let proxy_injected = if docker_observe {
-        plan.inject_docker_observe_proxy(project_id).map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to configure Docker observation proxy: {e}"))
-        })?
+        plan.inject_docker_observe_proxy(project_id)
+            .map_err(|e| ApiError::internal(format!("failed to configure Docker observation proxy: {e}")))?
     } else {
         false
     };
     let host_observers = plan.host_docker_observer_names();
     let current_proxy = if proxy_injected {
-        state.docker.current_docker_observe_proxy(project_id).await.map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to inspect Docker observation proxy: {e}"))
-        })?
+        state
+            .docker
+            .current_docker_observe_proxy(project_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to inspect Docker observation proxy: {e}")))?
     } else {
         None
     };
@@ -175,20 +204,17 @@ async fn apply_docker_observe(
             .docker
             .remove_by_service_name(project_id, litebin_common::types::DOCKER_PROXY_SERVICE, None)
             .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to clean up previous Docker observation proxy: {e}"),
-                )
-            })?;
+            .map_err(|e| ApiError::internal(format!("failed to clean up previous Docker observation proxy: {e}")))?;
     }
     let proxy_created = proxy_injected && !reusable_proxy;
     if proxy_injected {
         // Pre-pull the proxy image (skip if already local; it's not in project_services so the normal pull logic skips it)
         if proxy_created {
-            state.docker.pull_image_with_opts(litebin_common::types::DOCKER_OBSERVE_PROXY_IMAGE, false).await.map_err(
-                |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to prepare Docker observation proxy: {e}")),
-            )?;
+            state
+                .docker
+                .pull_image_with_opts(litebin_common::types::DOCKER_OBSERVE_PROXY_IMAGE, false)
+                .await
+                .map_err(|e| ApiError::internal(format!("failed to prepare Docker observation proxy: {e}")))?;
         }
     }
     Ok((proxy_injected, proxy_created, force_recreate_services))
@@ -202,25 +228,27 @@ async fn ensure_networks(
     proxy_injected: bool,
     full_start: bool,
     connect_orchestrator: bool,
-) -> Result<(), (StatusCode, String)> {
-    // 2. Ensure per-project network + connect Caddy + optionally orchestrator
+) -> Result<(), ApiError> {
+    // Ensure per-project network + connect Caddy + optionally orchestrator
     state
         .docker
         .ensure_project_network(project_id, None)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("network error: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("network error: {e}")))?;
     if proxy_injected {
         let network = litebin_common::types::docker_observe_network_name(project_id, None);
         state
             .docker
             .ensure_named_network(&network)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Docker observation network error: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("Docker observation network error: {e}")))?;
     } else if full_start {
         let network = litebin_common::types::docker_observe_network_name(project_id, None);
-        state.docker.remove_named_network(&network).await.map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to remove Docker observation network: {e}"))
-        })?;
+        state
+            .docker
+            .remove_named_network(&network)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to remove Docker observation network: {e}")))?;
     }
 
     let caddy_container = std::env::var("CADDY_CONTAINER_NAME").unwrap_or_else(|_| "litebin-caddy".into());
@@ -260,7 +288,7 @@ async fn load_existing_containers(
     let mut map = std::collections::HashMap::new();
     for (name, cid, port) in rows {
         if let Some(cid) = cid {
-            map.insert(name, (cid, port.unwrap_or(0) as u16));
+            map.insert(name, (cid, u16::try_from(port.unwrap_or(0)).unwrap_or(0)));
         }
     }
     map
@@ -288,6 +316,37 @@ async fn pull_missing_images(
     }
 }
 
+/// Undo a failed start once its level's tasks are cancelled: stop and remove what
+/// it started, remove by name what a cancelled create may have left behind, and
+/// mark every affected service row as failed.
+async fn rollback_start(
+    state: &AppState,
+    tasks: &mut JoinSet<Result<StartedService, String>>,
+    tracker: &StartTracker,
+    project_id: &str,
+    stop_started: bool,
+) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+
+    // Copies first: a lock guard is not Send, so none is held across the awaits below.
+    let started = litebin_common::sync::lock(&tracker.started).clone();
+    for (_, container_id) in started.iter().rev() {
+        if stop_started {
+            let _ = state.docker.stop_container(container_id).await;
+            tracing::warn!(container_id = %container_id, "rollback: stopped after failure");
+        }
+        let _ = state.docker.remove_container(container_id).await;
+    }
+    let attempted = litebin_common::sync::lock(&tracker.create_attempted).clone();
+    let mut affected = cancellation_cleanup_services(&attempted, &started);
+    for service in &affected {
+        let _ = state.docker.remove_by_service_name(project_id, service, None).await;
+    }
+    affected.extend(litebin_common::sync::lock(&tracker.removed).iter().cloned());
+    mark_replacement_failure(state, project_id, &affected).await;
+}
+
 // ── Core: start_services ─────────────────────────────────────────────────────
 
 /// Start services for a multi-service project from compose.yaml.
@@ -298,7 +357,7 @@ pub async fn start_services(
     state: &AppState,
     project: &crate::db::models::Project,
     mut opts: StartServicesOpts,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), ApiError> {
     let project_id = &project.id;
 
     let (mut plan, is_single_image) = build_run_plan(state, project).await?;
@@ -306,7 +365,7 @@ pub async fn start_services(
         apply_docker_observe(state, project_id, &mut plan, &mut opts).await?;
     ensure_networks(state, project_id, proxy_injected, opts.services.is_none(), opts.connect_orchestrator).await?;
 
-    // 3. Build lookup maps from plan
+    // Build lookup maps from plan
     let mut configs_map: std::collections::HashMap<String, litebin_common::types::RunServiceConfig> =
         plan.configs.iter().map(|c| (c.service_name.clone(), c.clone())).collect();
     let healthy_wait_set: HashSet<String> =
@@ -327,28 +386,17 @@ pub async fn start_services(
         .cloned()
         .collect();
 
-    // 4. Pre-load existing containers from DB (for fast-path)
+    // Pre-load existing containers from DB (for fast-path)
     let existing_containers = load_existing_containers(&state.db, project_id).await;
 
-    // 5. Pull images only for services without existing containers (if requested)
+    // Pull images only for services without existing containers (if requested)
     pull_missing_images(state, &plan, &opts, &force_recreate_services, &existing_containers).await;
 
-    // 6. Start services level by level — parallel within each level
+    // Start services level by level — parallel within each level
     let mut public_container_id = String::new();
     let mut public_mapped_port: u16 = 0;
     let any_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    // Track started containers for rollback
-    let started_containers: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    // Track rows whose old container was actually removed. These rows must not
-    // retain stale runtime metadata if replacement fails later.
-    let removed_services: Arc<std::sync::Mutex<HashSet<String>>> = Arc::new(std::sync::Mutex::new(HashSet::new()));
-    // A cancelled Docker create request may still have reached the daemon even
-    // though no container ID was returned. Track only services that actually
-    // entered a create/recreate call so cancellation cleanup can use names
-    // without touching merely inspected pre-existing containers.
-    let create_attempted_services: Arc<std::sync::Mutex<HashSet<String>>> =
-        Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let tracker = Arc::new(StartTracker::default());
 
     for level in &plan.service_levels {
         let mut tasks: JoinSet<Result<StartedService, String>> = JoinSet::new();
@@ -372,9 +420,7 @@ pub async fn start_services(
             let existing = existing_containers.get(svc_name).cloned();
             let force_recreate = opts.force_recreate || force_recreate_services.contains(svc_name);
             let any_started = any_started.clone();
-            let started_containers = started_containers.clone();
-            let removed_services = removed_services.clone();
-            let create_attempted_services = create_attempted_services.clone();
+            let tracker = tracker.clone();
 
             tasks.spawn(async move {
                 // One-shot already exited 0: treat as done (Compose behavior)
@@ -404,14 +450,11 @@ pub async fn start_services(
                     // Force recreate: always remove + create new
                     if let Some((ref existing_cid, _)) = existing {
                         let _ = docker.stop_container(existing_cid).await;
-                        if docker.remove_container(existing_cid).await.is_ok()
-                            && let Ok(mut removed) = removed_services.lock() {
-                                removed.insert(svc.clone());
-                            }
+                        if docker.remove_container(existing_cid).await.is_ok() {
+                            tracker.mark_removed(&svc);
+                        }
                     }
-                    if let Ok(mut attempted) = create_attempted_services.lock() {
-                        attempted.insert(svc.clone());
-                    }
+                    tracker.mark_create_attempted(&svc);
                     let (id, port) = docker.run_service_container(&run_config).await
                         .map_err(|e| format!("failed to create service '{}': {}", svc, e))?;
                     any_started.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -423,10 +466,9 @@ pub async fn start_services(
                         let env_changed = local_env_recreate_needed(&run_config.project_id);
                         if env_changed {
                             tracing::info!(service = %svc, "env changed, recreating container");
-                            if docker.remove_container(existing_cid).await.is_ok()
-                                && let Ok(mut removed) = removed_services.lock() {
-                                    removed.insert(svc.clone());
-                                }
+                            if docker.remove_container(existing_cid).await.is_ok() {
+                                tracker.mark_removed(&svc);
+                            }
                             // fall through to run_service_container below
                         } else if docker.is_container_running(existing_cid).await.unwrap_or(false) {
                             // Already running — fix stale DB status (e.g. stats polling
@@ -442,10 +484,9 @@ pub async fn start_services(
                             });
                         } else if is_oneshot {
                             // Exited one-shot that did not succeed — recreate below
-                            if docker.remove_container(existing_cid).await.is_ok()
-                                && let Ok(mut removed) = removed_services.lock() {
-                                    removed.insert(svc.clone());
-                                }
+                            if docker.remove_container(existing_cid).await.is_ok() {
+                                tracker.mark_removed(&svc);
+                            }
                         } else {
                             // Stopped — try docker start (fast path)
                             match docker
@@ -454,9 +495,7 @@ pub async fn start_services(
                             {
                                 Ok(()) => {
                                     any_started.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    if let Ok(mut started) = started_containers.lock() {
-                                        started.push((svc.clone(), existing_cid.clone()));
-                                    }
+                                    tracker.record_started(&svc, existing_cid);
                                     // Re-resolve mapped port from Docker (may have been cleared on previous stop)
                                     let actual_port = if existing_port == 0 && run_config.is_public {
                                         docker.inspect_mapped_port(existing_cid).await.ok().flatten().unwrap_or(0)
@@ -491,18 +530,15 @@ pub async fn start_services(
                                 Err(e) => {
                                     tracing::warn!(service = %svc, error = %e, "docker start failed (stale?), recreating");
                                     // Container is gone or broken — remove stale reference and fall through
-                                    if docker.remove_container(existing_cid).await.is_ok()
-                                        && let Ok(mut removed) = removed_services.lock() {
-                                            removed.insert(svc.clone());
-                                        }
+                                    if docker.remove_container(existing_cid).await.is_ok() {
+                                        tracker.mark_removed(&svc);
+                                    }
                                 }
                             }
                         }
                     }
                     // No existing container or start failed — create new
-                    if let Ok(mut attempted) = create_attempted_services.lock() {
-                        attempted.insert(svc.clone());
-                    }
+                    tracker.mark_create_attempted(&svc);
                     let (id, port) = docker.run_service_container(&run_config).await
                         .map_err(|e| format!("failed to create service '{}': {}", svc, e))?;
                     any_started.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -510,9 +546,7 @@ pub async fn start_services(
                 };
 
                 tracing::info!(service = %svc, container_id = %container_id, port = %mapped_port, "service started");
-                if let Ok(mut started) = started_containers.lock() {
-                    started.push((svc.clone(), container_id.clone()));
-                }
+                tracker.record_started(&svc, &container_id);
 
                 if svc == litebin_common::types::DOCKER_PROXY_SERVICE
                     && let Err(e) = docker.wait_for_healthy(&container_id, true).await {
@@ -564,54 +598,16 @@ pub async fn start_services(
                         let port = match state.docker.inspect_mapped_port_for(&started.container_id, "2375/tcp").await {
                             Ok(Some(port)) => port,
                             Ok(None) => {
-                                tasks.abort_all();
-                                while tasks.join_next().await.is_some() {}
-                                let started =
-                                    started_containers.lock().map(|started| started.clone()).unwrap_or_default();
-                                for (_, cid) in started.iter().rev() {
-                                    let _ = state.docker.remove_container(cid).await;
-                                }
-                                let attempted = create_attempted_services
-                                    .lock()
-                                    .map(|attempted| attempted.clone())
-                                    .unwrap_or_default();
-                                for service in cancellation_cleanup_services(&attempted, &started) {
-                                    let _ = state.docker.remove_by_service_name(project_id, &service, None).await;
-                                }
-                                let mut affected =
-                                    removed_services.lock().map(|removed| removed.clone()).unwrap_or_default();
-                                affected.extend(attempted);
-                                affected.extend(started.into_iter().map(|(service, _)| service));
-                                mark_replacement_failure(state, project_id, &affected).await;
-                                return Err((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "Docker observation proxy did not receive its required loopback mapping".into(),
+                                rollback_start(state, &mut tasks, &tracker, project_id, false).await;
+                                return Err(ApiError::internal(
+                                    "Docker observation proxy did not receive its required loopback mapping",
                                 ));
                             }
                             Err(error) => {
-                                tasks.abort_all();
-                                while tasks.join_next().await.is_some() {}
-                                let started =
-                                    started_containers.lock().map(|started| started.clone()).unwrap_or_default();
-                                for (_, cid) in started.iter().rev() {
-                                    let _ = state.docker.remove_container(cid).await;
-                                }
-                                let attempted = create_attempted_services
-                                    .lock()
-                                    .map(|attempted| attempted.clone())
-                                    .unwrap_or_default();
-                                for service in cancellation_cleanup_services(&attempted, &started) {
-                                    let _ = state.docker.remove_by_service_name(project_id, &service, None).await;
-                                }
-                                let mut affected =
-                                    removed_services.lock().map(|removed| removed.clone()).unwrap_or_default();
-                                affected.extend(attempted);
-                                affected.extend(started.into_iter().map(|(service, _)| service));
-                                mark_replacement_failure(state, project_id, &affected).await;
-                                return Err((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    format!("failed to inspect Docker observation proxy mapping: {error}"),
-                                ));
+                                rollback_start(state, &mut tasks, &tracker, project_id, false).await;
+                                return Err(ApiError::internal(format!(
+                                    "failed to inspect Docker observation proxy mapping: {error}"
+                                )));
                             }
                         };
                         for config in configs_map.values_mut() {
@@ -628,28 +624,8 @@ pub async fn start_services(
                 }
                 Ok(Err(e)) => {
                     tracing::error!(error = %e, "service failed to start");
-                    let cleanup_cancelled = should_abort_siblings(opts.rollback_on_failure, proxy_created);
-                    if cleanup_cancelled {
-                        tasks.abort_all();
-                    }
-                    while tasks.join_next().await.is_some() {}
-                    if cleanup_cancelled {
-                        // Collect container IDs, drop guard, then stop/remove (MutexGuard is not Send)
-                        let started = started_containers.lock().map(|s| s.clone()).unwrap_or_default();
-                        for (_, cid) in &started {
-                            let _ = state.docker.stop_container(cid).await;
-                            let _ = state.docker.remove_container(cid).await;
-                            tracing::warn!(cid = %cid, "rollback: stopped after failure");
-                        }
-                        let attempted =
-                            create_attempted_services.lock().map(|attempted| attempted.clone()).unwrap_or_default();
-                        let cleanup_services = cancellation_cleanup_services(&attempted, &started);
-                        for service in &cleanup_services {
-                            let _ = state.docker.remove_by_service_name(project_id, service, None).await;
-                        }
-                        let mut affected = removed_services.lock().map(|removed| removed.clone()).unwrap_or_default();
-                        affected.extend(cleanup_services);
-                        mark_replacement_failure(state, project_id, &affected).await;
+                    if should_abort_siblings(opts.rollback_on_failure, proxy_created) {
+                        rollback_start(state, &mut tasks, &tracker, project_id, true).await;
                         let project_error = if opts.services.is_some() {
                             status::set_project_error_only(&state.db, project_id).await
                         } else {
@@ -665,39 +641,21 @@ pub async fn start_services(
                         if let Err(e) = project_error {
                             tracing::warn!(project_id = %project_id, error = %e, "start services: failed to transition to Error on rollback");
                         }
-                        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+                    } else {
+                        let removed = litebin_common::sync::lock(&tracker.removed).clone();
+                        mark_replacement_failure(state, project_id, &removed).await;
                     }
-                    let affected = removed_services.lock().map(|removed| removed.clone()).unwrap_or_default();
-                    mark_replacement_failure(state, project_id, &affected).await;
-                    return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+                    return Err(ApiError::internal(e));
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "service task panicked");
-                    let cleanup_cancelled = should_abort_siblings(opts.rollback_on_failure, proxy_created);
-                    if cleanup_cancelled {
-                        tasks.abort_all();
-                    }
-                    while tasks.join_next().await.is_some() {}
-                    if cleanup_cancelled {
-                        let started = started_containers.lock().map(|s| s.clone()).unwrap_or_default();
-                        for (_, cid) in &started {
-                            let _ = state.docker.stop_container(cid).await;
-                            let _ = state.docker.remove_container(cid).await;
-                        }
-                        let attempted =
-                            create_attempted_services.lock().map(|attempted| attempted.clone()).unwrap_or_default();
-                        let cleanup_services = cancellation_cleanup_services(&attempted, &started);
-                        for service in &cleanup_services {
-                            let _ = state.docker.remove_by_service_name(project_id, service, None).await;
-                        }
-                        let mut affected = removed_services.lock().map(|removed| removed.clone()).unwrap_or_default();
-                        affected.extend(cleanup_services);
-                        mark_replacement_failure(state, project_id, &affected).await;
+                    if should_abort_siblings(opts.rollback_on_failure, proxy_created) {
+                        rollback_start(state, &mut tasks, &tracker, project_id, true).await;
                     } else {
-                        let affected = removed_services.lock().map(|removed| removed.clone()).unwrap_or_default();
-                        mark_replacement_failure(state, project_id, &affected).await;
+                        let removed = litebin_common::sync::lock(&tracker.removed).clone();
+                        mark_replacement_failure(state, project_id, &removed).await;
                     }
-                    return Err((StatusCode::INTERNAL_SERVER_ERROR, "service task panicked".to_string()));
+                    return Err(ApiError::internal("service task panicked"));
                 }
             }
         }
@@ -705,9 +663,10 @@ pub async fn start_services(
         // If the Docker observation proxy was started in this level, wait for it
         // to be network-ready before starting the next level. Services that
         // mount docker.sock need the proxy to be accepting connections.
-        let proxy_cid = started_containers.lock().ok().and_then(|s| {
-            s.iter().find(|(name, _)| name == litebin_common::types::DOCKER_PROXY_SERVICE).map(|(_, cid)| cid.clone())
-        });
+        let proxy_cid = litebin_common::sync::lock(&tracker.started)
+            .iter()
+            .find(|(name, _)| name == litebin_common::types::DOCKER_PROXY_SERVICE)
+            .map(|(_, cid)| cid.clone());
         if let Some(proxy_cid) = proxy_cid {
             if let Err(e) = state.docker.wait_for_network_ready(&proxy_cid).await {
                 tracing::warn!(error = %e, "Docker observation proxy network readiness timeout, continuing");
@@ -717,7 +676,7 @@ pub async fn start_services(
         }
     }
 
-    // 7. Finalize
+    // Finalize
     write_local_env_snapshot(project_id);
     let now = chrono::Utc::now().timestamp();
 
@@ -725,9 +684,10 @@ pub async fn start_services(
         // Full start: retain denormalized public fields for web projects, then
         // derive the project status from the actual per-service outcomes.
         let single_container_id = if is_single_image {
-            started_containers.lock().ok().and_then(|started| {
-                started.iter().find(|(name, _)| name == "web").map(|(_, container_id)| container_id.clone())
-            })
+            litebin_common::sync::lock(&tracker.started)
+                .iter()
+                .find(|(name, _)| name == "web")
+                .map(|(_, container_id)| container_id.clone())
         } else {
             None
         };
@@ -776,4 +736,30 @@ pub async fn start_services(
 
     tracing::info!(project = %project_id, "all services started");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A service task that panics while recording must not hide what it recorded:
+    /// the rollback reads the tracker afterwards.
+    #[test]
+    fn tracker_keeps_working_after_a_panicked_task() {
+        let tracker = Arc::new(StartTracker::default());
+        let panicked = Arc::clone(&tracker);
+        let _ = std::thread::spawn(move || {
+            let _guard = panicked.started.lock().unwrap();
+            panic!("a service task panicked while recording");
+        })
+        .join();
+        assert!(tracker.started.lock().is_err(), "the lock should be poisoned");
+
+        tracker.record_started("web", "abc");
+        tracker.mark_create_attempted("db");
+        tracker.mark_removed("worker");
+        assert_eq!(*litebin_common::sync::lock(&tracker.started), vec![("web".to_string(), "abc".to_string())]);
+        assert!(litebin_common::sync::lock(&tracker.create_attempted).contains("db"));
+        assert!(litebin_common::sync::lock(&tracker.removed).contains("worker"));
+    }
 }

@@ -1,10 +1,10 @@
 //! Project capability grant helpers.
 
-use axum::http::StatusCode;
 use compose_bollard::{FindingDisposition, analyze_compose_yaml_for_workload};
 use litebin_common::capabilities::{
     ProjectCapability, ProjectCapabilityGrant, ProjectCapabilityStatus, capability_catalog,
 };
+use litebin_common::error::ApiError;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -218,9 +218,9 @@ pub async fn missing_for_start(db: &SqlitePool, project_id: &str) -> Result<Vec<
         .collect())
 }
 
-/// Map a capability helper error into an HTTP response pair.
-pub fn db_err(e: sqlx::Error) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, format!("capability store error: {e}"))
+/// Map a capability helper error into an API error.
+pub fn db_err(e: sqlx::Error) -> ApiError {
+    ApiError::internal(format!("capability store error: {e}"))
 }
 
 #[cfg(test)]

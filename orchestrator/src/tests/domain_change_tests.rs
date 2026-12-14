@@ -1,7 +1,7 @@
 use axum::http::StatusCode;
 use sqlx::SqlitePool;
 
-use crate::tests::helpers::{TEST_SETUP_CODE, test_server_with_db};
+use crate::tests::helpers::{login, test_server_with_db};
 
 async fn seed(db: &SqlitePool) {
     let now = chrono::Utc::now().timestamp();
@@ -30,16 +30,6 @@ async fn seed(db: &SqlitePool) {
     .execute(db)
     .await
     .unwrap();
-}
-
-async fn login(server: &axum_test::TestServer) {
-    server
-        .post("/auth/register")
-        .json(
-            &serde_json::json!({"username": "tester", "password": "test-password-123", "setup_code": TEST_SETUP_CODE}),
-        )
-        .await;
-    server.post("/auth/login").json(&serde_json::json!({"username": "tester", "password": "test-password-123"})).await;
 }
 
 async fn ask(server: &axum_test::TestServer, domain: &str) -> axum_test::TestResponse {
@@ -94,7 +84,7 @@ async fn resolve_all_routes_duplicates_previous_domain() {
 #[tokio::test]
 async fn retire_previous_drops_domain_and_records() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     seed(&db).await;
     sqlx::query("INSERT INTO settings (key, value) VALUES ('previous_domain', 'old.example.net')")
         .execute(&db)
@@ -126,7 +116,7 @@ async fn retire_previous_drops_domain_and_records() {
 #[tokio::test]
 async fn sslip_preview_uses_dns_target() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     seed(&db).await;
     sqlx::query("INSERT INTO settings (key, value) VALUES ('dns_target', '203.0.113.5')").execute(&db).await.unwrap();
 

@@ -70,7 +70,7 @@ impl DockerManager {
             follow: true,
             stdout: true,
             stderr: true,
-            since: since.map(|s| s as i32).unwrap_or(0),
+            since: since.map(|s| i32::try_from(s).unwrap_or(i32::MAX)).unwrap_or(0),
             until: 0,
             timestamps: false,
             tail: "0".to_string(),
@@ -126,7 +126,7 @@ impl DockerManager {
     pub async fn running_container_count(&self) -> anyhow::Result<u32> {
         let containers =
             self.docker.list_containers(Some(ListContainersOptions { all: false, ..Default::default() })).await?;
-        Ok(containers.len() as u32)
+        Ok(u32::try_from(containers.len()).unwrap_or(u32::MAX))
     }
 
     /// List container IDs whose name starts with the given prefix (includes stopped containers).

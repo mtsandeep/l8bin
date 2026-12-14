@@ -1,9 +1,9 @@
-use axum::http::StatusCode;
 use serde::Serialize;
-use std::hash::Hasher;
 
 use crate::AppState;
 use crate::nodes;
+use litebin_common::env_files::{file_hash, snapshot_content_hash};
+use litebin_common::error::ApiError;
 use litebin_common::types::{Node, NodeStatus};
 
 #[derive(Serialize, Default, utoipa::ToSchema)]
@@ -14,23 +14,22 @@ pub struct MessageResponse {
 }
 
 /// Fetch a Node record from the DB by node_id.
-pub async fn get_node_from_db(db: &sqlx::SqlitePool, node_id: &str) -> Result<Node, (StatusCode, String)> {
+pub async fn get_node_from_db(db: &sqlx::SqlitePool, node_id: &str) -> Result<Node, ApiError> {
     sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
         .bind(node_id)
         .fetch_optional(db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("node '{}' not found", node_id)))
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("node '{}' not found", node_id)))
 }
 
 /// Ensure a remote node is reachable before a mutating action against its agent.
 /// Returns the node on success, or a 503 when the node is offline or missing from
 /// the client pool. Delete intentionally bypasses this — a project can always be
 /// removed from the DB even when its node is gone.
-pub async fn ensure_node_reachable(state: &AppState, node_id: &str) -> Result<Node, (StatusCode, String)> {
+pub async fn ensure_node_reachable(state: &AppState, node_id: &str) -> Result<Node, ApiError> {
     let node = get_node_from_db(&state.db, node_id).await?;
     if node.status != NodeStatus::Online || nodes::client::get_node_client(&state.node_clients, node_id).is_err() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, format!("node '{}' is offline", node.name)));
+        return Err(ApiError::service_unavailable(format!("node '{}' is offline", node.name)));
     }
     Ok(node)
 }
@@ -38,19 +37,14 @@ pub async fn ensure_node_reachable(state: &AppState, node_id: &str) -> Result<No
 /// The compose file a remote start or recreate sends with its batch run. The
 /// orchestrator keeps its own copy (written at deploy); a project that reached
 /// the node without one has it taken from the node and kept from here on.
-pub async fn remote_compose_yaml(
-    state: &AppState,
-    node_id: &str,
-    project_id: &str,
-) -> Result<String, (StatusCode, String)> {
-    let not_found = |detail: String| {
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("compose.yaml not found for project '{project_id}': {detail}"))
-    };
+pub async fn remote_compose_yaml(state: &AppState, node_id: &str, project_id: &str) -> Result<String, ApiError> {
+    let not_found =
+        |detail: String| ApiError::internal(format!("compose.yaml not found for project '{project_id}': {detail}"));
     let compose_path = std::path::PathBuf::from("projects").join(project_id).join("compose.yaml");
     match std::fs::read_to_string(&compose_path) {
         Ok(yaml) => return Ok(yaml),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to read compose.yaml: {e}")));
+            return Err(ApiError::internal(format!("failed to read compose.yaml: {e}")));
         }
         Err(_) => {}
     }
@@ -68,33 +62,14 @@ pub async fn remote_compose_yaml(
     };
     ensure_project_dir_and_env(project_id);
     std::fs::write(&compose_path, &yaml)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to write compose.yaml: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("failed to write compose.yaml: {e}")))?;
     tracing::info!(project = project_id, node = node_id, "compose.yaml restored from the node");
     Ok(yaml)
 }
 
 /// Ensure the project-specific directory exists and has a placeholder .env if missing.
 pub fn ensure_project_dir_and_env(project_id: &str) {
-    let project_dir = std::path::PathBuf::from("projects").join(project_id);
-    if let Err(e) = std::fs::create_dir_all(&project_dir) {
-        tracing::error!(project = project_id, error = %e, "failed to create project directory");
-        return;
-    }
-
-    let env_path = project_dir.join(".env");
-    if !env_path.exists() {
-        let placeholder = "# Place your runtime environment variables here\n# These variables are injected directly into your container at startup.\n";
-        if let Err(e) = std::fs::write(&env_path, placeholder) {
-            tracing::error!(project = project_id, error = %e, "failed to create placeholder .env");
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600));
-            }
-            tracing::info!(project = project_id, path = %env_path.display(), "created placeholder .env");
-        }
-    }
+    litebin_common::env_files::ensure_project_dir_and_env(std::path::Path::new("projects"), project_id);
 }
 
 /// Whether a project has enough staged deployment data to start containers.
@@ -167,52 +142,10 @@ pub fn local_env_recreate_needed(project_id: &str) -> bool {
     snapshot_content_hash(&snapshot_path) != 0 && local_env_has_changed(project_id)
 }
 
-/// Line-normalized: a trailing newline must not count as a change.
-fn file_hash(path: &std::path::Path) -> u64 {
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            let normalized = content.lines().collect::<Vec<_>>().join("\n");
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(&normalized, &mut hasher);
-            hasher.finish()
-        }
-        Err(_) => 0,
-    }
-}
-
-fn snapshot_content_hash(path: &std::path::Path) -> u64 {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return 0,
-    };
-    // Skip the header: 4 comment lines + 1 blank line
-    let payload: String = content.lines().skip(5).collect::<Vec<_>>().join("\n");
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&payload, &mut hasher);
-    hasher.finish()
-}
-
 /// Write .env.l8bin snapshot — a copy of the current .env with a header.
 /// Called after successfully creating a container with injected env vars.
 pub fn write_local_env_snapshot(project_id: &str) {
-    let env_path = std::path::PathBuf::from("projects").join(project_id).join(".env");
-    let snapshot_path = std::path::PathBuf::from("projects").join(project_id).join(".env.l8bin");
-
-    let content = match std::fs::read_to_string(&env_path) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    let header = "# Auto-generated by LiteBin — do not edit manually.\n\
-        # This records the env vars last injected into your container.\n\
-        # Compare with .env to see pending changes.\n\
-        # Docs: https://github.com/mtsandeep/l8bin/blob/main/docs/env-secrets.md\n";
-
-    if let Err(e) = std::fs::write(&snapshot_path, format!("{}\n{}", header, content)) {
-        tracing::warn!(project = project_id, error = %e, "failed to write .env.l8bin snapshot");
-    } else {
-        tracing::info!(project = project_id, "wrote .env.l8bin snapshot");
-    }
+    litebin_common::env_files::write_env_snapshot(std::path::Path::new("projects"), project_id);
 }
 
 /// Check whether any project row on the given node references `image` via
@@ -433,7 +366,7 @@ pub async fn sync_caddy(state: &AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_hash, project_is_staged, snapshot_content_hash};
+    use super::project_is_staged;
     use litebin_common::types::ProjectStatus;
 
     fn sample_project(id: &str, image: Option<&str>) -> crate::db::models::Project {
@@ -477,52 +410,6 @@ mod tests {
     #[test]
     fn not_staged_without_image_or_compose() {
         assert!(!project_is_staged(&sample_project("p-missing-stage", None)));
-    }
-
-    /// Snapshot round-trip must not report pending.
-    #[test]
-    fn snapshot_round_trip_is_not_pending() {
-        let dir = std::env::temp_dir().join(format!("l8b-env-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(".env"),
-            "A=\"1\"
-B=\"2\"
-",
-        )
-        .unwrap();
-
-        let env_path = dir.join(".env");
-        let content = std::fs::read_to_string(&env_path).unwrap();
-        let header = "# h1
-# h2
-# h3
-# h4
-";
-        std::fs::write(
-            dir.join(".env.l8bin"),
-            format!(
-                "{header}
-{content}"
-            ),
-        )
-        .unwrap();
-
-        let env_hash = file_hash(&env_path);
-        let snapshot_hash = snapshot_content_hash(&dir.join(".env.l8bin"));
-        assert_eq!(env_hash, snapshot_hash, "snapshot content must hash equal to .env");
-        assert_ne!(env_hash, 0);
-
-        std::fs::write(
-            &env_path,
-            "A=\"1\"
-B=\"changed\"
-",
-        )
-        .unwrap();
-        assert_ne!(file_hash(&env_path), snapshot_hash);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// DB-backed tests for `image_referenced_by_other_projects`.

@@ -1,7 +1,8 @@
-use axum::{Json, extract::Path, extract::State, http::StatusCode};
+use axum::{Json, extract::Path, extract::State};
 
 use crate::AppState;
 use crate::nodes;
+use litebin_common::error::{ApiError, error_message};
 use litebin_common::types::NodeStatus;
 
 use crate::routes::manage::helpers::{MessageResponse, cleanup_unused_image, get_node_from_db, sync_caddy};
@@ -14,7 +15,7 @@ use super::shared::uses_compose_lifecycle;
 pub(crate) async fn cleanup_project_containers(
     state: &AppState,
     project: &crate::db::models::Project,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), ApiError> {
     let project_id = &project.id;
     let is_local = project.node_id.as_deref().map(|n| n == "local").unwrap_or(true);
 
@@ -28,7 +29,9 @@ pub(crate) async fn cleanup_project_containers(
             }
         }
     } else {
-        let node_id = project.node_id.as_deref().unwrap();
+        let Some(node_id) = project.node_id.as_deref() else {
+            return Err(ApiError::bad_request("project has no node"));
+        };
         let volumes = build_volume_list(&state.db, project).await;
 
         let reachable = match get_node_from_db(&state.db, node_id).await {
@@ -41,7 +44,7 @@ pub(crate) async fn cleanup_project_containers(
         if reachable {
             let agent = nodes::client::AgentClient::resolve(state, node_id)
                 .await
-                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+                .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
             if let Err(e) = agent
                 .cleanup(&litebin_common::agent_api::CleanupRequest {
                     project_id: project_id.clone(),
@@ -52,9 +55,9 @@ pub(crate) async fn cleanup_project_containers(
             {
                 return Err(match e {
                     nodes::client::AgentClientError::Status { code, body } => {
-                        (StatusCode::BAD_GATEWAY, format!("agent cleanup returned {code}: {body}"))
+                        ApiError::bad_gateway(format!("agent cleanup returned {code}: {}", error_message(&body)))
                     }
-                    e => (StatusCode::SERVICE_UNAVAILABLE, format!("agent cleanup failed: {e}")),
+                    e => ApiError::service_unavailable(format!("agent cleanup failed: {e}")),
                 });
             }
         } else {
@@ -118,13 +121,12 @@ pub(crate) async fn build_volume_list(db: &sqlx::SqlitePool, project: &crate::db
 pub async fn delete_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+) -> Result<Json<MessageResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     // Demo parents: tear down the demo (instances FK-block this DELETE).
     // Demo instances pass through — deleting one directly just removes it.
@@ -148,11 +150,7 @@ pub async fn delete_project(
     let unique_images: std::collections::HashSet<String> = image_refs.into_iter().collect();
 
     // Delete from DB (cascades project_services)
-    sqlx::query("DELETE FROM projects WHERE id = ?")
-        .bind(&project_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+    sqlx::query("DELETE FROM projects WHERE id = ?").bind(&project_id).execute(&state.db).await?;
 
     // Clean up images that no longer have any referencing project
     for image in &unique_images {

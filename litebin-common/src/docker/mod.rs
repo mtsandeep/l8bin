@@ -6,6 +6,8 @@ use std::time::Duration;
 use bollard::Docker;
 use serde::{Deserialize, Serialize};
 
+use crate::sync;
+
 mod container;
 mod image;
 mod scan;
@@ -167,6 +169,7 @@ impl DockerManager {
 
     /// Create a DockerManager without connecting to the Docker socket — for use in tests only.
     pub fn new_for_tests() -> Self {
+        #[allow(clippy::expect_used)] // the address is a constant, valid URL
         let docker = Docker::connect_with_http("http://127.0.0.1:1", 4, bollard::API_DEFAULT_VERSION)
             .expect("http docker client");
         Self {
@@ -187,23 +190,23 @@ impl DockerManager {
     /// Set the hostnames mapped to the host gateway in created project containers.
     /// Refreshable at runtime (e.g. after a platform domain change).
     pub fn set_host_aliases(&self, aliases: Vec<String>) {
-        *self.host_aliases.write().unwrap() = aliases;
+        *sync::write(&self.host_aliases) = aliases;
     }
 
     pub fn host_aliases(&self) -> Vec<String> {
-        self.host_aliases.read().unwrap().clone()
+        sync::read(&self.host_aliases).clone()
     }
 
     /// Configure the per-container DNS server list (split-DNS resolver first,
     /// fallbacks after). `None` disables injection.
     pub fn set_dns_servers(&self, servers: Option<Vec<String>>) {
-        *self.dns_servers.write().unwrap() = servers;
+        *sync::write(&self.dns_servers) = servers;
     }
 
     /// Servers to inject right now: `Some` only when configured and the
     /// resolver health gate is open.
     pub fn effective_dns_servers(&self) -> Option<Vec<String>> {
-        let servers = self.dns_servers.read().unwrap().clone()?;
+        let servers = sync::read(&self.dns_servers).clone()?;
         self.split_dns_healthy.load(Ordering::Relaxed).then_some(servers)
     }
 
@@ -529,6 +532,6 @@ pub struct DiskUsage {
 }
 
 pub fn is_port_ready(port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(&format!("127.0.0.1:{}", port).parse().unwrap(), Duration::from_millis(200))
-        .is_ok()
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }

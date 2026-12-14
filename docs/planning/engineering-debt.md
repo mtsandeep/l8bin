@@ -125,16 +125,16 @@ match docker.stop_container(id).await {
 
 ### Considerations
 
-- `DockerManager` methods are called from axum handlers that return `impl IntoResponse` — these already use `match` for error mapping, so the change is mostly mechanical.
+- `DockerManager` methods are called from axum handlers that return `Result<_, ApiError>` — these already use `map_err` for error mapping, so the change is mostly mechanical.
 - `DbError` would replace `is_unique_constraint()` helper in `validation.rs` with `DbError::UniqueConstraint` variant.
 - `CloudflareError` would replace the `code == Some(81057)` check with `CloudflareError::DuplicateRecord`.
 - The `orchestrator` → `agent` HTTP calls use `reqwest` — these already have a minimal typed error (`AgentClientError` in `orchestrator/src/nodes/client.rs`, see [agent-api.md](../dev/development.md)). This effort should fold it into the fuller `ClientError` design.
 - Callers outside the workspace (none currently) would need the error types re-exported from `litebin-common`.
-- Beyond the internal errors above, ~60 orchestrator handler files return `(StatusCode, String)` — the same effort should introduce one `ApiError` enum with a central `IntoResponse` impl so error response shapes are consistent for the dashboard. Agent side: every Docker failure flattens to an opaque 500 (`lifecycle.rs`), NotFound→200 exists in exactly one handler, the same failure maps to 500/502/503 depending on the handler, and `ComposeError` is erased to anyhow in `compose_run.rs` (an unparseable compose silently reads as "no public service" in caddy route rebuild).
+- The HTTP side is done: handlers return `litebin_common::error::ApiError`, which renders `{"error": "…"}` and logs 5xx. What is left is above it: `From<DockerError> for ApiError` so a Docker failure keeps its kind (NotFound → 404) instead of becoming an opaque 500, and the same for `DbError` in place of the string-prefix match in `From<sqlx::Error>`. Agent side: every Docker failure still flattens to an opaque 500 (`lifecycle.rs`), NotFound→200 exists in exactly one handler, the same failure maps to 500/502/503 depending on the handler, and `ComposeError` is erased to anyhow in `compose_run.rs` (an unparseable compose silently reads as "no public service" in caddy route rebuild).
 
 ### Priority
 
-Medium — still code quality / ergonomics only (no behavioral changes), but it unlocks consistent dashboard error handling across the `(StatusCode, String)` handler signatures. The wire-contract dependency is resolved (see [agent-api.md](../dev/development.md)).
+Medium — still code quality / ergonomics only (no behavioral changes). Consistent error response shapes are in place (`ApiError`); the remaining value is typed internal errors. The wire-contract dependency is resolved (see [agent-api.md](../dev/development.md)).
 
 ---
 

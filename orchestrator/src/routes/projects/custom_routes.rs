@@ -1,10 +1,9 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
 };
 use axum_login::AuthSession;
+use litebin_common::error::ApiError;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
@@ -51,26 +50,19 @@ pub async fn list_routes(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-            .into_response();
+) -> Result<Json<Vec<ProjectRouteResponse>>, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
     }
 
-    let routes: Vec<ProjectRouteResponse> = match sqlx::query_as(
-        "SELECT id, project_id, route_type, path, subdomain, upstream, priority, created_at FROM project_routes WHERE project_id = ? ORDER BY priority, created_at"
+    let routes: Vec<ProjectRouteResponse> = sqlx::query_as(
+        "SELECT id, project_id, route_type, path, subdomain, upstream, priority, created_at FROM project_routes WHERE project_id = ? ORDER BY priority, created_at",
     )
     .bind(&project_id)
     .fetch_all(&state.db)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")}))).into_response();
-        }
-    };
+    .await?;
 
-    (StatusCode::OK, Json(routes)).into_response()
+    Ok(Json(routes))
 }
 
 #[utoipa::path(
@@ -96,51 +88,35 @@ pub async fn create_route(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(payload): Json<CreateRouteRequest>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-            .into_response();
+) -> Result<Json<ProjectRouteResponse>, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
     }
 
-    let is_background: Option<bool> = match sqlx::query_scalar("SELECT is_background FROM projects WHERE id = ?")
+    let is_background: Option<bool> = sqlx::query_scalar("SELECT is_background FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
         .await
-    {
-        Ok(value) => value,
-        Err(e) => {
+        .map_err(|e| {
             tracing::error!(project_id = %project_id, error = %e, "create route: failed to read project");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"})))
-                .into_response();
-        }
-    };
+            ApiError::from(e)
+        })?;
     match is_background {
-        None => {
-            return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Project not found"}))).into_response();
-        }
-        Some(true) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "background projects cannot configure HTTP routes"})),
-            )
-                .into_response();
-        }
+        None => return Err(ApiError::not_found("Project not found")),
+        Some(true) => return Err(ApiError::bad_request("background projects cannot configure HTTP routes")),
         Some(false) => {}
     }
 
     if payload.route_type != "path" && payload.route_type != "alias" {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "route_type must be 'path' or 'alias'"})))
-            .into_response();
+        return Err(ApiError::bad_request("route_type must be 'path' or 'alias'"));
     }
 
     if payload.route_type == "path" && payload.path.is_none() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "path is required for path-based routes"})))
-            .into_response();
+        return Err(ApiError::bad_request("path is required for path-based routes"));
     }
 
     if payload.route_type == "alias" && payload.subdomain.is_none() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "subdomain is required for alias routes"})))
-            .into_response();
+        return Err(ApiError::bad_request("subdomain is required for alias routes"));
     }
 
     // Reject alias values that conflict with existing project IDs or other aliases
@@ -148,26 +124,22 @@ pub async fn create_route(
         let alias = payload.subdomain.as_deref().unwrap_or("");
         if !alias.is_empty() {
             // Check against project IDs
-            let conflicts = match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM projects WHERE id = ?")
+            let conflicts = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM projects WHERE id = ?")
                 .bind(alias)
                 .fetch_one(&state.db)
                 .await
-            {
-                Ok(count) => count,
-                Err(e) => {
+                .map_err(|e| {
                     tracing::error!(alias = %alias, error = %e, "create route: failed to check project ID conflict");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "database error"})))
-                        .into_response();
-                }
-            };
+                    ApiError::from(e)
+                })?;
 
             if conflicts > 0 {
-                return (StatusCode::CONFLICT, Json(serde_json::json!({"error": format!("alias '{}' conflicts with an existing project ID", alias)}))).into_response();
+                return Err(ApiError::conflict(format!("alias '{}' conflicts with an existing project ID", alias)));
             }
 
             // Check against existing aliases on other projects
             let existing: Option<String> = sqlx::query_scalar(
-                "SELECT project_id FROM project_routes WHERE route_type = 'alias' AND subdomain = ? AND project_id != ? LIMIT 1"
+                "SELECT project_id FROM project_routes WHERE route_type = 'alias' AND subdomain = ? AND project_id != ? LIMIT 1",
             )
             .bind(alias)
             .bind(&project_id)
@@ -176,7 +148,10 @@ pub async fn create_route(
             .unwrap_or(None);
 
             if let Some(other_pid) = existing {
-                return (StatusCode::CONFLICT, Json(serde_json::json!({"error": format!("alias '{}' is already used by project '{}'", alias, other_pid)}))).into_response();
+                return Err(ApiError::conflict(format!(
+                    "alias '{}' is already used by project '{}'",
+                    alias, other_pid
+                )));
             }
         }
     }
@@ -185,8 +160,8 @@ pub async fn create_route(
     let now = chrono::Utc::now().timestamp();
     let priority = payload.priority.unwrap_or(100);
 
-    if let Err(e) = sqlx::query(
-        "INSERT INTO project_routes (id, project_id, route_type, path, subdomain, upstream, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    sqlx::query(
+        "INSERT INTO project_routes (id, project_id, route_type, path, subdomain, upstream, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&project_id)
@@ -197,28 +172,21 @@ pub async fn create_route(
     .bind(priority)
     .bind(now)
     .execute(&state.db)
-    .await
-    {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")}))).into_response();
-    }
+    .await?;
 
     // Trigger Caddy resync
     let _ = state.route_sync_tx.send(());
 
-    (
-        StatusCode::OK,
-        Json(ProjectRouteResponse {
-            id,
-            project_id,
-            route_type: payload.route_type,
-            path: payload.path,
-            subdomain: payload.subdomain,
-            upstream: payload.upstream,
-            priority,
-            created_at: now,
-        }),
-    )
-        .into_response()
+    Ok(Json(ProjectRouteResponse {
+        id,
+        project_id,
+        route_type: payload.route_type,
+        path: payload.path,
+        subdomain: payload.subdomain,
+        upstream: payload.upstream,
+        priority,
+        created_at: now,
+    }))
 }
 
 #[utoipa::path(
@@ -242,28 +210,22 @@ pub async fn delete_route(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Path((project_id, route_id)): Path<(String, String)>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-            .into_response();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
     }
 
     let result = sqlx::query("DELETE FROM project_routes WHERE id = ? AND project_id = ?")
         .bind(&route_id)
         .bind(&project_id)
         .execute(&state.db)
-        .await;
+        .await?;
 
-    match result {
-        Ok(row) if row.rows_affected() > 0 => {
-            // Trigger Caddy resync
-            let _ = state.route_sync_tx.send(());
-            (StatusCode::OK, Json(serde_json::json!({"deleted": true}))).into_response()
-        }
-        Ok(_) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Route not found"}))).into_response(),
-        Err(e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")})))
-                .into_response()
-        }
+    if result.rows_affected() > 0 {
+        // Trigger Caddy resync
+        let _ = state.route_sync_tx.send(());
+        Ok(Json(serde_json::json!({"deleted": true})))
+    } else {
+        Err(ApiError::not_found("Route not found"))
     }
 }

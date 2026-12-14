@@ -3,16 +3,13 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
-    response::IntoResponse,
 };
 use serde::Deserialize;
 
 use crate::AppState;
 use crate::github;
 use crate::github::repos::{BranchSummary, RepoDetail, RepoPage};
-
-use super::connect::gh_error;
+use litebin_common::error::ApiError;
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct RepoListQuery {
@@ -38,51 +35,43 @@ pub struct RepoListQuery {
     tag = "github",
     security(("session_auth" = [])),
 )]
-pub async fn list_repos(State(state): State<AppState>, Query(params): Query<RepoListQuery>) -> impl IntoResponse {
+pub async fn list_repos(
+    State(state): State<AppState>,
+    Query(params): Query<RepoListQuery>,
+) -> Result<Json<RepoPage>, ApiError> {
     let page = params.page.unwrap_or(1).max(1);
-    let client = match github::client_for_link(&state.db, params.connection_id, params.installation_id).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+    let client = github::client_for_link(&state.db, params.connection_id, params.installation_id).await?;
 
     // Org installs with "all repositories" can be sorted by GitHub directly.
     let org: Option<(String,)> = match params.installation_id {
-        Some(inst_id) => match sqlx::query_as(
-            "SELECT account_login FROM github_installations \
-             WHERE id = ? AND account_type = 'Organization' AND repository_selection = 'all'",
-        )
-        .bind(inst_id)
-        .fetch_optional(&state.db)
-        .await
-        {
-            Ok(found) => found,
-            Err(e) => {
-                return gh_error(github::GitHubApiError::Api { status: 500, message: e.to_string() }).into_response();
-            }
-        },
+        Some(inst_id) => {
+            sqlx::query_as(
+                "SELECT account_login FROM github_installations \
+                 WHERE id = ? AND account_type = 'Organization' AND repository_selection = 'all'",
+            )
+            .bind(inst_id)
+            .fetch_optional(&state.db)
+            .await?
+        }
         None => None,
     };
 
-    let result = match org {
+    let page = match org {
         Some((login,)) => match client.list_org_repos(&login, page).await {
-            Ok(page) => Ok(page),
+            Ok(page) => page,
             Err(err) => {
                 // Sorting is an optimisation: fall back to the page walk if this org can't serve it.
                 if matches!(err, github::GitHubApiError::AuthExpired | github::GitHubApiError::RateLimited) {
-                    Err(err)
-                } else {
-                    client.list_installation_repos(page).await
+                    return Err(err.into());
                 }
+                client.list_installation_repos(page).await?
             }
         },
-        None if params.installation_id.is_some() => client.list_installation_repos(page).await,
-        None => client.list_repos(page).await,
+        None if params.installation_id.is_some() => client.list_installation_repos(page).await?,
+        None => client.list_repos(page).await?,
     };
 
-    match result {
-        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
-        Err(e) => gh_error(e).into_response(),
-    }
+    Ok(Json(page))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -116,16 +105,11 @@ pub async fn repo_detail(
     State(state): State<AppState>,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<RepoDetailQuery>,
-) -> impl IntoResponse {
-    let client = match github::client_for_link(&state.db, params.connection_id, params.installation_id).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+) -> Result<Json<RepoDetail>, ApiError> {
+    let client = github::client_for_link(&state.db, params.connection_id, params.installation_id).await?;
     let path = params.path.as_deref().filter(|p| !p.trim().is_empty()).map(str::to_string);
-    match client.repo_detail(&owner, &repo, path.as_deref()).await {
-        Ok(detail) => (StatusCode::OK, Json(detail)).into_response(),
-        Err(e) => gh_error(e).into_response(),
-    }
+    let detail = client.repo_detail(&owner, &repo, path.as_deref()).await?;
+    Ok(Json(detail))
 }
 
 #[utoipa::path(
@@ -148,13 +132,8 @@ pub async fn list_branches(
     State(state): State<AppState>,
     Path((owner, repo)): Path<(String, String)>,
     Query(params): Query<RepoDetailQuery>,
-) -> impl IntoResponse {
-    let client = match github::client_for_link(&state.db, params.connection_id, params.installation_id).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
-    match client.list_branches(&owner, &repo).await {
-        Ok(branches) => (StatusCode::OK, Json(branches)).into_response(),
-        Err(e) => gh_error(e).into_response(),
-    }
+) -> Result<Json<Vec<BranchSummary>>, ApiError> {
+    let client = github::client_for_link(&state.db, params.connection_id, params.installation_id).await?;
+    let branches = client.list_branches(&owner, &repo).await?;
+    Ok(Json(branches))
 }

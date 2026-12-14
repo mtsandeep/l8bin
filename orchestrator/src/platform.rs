@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use sqlx::SqlitePool;
 
 use crate::config::Config;
+use litebin_common::sync;
 
 #[derive(Debug, Clone)]
 pub struct PlatformSettings {
@@ -46,30 +47,30 @@ impl PlatformHandle {
     }
 
     pub fn snapshot(&self) -> PlatformSettings {
-        self.inner.read().expect("platform settings lock").clone()
+        sync::read(&self.inner).clone()
     }
 
     pub fn domain(&self) -> String {
-        self.inner.read().expect("platform settings lock").domain.clone()
+        sync::read(&self.inner).domain.clone()
     }
 
     pub fn dashboard_subdomain(&self) -> String {
-        self.inner.read().expect("platform settings lock").dashboard_subdomain.clone()
+        sync::read(&self.inner).dashboard_subdomain.clone()
     }
 
     pub fn poke_subdomain(&self) -> String {
-        self.inner.read().expect("platform settings lock").poke_subdomain.clone()
+        sync::read(&self.inner).poke_subdomain.clone()
     }
 
     pub fn dns_target(&self) -> String {
-        self.inner.read().expect("platform settings lock").dns_target.clone()
+        sync::read(&self.inner).dns_target.clone()
     }
 
     pub fn update<F>(&self, f: F)
     where
         F: FnOnce(&mut PlatformSettings),
     {
-        let mut guard = self.inner.write().expect("platform settings lock");
+        let mut guard = sync::write(&self.inner);
         f(&mut guard);
     }
 

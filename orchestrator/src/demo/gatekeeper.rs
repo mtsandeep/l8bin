@@ -532,7 +532,7 @@ async fn proxy_session(
         return page(PENDING_TITLE, PENDING_MSG, None, true, true);
     }
 
-    let Some(port) = instance.internal_port.map(|p| p as u16) else {
+    let Some(port) = instance.internal_port.map(|p| u16::try_from(p).unwrap_or(0)) else {
         return page("Demo unavailable", "This demo instance has no routed port.", Some(10), false, false);
     };
     let upstream = format!("{}:{}", litebin_common::types::container_name(&instance.id, "web", None), port);
@@ -614,7 +614,7 @@ async fn instance_answers(state: &AppState, instance: &Project) -> bool {
             None => return false,
         }
     } else {
-        match instance.internal_port.map(|p| p as u16) {
+        match instance.internal_port.map(|p| u16::try_from(p).unwrap_or(0)) {
             Some(port) => {
                 format!("http://{}:{}/", litebin_common::types::container_name(&instance.id, "web", None), port)
             }
@@ -676,6 +676,8 @@ async fn status_endpoint(state: &AppState, headers: &HeaderMap, config: &DemoCon
                 .flatten();
             match instance.as_ref().map(|p| &p.status) {
                 Some(ProjectStatus::Running | ProjectStatus::Degraded) => {
+                    // The match above proves `instance` is present in this arm.
+                    #[allow(clippy::unwrap_used)]
                     let ready = instance_answers(state, instance.as_ref().unwrap()).await;
                     serde_json::json!({ "state": if ready { "ready" } else { "pending" }, "expires_at": session.expires_at })
                 }
@@ -703,6 +705,8 @@ async fn redirect_to_demo_host(state: &AppState, parent_id: &str) -> Response {
     let host = parent
         .and_then(|p| p.custom_domain.clone())
         .unwrap_or_else(|| format!("{parent_id}.{}", state.platform.domain()));
+    // The status and header are constants; the builder cannot fail.
+    #[allow(clippy::unwrap_used)]
     Response::builder()
         .status(StatusCode::MOVED_PERMANENTLY)
         .header(header::LOCATION, format!("https://{host}/"))

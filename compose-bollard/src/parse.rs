@@ -283,7 +283,7 @@ impl ComposeService {
     pub fn nano_cpus(&self) -> Option<i64> {
         self.cpus.as_ref().and_then(|v| {
             let cpus = v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))?;
-            Some((cpus * 1_000_000_000.0) as i64)
+            float_to_i64(cpus * 1_000_000_000.0)
         })
     }
 
@@ -316,6 +316,18 @@ impl ComposeService {
     }
 }
 
+/// `value` truncated toward zero, or `None` when it is not finite or lies outside the type's range.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn float_to_i64(value: f64) -> Option<i64> {
+    (value >= i64::MIN as f64 && value < i64::MAX as f64).then_some(value as i64)
+}
+
+/// `value` truncated toward zero, or `None` when it is not finite or lies outside the type's range.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn float_to_u64(value: f64) -> Option<u64> {
+    (value >= 0.0 && value < u64::MAX as f64).then_some(value as u64)
+}
+
 /// Parse a memory size string like "512m", "1g", "256MB", "2GB" into bytes.
 fn parse_memory_size(s: &str) -> Option<u64> {
     let s = s.trim();
@@ -337,5 +349,5 @@ fn parse_memory_size(s: &str) -> Option<u64> {
         (s, 1)
     };
     let num: f64 = num_str.trim().parse().ok()?;
-    Some((num * multiplier as f64) as u64)
+    float_to_u64(num * multiplier as f64)
 }

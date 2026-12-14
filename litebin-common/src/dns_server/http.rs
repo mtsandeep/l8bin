@@ -11,6 +11,8 @@ use axum::{Json, Router};
 use sha2::{Digest, Sha256};
 
 use super::SharedZone;
+use crate::error::ApiError;
+use crate::sync;
 
 pub struct HttpState {
     pub zone: SharedZone,
@@ -19,7 +21,11 @@ pub struct HttpState {
 
 pub async fn serve(listen: std::net::SocketAddr, zone: SharedZone, push_token: Option<String>) -> anyhow::Result<()> {
     let state = Arc::new(HttpState { zone, push_token });
-    let app = Router::new().route("/health", get(health)).route("/load", post(load)).with_state(state);
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/load", post(load))
+        .layer(axum::middleware::from_fn(crate::error::label_request))
+        .with_state(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "dns zone-push http listening");
     axum::serve(listener, app).await?;
@@ -27,7 +33,7 @@ pub async fn serve(listen: std::net::SocketAddr, zone: SharedZone, push_token: O
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Json<serde_json::Value> {
-    let zone = state.zone.read().expect("zone lock");
+    let zone = sync::read(&state.zone);
     Json(serde_json::json!({
         "zone_sha256": zone.hash_hex(),
         "answer_ip": zone.answer_ip,
@@ -40,9 +46,9 @@ async fn load(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<StatusCode, (StatusCode, &'static str)> {
+) -> Result<StatusCode, ApiError> {
     let Some(expected) = state.push_token.as_deref() else {
-        return Err((StatusCode::FORBIDDEN, "zone push disabled (no token configured)"));
+        return Err(ApiError::forbidden("zone push disabled (no token configured)"));
     };
     let presented = headers
         .get(AUTHORIZATION)
@@ -51,11 +57,11 @@ async fn load(
         .unwrap_or_default();
     // Constant-time-ish compare: hash both sides before eq.
     if Sha256::digest(presented.as_bytes()) != Sha256::digest(expected.as_bytes()) {
-        return Err((StatusCode::UNAUTHORIZED, "invalid token"));
+        return Err(ApiError::unauthorized("invalid token"));
     }
     let incoming: super::ZoneSpec =
-        serde_json::from_slice(&body).map_err(|_| (StatusCode::BAD_REQUEST, "invalid zone JSON"))?;
-    let mut zone = state.zone.write().expect("zone lock");
+        serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("invalid zone JSON"))?;
+    let mut zone = sync::write(&state.zone);
     if zone.hash_hex() == incoming.hash_hex() {
         return Ok(StatusCode::NO_CONTENT);
     }

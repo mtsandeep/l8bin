@@ -1,12 +1,13 @@
 //! GitHub connection lifecycle.
 
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use axum::{Json, extract::State, http::StatusCode};
 use axum_login::AuthSession;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::github::{self, GitHubApiError};
+use litebin_common::error::ApiError;
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ConnectionStatus {
@@ -39,10 +40,6 @@ pub struct PatConnected {
     pub warnings: Vec<String>,
 }
 
-fn db_err(e: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("database error: {e}")})))
-}
-
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ConnectionSummary {
     pub id: i64,
@@ -65,11 +62,8 @@ pub struct ConnectionSummary {
     tag = "github",
     security(("session_auth" = [])),
 )]
-pub async fn list_connections(State(state): State<AppState>) -> impl IntoResponse {
-    let conns = match github::list_connections(&state.db).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+pub async fn list_connections(State(state): State<AppState>) -> Result<Json<Vec<ConnectionSummary>>, ApiError> {
+    let conns = github::list_connections(&state.db).await?;
     let installations = load_installations(&state.db).await;
     let out: Vec<ConnectionSummary> = conns
         .into_iter()
@@ -82,7 +76,7 @@ pub async fn list_connections(State(state): State<AppState>) -> impl IntoRespons
             installations: installations.iter().filter(|i| i.connection_id == c.id).cloned().collect(),
         })
         .collect();
-    (StatusCode::OK, Json(out)).into_response()
+    Ok(Json(out))
 }
 
 /// DB snapshot of installations.
@@ -120,48 +114,44 @@ pub(crate) async fn load_installations(db: &sqlx::SqlitePool) -> Vec<Installatio
     tag = "github",
     security(("session_auth" = [])),
 )]
-pub async fn connection_status(State(state): State<AppState>) -> impl IntoResponse {
-    let conns = match github::list_connections(&state.db).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+pub async fn connection_status(State(state): State<AppState>) -> Result<Json<ConnectionStatus>, ApiError> {
+    let conns = github::list_connections(&state.db).await?;
     if conns.is_empty() {
-        return Json(ConnectionStatus {
+        return Ok(Json(ConnectionStatus {
             connected: false,
             mode: None,
             login: None,
             status: None,
             status_message: None,
-        })
-        .into_response();
+        }));
     }
     // A pending manifest flow must not read as connected.
     let active = conns.iter().find(|c| c.has_credentials() && c.status != "disconnected");
     let pending = conns.iter().find(|c| c.status == "pending");
-    match (active, pending) {
-        (Some(c), _) => Json(ConnectionStatus {
+    let body = match (active, pending) {
+        (Some(c), _) => ConnectionStatus {
             connected: true,
             mode: Some(c.mode.clone()),
             login: if c.mode == "pat" { c.pat_login.clone() } else { c.app_slug.clone() },
             status: Some(c.status.clone()),
             status_message: c.status_message.clone(),
-        }),
-        (None, Some(p)) => Json(ConnectionStatus {
+        },
+        (None, Some(p)) => ConnectionStatus {
             connected: false,
             mode: Some(p.mode.clone()),
             login: None,
             status: Some("pending".into()),
             status_message: None,
-        }),
-        (None, None) => Json(ConnectionStatus {
+        },
+        (None, None) => ConnectionStatus {
             connected: false,
             mode: conns.first().map(|c| c.mode.clone()),
             login: None,
             status: conns.first().map(|c| c.status.clone()),
             status_message: conns.first().and_then(|c| c.status_message.clone()),
-        }),
-    }
-    .into_response()
+        },
+    };
+    Ok(Json(body))
 }
 
 #[utoipa::path(
@@ -182,38 +172,27 @@ pub async fn connect_pat(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Json(payload): Json<PatRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<PatConnected>, ApiError> {
     let token = payload.token.trim().to_string();
     if token.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "token is required"}))).into_response();
+        return Err(ApiError::bad_request("token is required"));
     }
 
     // Validate against GitHub before storing anything.
     let client = github::http();
-    let resp = match client
+    let resp = client
         .get(format!("{}/user", github::API_BASE))
         .bearer_auth(&token)
         .header("User-Agent", github::USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": format!("GitHub unreachable: {e}")})))
-                .into_response();
-        }
-    };
+        .map_err(|e| ApiError::bad_gateway(format!("GitHub unreachable: {e}")))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "GitHub rejected this token"})))
-            .into_response();
+        return Err(ApiError::unauthorized("GitHub rejected this token"));
     }
     if !resp.status().is_success() {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": format!("GitHub returned {}", resp.status())})),
-        )
-            .into_response();
+        return Err(ApiError::bad_gateway(format!("GitHub returned {}", resp.status())));
     }
 
     #[derive(serde::Deserialize)]
@@ -223,16 +202,8 @@ pub async fn connect_pat(
     // Classic PATs advertise scopes; fine-grained ones don't (permissions are
     // checked per-call). Only warn — don't block fine-grained tokens.
     let scopes = resp.headers().get("x-oauth-scopes").and_then(|v| v.to_str().ok()).map(str::to_string);
-    let user: GhUser = match resp.json().await {
-        Ok(u) => u,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": format!("unexpected GitHub response: {e}")})),
-            )
-                .into_response();
-        }
-    };
+    let user: GhUser =
+        resp.json().await.map_err(|e| ApiError::bad_gateway(format!("unexpected GitHub response: {e}")))?;
 
     let mut warnings = Vec::new();
     if let Some(scopes) = scopes {
@@ -247,9 +218,9 @@ pub async fn connect_pat(
     }
 
     let now = chrono::Utc::now().timestamp();
-    let created_by = auth_session.user.as_ref().map(|u| u.username.clone());
+    let created_by = auth_session.user().await.as_ref().map(|u| u.username.clone());
     // One row per GitHub login.
-    let res = sqlx::query(
+    sqlx::query(
         "UPDATE github_connection
          SET pat_token = ?, pat_login = ?, label = ?, status = 'active', status_message = NULL,
              created_by = ?, pending_manifest = NULL, updated_at = ?
@@ -262,11 +233,8 @@ pub async fn connect_pat(
     .bind(now)
     .bind(&user.login)
     .execute(&state.db)
-    .await;
-    if let Err(e) = res {
-        return db_err(e).into_response();
-    }
-    let res = sqlx::query(
+    .await?;
+    sqlx::query(
         "INSERT INTO github_connection (label, mode, pat_token, pat_login, status, created_by, created_at, updated_at)
          SELECT ?, 'pat', ?, ?, 'active', ?, ?, ?
          WHERE NOT EXISTS (SELECT 1 FROM github_connection WHERE mode = 'pat' AND pat_login = ?)",
@@ -279,13 +247,10 @@ pub async fn connect_pat(
     .bind(now)
     .bind(&user.login)
     .execute(&state.db)
-    .await;
-    if let Err(e) = res {
-        return db_err(e).into_response();
-    }
+    .await?;
 
     tracing::info!(login = %user.login, "GitHub connected via PAT");
-    (StatusCode::OK, Json(PatConnected { login: user.login, warnings })).into_response()
+    Ok(Json(PatConnected { login: user.login, warnings }))
 }
 
 #[utoipa::path(
@@ -304,7 +269,7 @@ pub async fn connect_pat(
 pub async fn disconnect(
     State(state): State<AppState>,
     axum::extract::Path(conn_id): axum::extract::Path<i64>,
-) -> impl IntoResponse {
+) -> Result<StatusCode, ApiError> {
     let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM github_connection WHERE id = ?")
         .bind(conn_id)
         .fetch_optional(&state.db)
@@ -312,30 +277,25 @@ pub async fn disconnect(
         .ok()
         .flatten();
     if exists.is_none() {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "no such connection"}))).into_response();
+        return Err(ApiError::not_found("no such connection"));
     }
 
     // Links served by this connection are dead — revoke and drop them.
-    if let Err(e) = sqlx::query(
+    sqlx::query(
         "DELETE FROM deploy_tokens WHERE id IN (
             SELECT deploy_token_id FROM project_github_config WHERE connection_id = ? AND deploy_token_id IS NOT NULL)",
     )
     .bind(conn_id)
     .execute(&state.db)
-    .await
-    {
-        return db_err(e).into_response();
-    }
+    .await?;
     let _ =
         sqlx::query("DELETE FROM project_github_config WHERE connection_id = ?").bind(conn_id).execute(&state.db).await;
     let _ =
         sqlx::query("DELETE FROM github_installations WHERE connection_id = ?").bind(conn_id).execute(&state.db).await;
-    if let Err(e) = sqlx::query("DELETE FROM github_connection WHERE id = ?").bind(conn_id).execute(&state.db).await {
-        return db_err(e).into_response();
-    }
+    sqlx::query("DELETE FROM github_connection WHERE id = ?").bind(conn_id).execute(&state.db).await?;
 
     tracing::info!(connection = conn_id, "GitHub connection removed");
-    (StatusCode::NO_CONTENT, "").into_response()
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Mark a connection degraded on auth failures.
@@ -363,11 +323,6 @@ pub(crate) async fn mark_degraded(db: &sqlx::SqlitePool, connection_id: Option<i
     if let Err(e) = res {
         tracing::warn!(error = %e, "failed to mark github connection degraded");
     }
-}
-
-/// Shared error → response mapping for GitHub-backed handlers.
-pub(crate) fn gh_error(e: GitHubApiError) -> (StatusCode, Json<serde_json::Value>) {
-    (e.status_code(), Json(serde_json::json!({"error": e.to_string(), "github_error": e.to_string()})))
 }
 
 // ── GitHub App manifest flow ─────────────────────────────────────────────────
@@ -435,13 +390,14 @@ fn sanitize_app_name(raw: &str) -> Result<String, String> {
 pub async fn start_manifest(
     State(state): State<AppState>,
     Json(payload): Json<ManifestStartRequest>,
-) -> impl IntoResponse {
-    let name = match payload.name.as_deref().map(sanitize_app_name).transpose() {
-        Ok(n) => n.unwrap_or_else(|| "l8bin".to_string()),
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": msg}))).into_response();
-        }
-    };
+) -> Result<Json<ManifestStartResponse>, ApiError> {
+    let name = payload
+        .name
+        .as_deref()
+        .map(sanitize_app_name)
+        .transpose()
+        .map_err(ApiError::bad_request)?
+        .unwrap_or_else(|| "l8bin".to_string());
     let webhook_override = match payload.webhook_url.as_deref() {
         None => None,
         Some(url) => {
@@ -451,11 +407,7 @@ pub async fn start_manifest(
             } else if url.starts_with("http://") || url.starts_with("https://") {
                 Some(url.to_string())
             } else {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "webhook URL must start with http:// or https://"})),
-                )
-                    .into_response();
+                return Err(ApiError::bad_request("webhook URL must start with http:// or https://"));
             }
         }
     };
@@ -475,18 +427,14 @@ pub async fn start_manifest(
             .ok()
             .flatten();
     if taken.is_some() {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error": format!("an app named '{name}' is already connected — GitHub app names are unique per account; pick another name")
-            })),
-        )
-            .into_response();
+        return Err(ApiError::conflict(format!(
+            "an app named '{name}' is already connected — GitHub app names are unique per account; pick another name"
+        )));
     }
 
     // One pending row at a time.
     let pending = serde_json::json!({ "name": name, "created_at": now }).to_string();
-    let res = sqlx::query(
+    sqlx::query(
         "UPDATE github_connection SET label = ?, pending_manifest = ?, status = 'pending', status_message = NULL, updated_at = ?
          WHERE status = 'pending'",
     )
@@ -494,11 +442,8 @@ pub async fn start_manifest(
     .bind(&pending)
     .bind(now)
     .execute(&state.db)
-    .await;
-    if let Err(e) = res {
-        return db_err(e).into_response();
-    }
-    let res = sqlx::query(
+    .await?;
+    sqlx::query(
         "INSERT INTO github_connection (label, mode, pending_manifest, status, created_at, updated_at)
          SELECT ?, 'app', ?, 'pending', ?, ?
          WHERE NOT EXISTS (SELECT 1 FROM github_connection WHERE status = 'pending')",
@@ -508,12 +453,9 @@ pub async fn start_manifest(
     .bind(now)
     .bind(now)
     .execute(&state.db)
-    .await;
-    if let Err(e) = res {
-        return db_err(e).into_response();
-    }
+    .await?;
 
-    (StatusCode::OK, Json(ManifestStartResponse { manifest: manifest.to_string() })).into_response()
+    Ok(Json(ManifestStartResponse { manifest: manifest.to_string() }))
 }
 
 #[utoipa::path(
@@ -532,7 +474,7 @@ pub async fn start_manifest(
 pub async fn exchange_manifest(
     State(state): State<AppState>,
     Json(payload): Json<ManifestExchangeRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<ManifestExchangeResponse>, ApiError> {
     // Exchange the freshest pending row.
     let pending: Option<(i64, Option<String>)> = sqlx::query_as(
         "SELECT id, pending_manifest FROM github_connection WHERE status = 'pending' ORDER BY updated_at DESC LIMIT 1",
@@ -542,11 +484,7 @@ pub async fn exchange_manifest(
     .ok()
     .flatten();
     let Some((pending_id, pending_json)) = pending else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "manifest flow expired — start again from Settings → GitHub"})),
-        )
-            .into_response();
+        return Err(ApiError::bad_request("manifest flow expired — start again from Settings → GitHub"));
     };
     let is_fresh = pending_json
         .as_deref()
@@ -559,11 +497,7 @@ pub async fn exchange_manifest(
             .bind(pending_id)
             .execute(&state.db)
             .await;
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "manifest flow expired — start again from Settings → GitHub"})),
-        )
-            .into_response();
+        return Err(ApiError::bad_request("manifest flow expired — start again from Settings → GitHub"));
     }
 
     let app = match github::manifest::exchange_code(payload.code.trim()).await {
@@ -583,37 +517,29 @@ pub async fn exchange_manifest(
             return match existing {
                 Some((Some(slug),)) => {
                     tracing::info!(app = %slug, "GitHub App manifest code replayed — app already connected");
-                    (
-                        StatusCode::OK,
-                        Json(ManifestExchangeResponse {
-                            app_slug: slug.clone(),
-                            install_url: format!("https://github.com/apps/{slug}/installations/new"),
-                        }),
-                    )
-                        .into_response()
+                    Ok(Json(ManifestExchangeResponse {
+                        app_slug: slug.clone(),
+                        install_url: format!("https://github.com/apps/{slug}/installations/new"),
+                    }))
                 }
                 _ => {
                     let _ = sqlx::query("DELETE FROM github_connection WHERE id = ? AND status = 'pending'")
                         .bind(pending_id)
                         .execute(&state.db)
                         .await;
-                    (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({
-                            "error": "GitHub doesn't recognize this code — it expired or was already used. Start Connect again (your app list is unaffected)."
-                        })),
-                    )
-                        .into_response()
+                    Err(ApiError::not_found(
+                        "GitHub doesn't recognize this code — it expired or was already used. Start Connect again (your app list is unaffected).",
+                    ))
                 }
             };
         }
-        Err(e) => return gh_error(e).into_response(),
+        Err(e) => return Err(e.into()),
     };
 
     // Same app re-created (name reuse after delete) replaces its old row;
     // otherwise the pending row becomes the new connection.
     let now = chrono::Utc::now().timestamp();
-    let res = sqlx::query(
+    sqlx::query(
         "UPDATE github_connection SET
             label = ?, app_id = ?, app_slug = ?, client_id = ?, client_secret = ?, private_key_pem = ?,
             webhook_secret = ?, pat_token = NULL, pat_login = NULL, pending_manifest = NULL,
@@ -630,20 +556,13 @@ pub async fn exchange_manifest(
     .bind(now)
     .bind(pending_id)
     .execute(&state.db)
-    .await;
-    if let Err(e) = res {
-        return db_err(e).into_response();
-    }
+    .await?;
 
     tracing::info!(app = %app.slug, app_id = app.id, "GitHub App connected via manifest flow");
-    (
-        StatusCode::OK,
-        Json(ManifestExchangeResponse {
-            app_slug: app.slug.clone(),
-            install_url: format!("https://github.com/apps/{}/installations/new", app.slug),
-        }),
-    )
-        .into_response()
+    Ok(Json(ManifestExchangeResponse {
+        app_slug: app.slug.clone(),
+        install_url: format!("https://github.com/apps/{}/installations/new", app.slug),
+    }))
 }
 
 // ── Installations (app mode) ─────────────────────────────────────────────────
@@ -676,14 +595,10 @@ pub struct InstallationSummary {
 pub async fn connect_app(
     State(state): State<AppState>,
     Json(payload): Json<AppCredentialsRequest>,
-) -> impl IntoResponse {
+) -> Result<Json<ManifestExchangeResponse>, ApiError> {
     let pem = payload.private_key_pem.trim().to_string();
     if payload.app_id <= 0 || pem.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "app_id and private_key_pem are required"})),
-        )
-            .into_response();
+        return Err(ApiError::bad_request("app_id and private_key_pem are required"));
     }
 
     // Validate the pair against GitHub before storing anything.
@@ -691,25 +606,22 @@ pub async fn connect_app(
     let info = match github::auth::get_app(&creds).await {
         Ok(i) => i,
         Err(GitHubApiError::AuthExpired) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "GitHub rejected this App ID + private key — check both against the app's settings page"})),
-            )
-                .into_response();
+            return Err(ApiError::bad_request(
+                "GitHub rejected this App ID + private key — check both against the app's settings page",
+            ));
         }
         Err(GitHubApiError::Api { status: 404, .. }) | Err(GitHubApiError::NotFound) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": format!("no GitHub App with ID {} — copy the ID from the app's 'About' section", payload.app_id)})),
-            )
-                .into_response();
+            return Err(ApiError::bad_request(format!(
+                "no GitHub App with ID {} — copy the ID from the app's 'About' section",
+                payload.app_id
+            )));
         }
-        Err(e) => return gh_error(e).into_response(),
+        Err(e) => return Err(e.into()),
     };
 
     let now = chrono::Utc::now().timestamp();
     // Known app refreshes its row; a new App ID is a new connection.
-    let res = sqlx::query(
+    sqlx::query(
         "UPDATE github_connection
          SET label = ?, app_slug = ?, private_key_pem = ?, webhook_secret = ?,
              status = 'active', status_message = NULL, pending_manifest = NULL, updated_at = ?
@@ -722,11 +634,8 @@ pub async fn connect_app(
     .bind(now)
     .bind(info.id)
     .execute(&state.db)
-    .await;
-    if let Err(e) = res {
-        return db_err(e).into_response();
-    }
-    let res = sqlx::query(
+    .await?;
+    sqlx::query(
         "INSERT INTO github_connection (label, mode, app_id, app_slug, private_key_pem, webhook_secret, status, created_at, updated_at)
          SELECT ?, 'app', ?, ?, ?, ?, 'active', ?, ?
          WHERE NOT EXISTS (SELECT 1 FROM github_connection WHERE mode = 'app' AND app_id = ?)",
@@ -740,20 +649,13 @@ pub async fn connect_app(
     .bind(now)
     .bind(info.id)
     .execute(&state.db)
-    .await;
-    if let Err(e) = res {
-        return db_err(e).into_response();
-    }
+    .await?;
 
     tracing::info!(app = %info.slug, app_id = info.id, "GitHub App attached from pasted credentials");
-    (
-        StatusCode::OK,
-        Json(ManifestExchangeResponse {
-            app_slug: info.slug.clone(),
-            install_url: format!("https://github.com/apps/{}/installations/new", info.slug),
-        }),
-    )
-        .into_response()
+    Ok(Json(ManifestExchangeResponse {
+        app_slug: info.slug.clone(),
+        install_url: format!("https://github.com/apps/{}/installations/new", info.slug),
+    }))
 }
 
 #[utoipa::path(
@@ -767,14 +669,11 @@ pub async fn connect_app(
     tag = "github",
     security(("session_auth" = [])),
 )]
-pub async fn list_installations(State(state): State<AppState>) -> impl IntoResponse {
-    let conns = match github::list_connections(&state.db).await {
-        Ok(c) => c,
-        Err(e) => return gh_error(e).into_response(),
-    };
+pub async fn list_installations(State(state): State<AppState>) -> Result<Json<Vec<InstallationSummary>>, ApiError> {
+    let conns = github::list_connections(&state.db).await?;
     let apps: Vec<_> = conns.iter().filter_map(|c| c.app_credentials().map(|a| (c.id, a))).collect();
     if apps.is_empty() {
-        return (StatusCode::OK, Json(Vec::<InstallationSummary>::new())).into_response();
+        return Ok(Json(Vec::new()));
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -831,12 +730,12 @@ pub async fn list_installations(State(state): State<AppState>) -> impl IntoRespo
                 synced_connections.iter().chain(seen_installations.iter()).copied().collect(),
             )
         };
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for id in ids {
             q = q.bind(id);
         }
         let _ = q.execute(&state.db).await;
     }
 
-    (StatusCode::OK, Json(load_installations(&state.db).await)).into_response()
+    Ok(Json(load_installations(&state.db).await))
 }

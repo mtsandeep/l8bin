@@ -1,16 +1,13 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
 };
 use std::sync::Arc;
 
 use crate::AppState;
 use crate::nodes::client::build_node_client;
+use litebin_common::error::ApiError;
 use litebin_common::types::{HealthReport, Node, NodeStatus};
-
-use super::ErrorResponse;
 
 #[utoipa::path(
     post,
@@ -29,78 +26,49 @@ use super::ErrorResponse;
     tag = "nodes",
     security(("session_auth" = [])),
 )]
-pub async fn connect_node(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    // 1. Look up node from DB
-    let node = match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
+pub async fn connect_node(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Node>, ApiError> {
+    // Look up node from DB
+    let node = sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
         .bind(&id)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(n)) => n,
-        Ok(None) => {
-            return (StatusCode::NOT_FOUND, Json(ErrorResponse { error: "node not found".to_string() }))
-                .into_response();
-        }
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: format!("database error: {e}") }))
-                .into_response();
-        }
-    };
+        .await?
+        .ok_or_else(|| ApiError::not_found("node not found"))?;
 
     // Already online — return 200 OK idempotently
     if node.status == NodeStatus::Online {
-        return (StatusCode::OK, Json(node)).into_response();
+        return Ok(Json(node));
     }
 
     // Only connect pending_setup or offline nodes
     if node.status != NodeStatus::PendingSetup && node.status != NodeStatus::Offline {
-        return (
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: format!("node status is '{}', expected 'pending_setup' or 'offline'", node.status),
-            }),
-        )
-            .into_response();
+        return Err(ApiError::conflict(format!(
+            "node status is '{}', expected 'pending_setup' or 'offline'",
+            node.status
+        )));
     }
 
-    // 2. Get or build mTLS client
+    // Get or build mTLS client
     let client = match crate::nodes::client::get_node_client(&state.node_clients, &id) {
         Ok(c) => c,
         Err(_) => {
-            match build_node_client(
+            let c = build_node_client(
                 &state.config.ca_cert_path,
                 &state.config.client_cert_path,
                 &state.config.client_key_path,
-            ) {
-                Ok(c) => {
-                    state.node_clients.insert(id.clone(), Arc::new(c));
-                    state.node_clients.get(&id).unwrap().value().clone()
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(ErrorResponse { error: format!("cannot build mTLS client: {e}") }),
-                    )
-                        .into_response();
-                }
-            }
-        }
-    };
-
-    // 3. Health check via mTLS
-    let agent = crate::nodes::client::AgentClient::new(client, &node, &state.config);
-    let health: HealthReport = match agent.health().await {
-        Ok(h) => h,
-        Err(e) => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(ErrorResponse { error: format!("failed to connect to agent: {e}") }),
             )
-                .into_response();
+            .map_err(|e| ApiError::service_unavailable(format!("cannot build mTLS client: {e}")))?;
+            let arc = Arc::new(c);
+            state.node_clients.insert(id.clone(), arc.clone());
+            arc
         }
     };
 
-    // 4. Push config to agent via POST /internal/register
+    // Health check via mTLS
+    let agent = crate::nodes::client::AgentClient::new(client, &node, &state.config);
+    let health: HealthReport =
+        agent.health().await.map_err(|e| ApiError::unprocessable_entity(format!("failed to connect to agent: {e}")))?;
+
+    // Push config to agent via POST /internal/register
     let secret = node.agent_secret.clone().unwrap_or_default();
     let register_request = litebin_common::agent_api::RegisterRequest {
         node_id: node.id.clone(),
@@ -110,15 +78,12 @@ pub async fn connect_node(State(state): State<AppState>, Path(id): Path<String>)
         heartbeat_url: format_heartbeat_url(&state),
     };
 
-    if let Err(e) = agent.register(&register_request).await {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(ErrorResponse { error: format!("agent rejected registration: {e}") }),
-        )
-            .into_response();
-    }
+    agent
+        .register(&register_request)
+        .await
+        .map_err(|e| ApiError::unprocessable_entity(format!("agent rejected registration: {e}")))?;
 
-    // 5. Update node status to online
+    // Update node status to online
     let now = chrono::Utc::now().timestamp();
     if let Err(e) = sqlx::query(
         "UPDATE nodes SET status = 'online', fail_count = 0, total_memory = ?, total_cpu = ?, public_ip = ?, architecture = ?, version = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
@@ -137,17 +102,13 @@ pub async fn connect_node(State(state): State<AppState>, Path(id): Path<String>)
         tracing::warn!(node_id = %id, error = %e, "nodes: failed to update node status on manual connect");
     }
 
-    let updated_node =
-        sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?").bind(&id).fetch_one(&state.db).await;
+    let updated_node = sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to fetch updated node: {e}")))?;
 
-    match updated_node {
-        Ok(n) => (StatusCode::OK, Json(n)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: format!("failed to fetch updated node: {e}") }),
-        )
-            .into_response(),
-    }
+    Ok(Json(updated_node))
 }
 
 /// Build the wake_report_url for agents to POST to.

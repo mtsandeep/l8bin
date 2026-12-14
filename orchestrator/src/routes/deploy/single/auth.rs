@@ -1,10 +1,6 @@
-use axum::{
-    Json,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-};
+use axum::http::HeaderMap;
 use axum_login::AuthSession;
-use serde_json::json;
+use litebin_common::error::ApiError;
 
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
@@ -17,33 +13,30 @@ pub(super) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     project_id: &str,
-) -> Result<String, axum::response::Response> {
-    match &auth_session.user {
+) -> Result<String, ApiError> {
+    match auth_session.user().await.as_ref() {
         Some(u) => Ok(u.id.clone()),
         None => match crate::auth::extract_deploy_token(state, headers, project_id).await {
             Some(uid) => Ok(uid),
-            None => Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": "Authentication required. Use session login or provide a deploy token."})),
-            )
-                .into_response()),
+            None => {
+                Err(ApiError::unauthorized("Authentication required. Use session login or provide a deploy token."))
+            }
         },
     }
 }
 
 /// Validate project ID: reserved subdomains, DNS-safe label, alias conflicts.
-pub(super) async fn validate_project_id(state: &AppState, payload: &DeployRequest) -> Option<axum::response::Response> {
+pub(super) async fn validate_project_id(state: &AppState, payload: &DeployRequest) -> Result<(), ApiError> {
     if payload.project_id == state.platform.dashboard_subdomain() {
-        return Some((StatusCode::BAD_REQUEST, Json(json!({"error": "This ID is reserved"}))).into_response());
+        return Err(ApiError::bad_request("This ID is reserved"));
     }
     if payload.project_id == state.platform.poke_subdomain() {
-        return Some((StatusCode::BAD_REQUEST, Json(json!({"error": "This ID is reserved"}))).into_response());
+        return Err(ApiError::bad_request("This ID is reserved"));
     }
     if !crate::validation::is_valid_project_id(&payload.project_id) {
-        return Some((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Project ID must be 1-63 lowercase letters, digits, or hyphens (no leading/trailing hyphens)"})),
-        ).into_response());
+        return Err(ApiError::bad_request(
+            "Project ID must be 1-63 lowercase letters, digits, or hyphens (no leading/trailing hyphens)",
+        ));
     }
 
     // Reject project IDs that conflict with existing alias routes
@@ -56,11 +49,11 @@ pub(super) async fn validate_project_id(state: &AppState, payload: &DeployReques
     .unwrap_or(None);
 
     if let Some(pid) = alias_conflict {
-        return Some((
-            StatusCode::CONFLICT,
-            Json(json!({"error": format!("project ID '{}' is already used as an alias for project '{}'", payload.project_id, pid)})),
-        ).into_response());
+        return Err(ApiError::conflict(format!(
+            "project ID '{}' is already used as an alias for project '{}'",
+            payload.project_id, pid
+        )));
     }
 
-    None
+    Ok(())
 }

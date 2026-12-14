@@ -6,7 +6,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use axum_login::AuthSession;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use serde_json::json;
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::db::models::{Registry, RegistryResponse};
+use litebin_common::error::ApiError;
 use litebin_common::registry::{RegistryConfig, RegistryWireConfig};
 
 // ── Pull-state loading ────────────────────────────────────────────────────────
@@ -43,6 +44,16 @@ pub async fn refresh_registry_state(
 ) -> anyhow::Result<()> {
     docker.set_registry_state(&load_registry_wire_config(db).await?);
     Ok(())
+}
+
+/// A duplicate name is the client's mistake, and a documented 400; any other
+/// database failure is ours.
+fn registry_write_error(error: sqlx::Error, name: &str) -> ApiError {
+    if crate::validation::is_unique_constraint(&error) {
+        ApiError::bad_request(format!("a registry named '{name}' already exists"))
+    } else {
+        error.into()
+    }
 }
 
 // ── Request/response bodies ───────────────────────────────────────────────────
@@ -129,11 +140,11 @@ pub struct RegistryTestResponse {
     pub message: String,
 }
 
-fn unauthenticated(auth_session: &AuthSession<PasswordBackend>) -> Option<axum::response::Response> {
-    auth_session
-        .user
-        .is_none()
-        .then(|| (StatusCode::UNAUTHORIZED, Json(json!({"error": "Authentication required"}))).into_response())
+async fn require_session(auth_session: &AuthSession<PasswordBackend>) -> Result<(), ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
+    }
+    Ok(())
 }
 
 fn validate_url(url: &str) -> Result<(), String> {
@@ -179,6 +190,7 @@ fn validate_mirrors(mirrors: &[MirrorInput]) -> Result<Vec<litebin_common::regis
 }
 
 fn serialize_mirrors(mirrors: &[litebin_common::registry::MirrorConfig]) -> String {
+    #[allow(clippy::expect_used)] // url and base64 strings; serialization cannot fail
     serde_json::to_string(mirrors).expect("mirror configs always serialize")
 }
 
@@ -207,21 +219,12 @@ async fn unset_other_push_defaults(db: &sqlx::SqlitePool, keep_id: &str) -> Resu
 pub async fn list_registries(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    if let Some(resp) = unauthenticated(&auth_session) {
-        return resp;
-    }
-    match sqlx::query_as::<_, Registry>("SELECT * FROM registries ORDER BY is_builtin DESC, name ASC")
+) -> Result<Json<Vec<RegistryResponse>>, ApiError> {
+    require_session(&auth_session).await?;
+    let rows = sqlx::query_as::<_, Registry>("SELECT * FROM registries ORDER BY is_builtin DESC, name ASC")
         .fetch_all(&state.db)
-        .await
-    {
-        Ok(rows) => {
-            (StatusCode::OK, Json(rows.into_iter().map(RegistryResponse::from).collect::<Vec<_>>())).into_response()
-        }
-        Err(e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("database error: {e}")}))).into_response()
-        }
-    }
+        .await?;
+    Ok(Json(rows.into_iter().map(RegistryResponse::from).collect()))
 }
 
 #[utoipa::path(
@@ -241,28 +244,18 @@ pub async fn create_registry(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Json(payload): Json<CreateRegistryRequest>,
-) -> impl IntoResponse {
-    if let Some(resp) = unauthenticated(&auth_session) {
-        return resp;
-    }
+) -> Result<(StatusCode, Json<RegistryResponse>), ApiError> {
+    require_session(&auth_session).await?;
     let name = payload.name.trim();
     if name.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "name is required"}))).into_response();
+        return Err(ApiError::bad_request("name is required"));
     }
-    if let Err(e) = validate_url(&payload.url) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
-    }
+    validate_url(&payload.url).map_err(ApiError::bad_request)?;
     let auth_b64 =
-        match resolve_auth_input(payload.username.as_deref(), payload.password.as_deref(), payload.auth_b64.as_deref())
-        {
-            Ok(auth) => auth,
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-        };
+        resolve_auth_input(payload.username.as_deref(), payload.password.as_deref(), payload.auth_b64.as_deref())
+            .map_err(ApiError::bad_request)?;
     let mirror_configs = match payload.mirrors.as_deref() {
-        Some(list) => match validate_mirrors(list) {
-            Ok(configs) => Some(configs),
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-        },
+        Some(list) => Some(validate_mirrors(list).map_err(ApiError::bad_request)?),
         None => None,
     };
     let is_default = payload.is_default.unwrap_or(false);
@@ -281,15 +274,17 @@ pub async fn create_registry(
         created_at: now,
         updated_at: now,
     };
-    if is_default && let Err(e) = unset_other_defaults(&state.db, &registry.id).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("failed to set default: {e}")})))
-            .into_response();
+    if is_default {
+        unset_other_defaults(&state.db, &registry.id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to set default: {e}")))?;
     }
-    if is_push_default && let Err(e) = unset_other_push_defaults(&state.db, &registry.id).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("failed to set push default: {e}")})))
-            .into_response();
+    if is_push_default {
+        unset_other_push_defaults(&state.db, &registry.id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to set push default: {e}")))?;
     }
-    match sqlx::query("INSERT INTO registries (id, name, url, auth_b64, mirrors, is_default, is_push_default, is_builtin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)")
+    sqlx::query("INSERT INTO registries (id, name, url, auth_b64, mirrors, is_default, is_push_default, is_builtin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)")
         .bind(&registry.id)
         .bind(&registry.name)
         .bind(&registry.url)
@@ -301,17 +296,11 @@ pub async fn create_registry(
         .bind(registry.updated_at)
         .execute(&state.db)
         .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("failed to create registry: {e}")})))
-                .into_response();
-        }
-    }
+        .map_err(|e| registry_write_error(e, name))?;
     if let Err(e) = refresh_registry_state(&state.db, &state.docker).await {
         tracing::warn!(error = %e, "failed to refresh registry state after create");
     }
-    (StatusCode::CREATED, Json(RegistryResponse::from(registry))).into_response()
+    Ok((StatusCode::CREATED, Json(RegistryResponse::from(registry))))
 }
 
 #[utoipa::path(
@@ -333,52 +322,35 @@ pub async fn update_registry(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(payload): Json<UpdateRegistryRequest>,
-) -> impl IntoResponse {
-    if let Some(resp) = unauthenticated(&auth_session) {
-        return resp;
-    }
-    let mut registry = match sqlx::query_as::<_, Registry>("SELECT * FROM registries WHERE id = ?")
+) -> Result<Json<RegistryResponse>, ApiError> {
+    require_session(&auth_session).await?;
+    let mut registry = sqlx::query_as::<_, Registry>("SELECT * FROM registries WHERE id = ?")
         .bind(&id)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "registry not found"}))).into_response(),
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("database error: {e}")})))
-                .into_response();
-        }
-    };
+        .await?
+        .ok_or_else(|| ApiError::not_found("registry not found"))?;
 
     if let Some(name) = payload.name.as_deref() {
         let name = name.trim();
         if name.is_empty() {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": "name cannot be empty"}))).into_response();
+            return Err(ApiError::bad_request("name cannot be empty"));
         }
         registry.name = name.to_string();
     }
     if let Some(url) = payload.url.as_deref() {
-        if let Err(e) = validate_url(url) {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
-        }
+        validate_url(url).map_err(ApiError::bad_request)?;
         registry.url = url.trim().to_string();
     }
     if payload.clear_auth {
         registry.auth_b64 = None;
     } else if let Some(resolved) =
-        match resolve_auth_input(payload.username.as_deref(), payload.password.as_deref(), payload.auth_b64.as_deref())
-        {
-            Ok(resolved) => resolved,
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-        }
+        resolve_auth_input(payload.username.as_deref(), payload.password.as_deref(), payload.auth_b64.as_deref())
+            .map_err(ApiError::bad_request)?
     {
         registry.auth_b64 = Some(resolved);
     }
     if let Some(list) = payload.mirrors.as_deref() {
-        let mut configs = match validate_mirrors(list) {
-            Ok(configs) => configs,
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-        };
+        let mut configs = validate_mirrors(list).map_err(ApiError::bad_request)?;
         // An omitted auth_b64 keeps the stored credentials for the same URL.
         let existing = registry.mirror_list();
         for config in &mut configs {
@@ -392,28 +364,23 @@ pub async fn update_registry(
     }
     if payload.is_default == Some(true) {
         registry.is_default = true;
-        if let Err(e) = unset_other_defaults(&state.db, &id).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("failed to set default: {e}")})))
-                .into_response();
-        }
+        unset_other_defaults(&state.db, &id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to set default: {e}")))?;
     } else if payload.is_default == Some(false) {
         registry.is_default = false;
     }
     if payload.is_push_default == Some(true) {
         registry.is_push_default = true;
-        if let Err(e) = unset_other_push_defaults(&state.db, &id).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("failed to set push default: {e}")})),
-            )
-                .into_response();
-        }
+        unset_other_push_defaults(&state.db, &id)
+            .await
+            .map_err(|e| ApiError::internal(format!("failed to set push default: {e}")))?;
     } else if payload.is_push_default == Some(false) {
         registry.is_push_default = false;
     }
     registry.updated_at = chrono::Utc::now().timestamp();
 
-    match sqlx::query("UPDATE registries SET name = ?, url = ?, auth_b64 = ?, mirrors = ?, is_default = ?, is_push_default = ?, updated_at = ? WHERE id = ?")
+    sqlx::query("UPDATE registries SET name = ?, url = ?, auth_b64 = ?, mirrors = ?, is_default = ?, is_push_default = ?, updated_at = ? WHERE id = ?")
         .bind(&registry.name)
         .bind(&registry.url)
         .bind(&registry.auth_b64)
@@ -424,17 +391,11 @@ pub async fn update_registry(
         .bind(&id)
         .execute(&state.db)
         .await
-    {
-        Ok(_) => {}
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("failed to update registry: {e}")})))
-                .into_response();
-        }
-    }
+        .map_err(|e| registry_write_error(e, &registry.name))?;
     if let Err(e) = refresh_registry_state(&state.db, &state.docker).await {
         tracing::warn!(error = %e, "failed to refresh registry state after update");
     }
-    (StatusCode::OK, Json(RegistryResponse::from(registry))).into_response()
+    Ok(Json(RegistryResponse::from(registry)))
 }
 
 #[utoipa::path(
@@ -454,37 +415,21 @@ pub async fn delete_registry(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(resp) = unauthenticated(&auth_session) {
-        return resp;
-    }
-    let registry = match sqlx::query_as::<_, Registry>("SELECT * FROM registries WHERE id = ?")
+) -> Result<Json<serde_json::Value>, ApiError> {
+    require_session(&auth_session).await?;
+    let registry = sqlx::query_as::<_, Registry>("SELECT * FROM registries WHERE id = ?")
         .bind(&id)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "registry not found"}))).into_response(),
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("database error: {e}")})))
-                .into_response();
-        }
-    };
+        .await?
+        .ok_or_else(|| ApiError::not_found("registry not found"))?;
     if registry.is_builtin {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "built-in registries cannot be deleted"})))
-            .into_response();
+        return Err(ApiError::bad_request("built-in registries cannot be deleted"));
     }
-    match sqlx::query("DELETE FROM registries WHERE id = ?").bind(&id).execute(&state.db).await {
-        Ok(_) => {}
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("database error: {e}")})))
-                .into_response();
-        }
-    }
+    sqlx::query("DELETE FROM registries WHERE id = ?").bind(&id).execute(&state.db).await?;
     if let Err(e) = refresh_registry_state(&state.db, &state.docker).await {
         tracing::warn!(error = %e, "failed to refresh registry state after delete");
     }
-    (StatusCode::OK, Json(json!({"deleted": id}))).into_response()
+    Ok(Json(json!({"deleted": id})))
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -524,28 +469,25 @@ pub async fn get_push_default(
     auth_session: AuthSession<PasswordBackend>,
     headers: axum::http::HeaderMap,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() && crate::auth::extract_deploy_token(&state, &headers, "").await.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Authentication required"}))).into_response();
+) -> Result<Response, ApiError> {
+    if auth_session.user().await.is_none() && crate::auth::extract_deploy_token(&state, &headers, "").await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
     }
     match sqlx::query_as::<_, Registry>("SELECT * FROM registries WHERE is_push_default = 1 LIMIT 1")
         .fetch_optional(&state.db)
-        .await
+        .await?
     {
-        Ok(Some(r)) => {
+        Some(r) => {
             let host = litebin_common::registry::host_from_url(&r.url).unwrap_or_else(|| r.url.clone());
             let insecure = r.url.starts_with("http://");
             let (username, password) = decode_auth_b64(r.auth_b64.as_deref());
-            (
+            Ok((
                 StatusCode::OK,
                 Json(PushDefaultResponse { id: r.id, name: r.name, url: r.url, host, username, password, insecure }),
             )
-                .into_response()
+                .into_response())
         }
-        Ok(None) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("database error: {e}")}))).into_response()
-        }
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
 }
 
@@ -565,37 +507,25 @@ pub async fn test_registry(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(resp) = unauthenticated(&auth_session) {
-        return resp;
-    }
-    let registry = match sqlx::query_as::<_, Registry>("SELECT * FROM registries WHERE id = ?")
+) -> Result<Json<RegistryTestResponse>, ApiError> {
+    require_session(&auth_session).await?;
+    let registry = sqlx::query_as::<_, Registry>("SELECT * FROM registries WHERE id = ?")
         .bind(&id)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "registry not found"}))).into_response(),
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("database error: {e}")})))
-                .into_response();
-        }
-    };
+        .await?
+        .ok_or_else(|| ApiError::not_found("registry not found"))?;
 
     // The OCI ping endpoint is at the host root — the stored `url` may carry
     // Docker's legacy /v1/ auth path (https://index.docker.io/v1/).
     let scheme = if registry.url.starts_with("http://") { "http" } else { "https" };
     let Some(host) = litebin_common::registry::host_from_url(&registry.url) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "registry url has no host"}))).into_response();
+        return Err(ApiError::bad_request("registry url has no host"));
     };
     let ping_url = format!("{scheme}://{host}/v2/");
-    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build() {
-        Ok(client) => client,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("client build failed: {e}")})))
-                .into_response();
-        }
-    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| ApiError::internal(format!("client build failed: {e}")))?;
     let stored_auth = registry.auth_b64.as_deref().filter(|a| !a.is_empty());
     let mut request = client.get(&ping_url);
     if let Some(auth) = stored_auth {
@@ -624,7 +554,7 @@ pub async fn test_registry(
                 if result.status == "ok" && registry.is_push_default {
                     result = push_probe(&client, scheme, &host, stored_auth).await;
                 }
-                return (StatusCode::OK, Json(result)).into_response();
+                return Ok(Json(result));
             }
             let mut result = match status {
                 200 => RegistryTestResponse {
@@ -650,17 +580,13 @@ pub async fn test_registry(
             if result.status == "ok" && registry.is_push_default {
                 result = push_probe(&client, scheme, &host, stored_auth).await;
             }
-            (StatusCode::OK, Json(result)).into_response()
+            Ok(Json(result))
         }
-        Err(e) => (
-            StatusCode::OK,
-            Json(RegistryTestResponse {
-                status: "unreachable".into(),
-                http_status: None,
-                message: format!("could not reach {ping_url}: {e}"),
-            }),
-        )
-            .into_response(),
+        Err(e) => Ok(Json(RegistryTestResponse {
+            status: "unreachable".into(),
+            http_status: None,
+            message: format!("could not reach {ping_url}: {e}"),
+        })),
     }
 }
 

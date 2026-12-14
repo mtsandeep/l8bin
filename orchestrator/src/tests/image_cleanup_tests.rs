@@ -6,11 +6,11 @@
 //! reference state.
 
 use axum::http::StatusCode;
-use axum_test::TestServer;
+
 use sqlx::SqlitePool;
 
 use crate::routes::manage::helpers::image_referenced_by_other_projects;
-use crate::tests::helpers::{TEST_SETUP_CODE, test_server_with_db};
+use crate::tests::helpers::{login, test_server_with_db};
 
 async fn insert_project(db: &SqlitePool, id: &str, status: &str, deploy_type: Option<&str>) {
     let user_id: String = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
@@ -45,23 +45,13 @@ async fn insert_service(db: &SqlitePool, project_id: &str, service: &str, image:
         .unwrap();
 }
 
-async fn login(server: &TestServer) {
-    server
-        .post("/auth/register")
-        .json(
-            &serde_json::json!({"username": "tester", "password": "test-password-123", "setup_code": TEST_SETUP_CODE}),
-        )
-        .await;
-    server.post("/auth/login").json(&serde_json::json!({"username": "tester", "password": "test-password-123"})).await;
-}
-
 /// Demo-child + parent sharing one digest:
 /// deleting the child must leave the parent's references intact and the digest
 /// must still count as referenced; deleting the parent must release it.
 #[tokio::test]
 async fn deleting_demo_child_keeps_parent_digest_referenced() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
 
     // Sleeping parent with wake-time services; child rows are verbatim copies.
     insert_project(&db, "myapp", "stopped", Some("compose")).await;
@@ -99,7 +89,7 @@ async fn deleting_demo_child_keeps_parent_digest_referenced() {
 #[tokio::test]
 async fn deleting_last_referencing_project_releases_digest() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
 
     insert_project(&db, "solo", "stopped", Some("compose")).await;
     insert_service(&db, "solo", "web", "sha256:lonely").await;
@@ -119,7 +109,7 @@ async fn deleting_last_referencing_project_releases_digest() {
 #[tokio::test]
 async fn duplicate_keeps_digest_referenced_after_source_delete() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
 
     // Same-node duplicate: source and copy both reference the digest.
     insert_project(&db, "app", "stopped", Some("compose")).await;

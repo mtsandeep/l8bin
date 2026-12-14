@@ -4,7 +4,7 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::{TEST_SETUP_CODE, test_server};
+use super::helpers::{login, test_server};
 
 /// Unique per test: parallel tests share the `projects/` dir on disk.
 fn project_id(test: &str) -> String {
@@ -17,14 +17,6 @@ async fn setup(server: &axum_test::TestServer, project: &str) {
 
 fn cleanup(project: &str) {
     let _ = std::fs::remove_dir_all(std::path::Path::new("projects").join(project));
-}
-
-async fn login(server: &axum_test::TestServer, username: &str) {
-    server
-        .post("/auth/register")
-        .json(&json!({"username": username, "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": username, "password": "pass"})).await;
 }
 
 /// Minted via session; callers `clear_cookies()` for Bearer-only requests.
@@ -132,15 +124,15 @@ async fn validation_rejects_bad_input() {
     setup(&server, &project).await;
 
     let url = format!("/projects/{project}/env");
-    server.put(&url).json(&json!({})).await.assert_status(StatusCode::BAD_REQUEST);
+    let resp = server.put(&url).json(&json!({})).await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    assert_eq!(resp.json::<Value>(), json!({"error": "nothing to update: provide `env` and/or `delete`"}));
     server.put(&url).json(&json!({"env": {"BAD-KEY": "x"}})).await.assert_status(StatusCode::BAD_REQUEST);
     server.put(&url).json(&json!({"env": {"1STARTS_WITH_NUM": "x"}})).await.assert_status(StatusCode::BAD_REQUEST);
     server.put(&url).json(&json!({"env": {"MULTI": "line\nbreak"}})).await.assert_status(StatusCode::BAD_REQUEST);
-    server
-        .put("/projects/missing-app/env")
-        .json(&json!({"env": {"A": "1"}}))
-        .await
-        .assert_status(StatusCode::NOT_FOUND);
+    let missing = server.put("/projects/missing-app/env").json(&json!({"env": {"A": "1"}})).await;
+    missing.assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(missing.json::<Value>(), json!({"error": "project 'missing-app' not found"}));
     server.get("/projects/missing-app/env").await.assert_status(StatusCode::NOT_FOUND);
 
     cleanup(&project);

@@ -2,11 +2,12 @@ mod dns_ops;
 mod domain_job;
 mod split_dns;
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::platform::normalize_subdomain_label;
+use litebin_common::error::ApiError;
 use litebin_common::types::RoutingMode;
 
 pub use dns_ops::*;
@@ -63,7 +64,7 @@ pub struct UpdateGlobalSettings {
     tag = "global-settings",
     security(("session_auth" = []))
 )]
-pub async fn get_settings(State(state): State<AppState>) -> Result<Json<GlobalSettings>, (StatusCode, String)> {
+pub async fn get_settings(State(state): State<AppState>) -> Result<Json<GlobalSettings>, ApiError> {
     let settings = load_settings(&state).await?;
     Ok(Json(settings))
 }
@@ -84,23 +85,22 @@ pub async fn get_settings(State(state): State<AppState>) -> Result<Json<GlobalSe
 pub async fn update_settings(
     State(state): State<AppState>,
     Json(payload): Json<UpdateGlobalSettings>,
-) -> Result<Json<GlobalSettings>, (StatusCode, String)> {
+) -> Result<Json<GlobalSettings>, ApiError> {
     if payload.domain.is_some() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "domain cannot be changed via PATCH /settings; use POST /settings/domain/apply".into(),
+        return Err(ApiError::bad_request(
+            "domain cannot be changed via PATCH /settings; use POST /settings/domain/apply",
         ));
     }
 
     if let Some(mem) = payload.default_memory_limit_mb {
         if mem != 0 && mem < 64 {
-            return Err((StatusCode::BAD_REQUEST, "memory must be 0 (unlimited) or at least 64 MB".into()));
+            return Err(ApiError::bad_request("memory must be 0 (unlimited) or at least 64 MB"));
         }
         upsert_setting(&state.db, "default_memory_limit_mb", &mem.to_string()).await?;
     }
     if let Some(cpu) = payload.default_cpu_limit {
         if cpu < 0.0 || (cpu > 0.0 && cpu < 0.1) {
-            return Err((StatusCode::BAD_REQUEST, "cpu_limit must be 0 (unlimited) or at least 0.1".into()));
+            return Err(ApiError::bad_request("cpu_limit must be 0 (unlimited) or at least 0.1"));
         }
         upsert_setting(&state.db, "default_cpu_limit", &cpu.to_string()).await?;
     }
@@ -132,21 +132,20 @@ pub async fn update_settings(
     }
 
     if let Some(dashboard_subdomain) = payload.dashboard_subdomain {
-        let dashboard_subdomain =
-            normalize_subdomain_label(&dashboard_subdomain).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let dashboard_subdomain = normalize_subdomain_label(&dashboard_subdomain).map_err(ApiError::bad_request)?;
         let poke = state.platform.poke_subdomain();
         if dashboard_subdomain == poke {
-            return Err((StatusCode::BAD_REQUEST, "dashboard_subdomain must not equal poke_subdomain".into()));
+            return Err(ApiError::bad_request("dashboard_subdomain must not equal poke_subdomain"));
         }
         upsert_setting(&state.db, "dashboard_subdomain", &dashboard_subdomain).await?;
         state.platform.set_dashboard_subdomain(dashboard_subdomain);
         need_route_sync = true;
     }
     if let Some(poke_subdomain) = payload.poke_subdomain {
-        let poke_subdomain = normalize_subdomain_label(&poke_subdomain).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let poke_subdomain = normalize_subdomain_label(&poke_subdomain).map_err(ApiError::bad_request)?;
         let dash = state.platform.dashboard_subdomain();
         if poke_subdomain == dash {
-            return Err((StatusCode::BAD_REQUEST, "poke_subdomain must not equal dashboard_subdomain".into()));
+            return Err(ApiError::bad_request("poke_subdomain must not equal dashboard_subdomain"));
         }
         upsert_setting(&state.db, "poke_subdomain", &poke_subdomain).await?;
         state.platform.set_poke_subdomain(poke_subdomain);
@@ -154,7 +153,7 @@ pub async fn update_settings(
     }
 
     if need_route_sync {
-        sync_platform_routes(&state, true).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        sync_platform_routes(&state, true).await.map_err(ApiError::internal)?;
         // Re-register agents so host filters / wake URLs stay correct
         let (_ok, errs) = crate::routes::nodes::reregister_online_agents(&state).await;
         for e in errs {
@@ -166,7 +165,7 @@ pub async fn update_settings(
     Ok(Json(settings))
 }
 
-pub async fn load_settings(state: &AppState) -> Result<GlobalSettings, (StatusCode, String)> {
+pub async fn load_settings(state: &AppState) -> Result<GlobalSettings, ApiError> {
     let mem: i64 =
         get_setting(&state.db, "default_memory_limit_mb").await?.as_deref().unwrap_or("1024").parse().unwrap_or(1024);
     let cpu: f64 = get_setting(&state.db, "default_cpu_limit").await?.as_deref().unwrap_or("1").parse().unwrap_or(1.0);
@@ -206,21 +205,21 @@ pub async fn load_settings(state: &AppState) -> Result<GlobalSettings, (StatusCo
     })
 }
 
-pub(crate) async fn get_setting(db: &sqlx::SqlitePool, key: &str) -> Result<Option<String>, (StatusCode, String)> {
+pub(crate) async fn get_setting(db: &sqlx::SqlitePool, key: &str) -> Result<Option<String>, ApiError> {
     sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
         .bind(key)
         .fetch_optional(db)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(|e| ApiError::internal(e.to_string()))
 }
 
-pub(crate) async fn delete_setting(db: &sqlx::SqlitePool, key: &str) -> Result<(), (StatusCode, String)> {
+pub(crate) async fn delete_setting(db: &sqlx::SqlitePool, key: &str) -> Result<(), ApiError> {
     sqlx::query("DELETE FROM settings WHERE key = ?")
         .bind(key)
         .execute(db)
         .await
         .map(|_| ())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to delete setting {key}: {e}")))
+        .map_err(|e| ApiError::internal(format!("failed to delete setting {key}: {e}")))
 }
 
 /// Persist routing mode / Cloudflare creds and hot-swap the router.
@@ -229,7 +228,7 @@ pub(crate) async fn apply_routing_settings(
     routing_mode: Option<&str>,
     cloudflare_api_token: Option<&str>,
     cloudflare_zone_id: Option<&str>,
-) -> Result<bool, (StatusCode, String)> {
+) -> Result<bool, ApiError> {
     if let Some(token) = cloudflare_api_token {
         upsert_setting(&state.db, "cloudflare_api_token", token).await?;
     }
@@ -240,7 +239,7 @@ pub(crate) async fn apply_routing_settings(
     let Some(routing_mode) = routing_mode else { return Ok(false) };
     let routing_mode = routing_mode.trim();
     if !["master_proxy", "cloudflare_dns"].contains(&routing_mode) {
-        return Err((StatusCode::BAD_REQUEST, "routing_mode must be 'master_proxy' or 'cloudflare_dns'".into()));
+        return Err(ApiError::bad_request("routing_mode must be 'master_proxy' or 'cloudflare_dns'"));
     }
     let routing_mode_enum: RoutingMode = match routing_mode {
         "cloudflare_dns" => RoutingMode::CloudflareDns,
@@ -251,10 +250,7 @@ pub(crate) async fn apply_routing_settings(
     let cf_token = get_setting(&state.db, "cloudflare_api_token").await?.unwrap_or_default();
     let cf_zone = get_setting(&state.db, "cloudflare_zone_id").await?.unwrap_or_default();
     if routing_mode_enum == RoutingMode::CloudflareDns && (cf_token.is_empty() || cf_zone.is_empty()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Cloudflare API token and Zone ID are required for cloudflare_dns mode".into(),
-        ));
+        return Err(ApiError::bad_request("Cloudflare API token and Zone ID are required for cloudflare_dns mode"));
     }
 
     let new_router = crate::routing_helpers::build_routing_provider(
@@ -274,7 +270,7 @@ pub(crate) async fn apply_routing_settings(
     Ok(true)
 }
 
-pub(crate) async fn upsert_setting(db: &sqlx::SqlitePool, key: &str, value: &str) -> Result<(), (StatusCode, String)> {
+pub(crate) async fn upsert_setting(db: &sqlx::SqlitePool, key: &str, value: &str) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
     )
@@ -282,7 +278,7 @@ pub(crate) async fn upsert_setting(db: &sqlx::SqlitePool, key: &str, value: &str
     .bind(value)
     .execute(db)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(())
 }
 

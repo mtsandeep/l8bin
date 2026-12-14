@@ -378,8 +378,7 @@ pub fn is_windows_drive_path(s: &str) -> bool {
 pub fn scope_volume_source(name: &str, project_id: &str) -> String {
     if name.starts_with('/') || is_windows_drive_path(name) {
         name.to_string()
-    } else if name.starts_with("./") {
-        let relative = name.strip_prefix("./").unwrap();
+    } else if let Some(relative) = name.strip_prefix("./") {
         format!("projects/{}/{}", project_id, relative)
     } else {
         format!("litebin_{}_{}", project_id, name)
@@ -576,7 +575,7 @@ impl RunServiceConfig {
             label_group: project.demo_parent_id.clone(),
             instance_id: None,
             image: project.image.clone().unwrap_or_default(),
-            port: project.internal_port.map(|p| p as u16),
+            port: project.internal_port.map(|p| u16::try_from(p).unwrap_or(0)),
             cmd: project.cmd.clone(),
             entrypoint: None,
             working_dir: None,

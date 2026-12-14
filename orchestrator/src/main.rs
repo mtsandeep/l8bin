@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::cast_possible_truncation))]
+
 mod activity;
 mod app;
 mod auth;
@@ -51,7 +53,6 @@ pub struct AppState {
     pub db: SqlitePool,
     pub docker: Arc<DockerManager>,
     pub router: Arc<RwLock<Arc<dyn RoutingProvider>>>,
-    // Phase 6 additions:
     pub node_clients: Arc<DashMap<String, Arc<reqwest::Client>>>,
     pub disk_cache: Arc<DashMap<String, i64>>,
     pub project_locks: Arc<DashMap<String, Arc<Semaphore>>>,
@@ -91,12 +92,15 @@ pub struct AppState {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Install rustls crypto provider (required before any TLS operations)
-    rustls::crypto::ring::default_provider().install_default().expect("Failed to install rustls crypto provider");
+    litebin_common::tls::crypto_provider()
+        .install_default()
+        .map_err(|e| anyhow::anyhow!("failed to install rustls crypto provider: {e:?}"))?;
 
     // Load .env if present
     dotenvy::dotenv().ok();
 
     // --dump-openapi: print OpenAPI spec to stdout and exit (for docs generation)
+    #[allow(clippy::unwrap_used)] // serializing the static, JSON-safe spec cannot fail
     if std::env::args().any(|a| a == "--dump-openapi") {
         println!("{}", serde_json::to_string_pretty(&openapi::ApiDoc::openapi()).unwrap());
         return Ok(());
@@ -452,7 +456,7 @@ async fn main() -> anyhow::Result<()> {
             interval.tick().await; // skip the immediate first tick
             loop {
                 interval.tick().await;
-                gc_store.gc();
+                gc_store.gc().await;
             }
         });
     }
@@ -528,7 +532,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let signal_tx = shutdown_tx.clone();
         tokio::spawn(async move {
-            wait_for_shutdown_signal().await;
+            litebin_common::sys::wait_for_shutdown_signal().await;
             tracing::info!("shutdown signal received, draining connections...");
             let _ = signal_tx.send(true);
         });
@@ -603,21 +607,4 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("shutdown complete");
 
     Ok(())
-}
-
-/// Wait for a shutdown signal (Ctrl+C on all platforms, SIGTERM on Unix).
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = sigterm.recv() => {},
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

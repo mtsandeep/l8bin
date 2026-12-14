@@ -4,15 +4,7 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::{TEST_SETUP_CODE, test_server, test_server_with_db};
-
-async fn login(server: &axum_test::TestServer, username: &str) {
-    server
-        .post("/auth/register")
-        .json(&json!({"username": username, "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": username, "password": "pass"})).await;
-}
+use super::helpers::{login, test_server, test_server_with_db};
 
 async fn start_flow(server: &axum_test::TestServer, scope: &str) -> Value {
     let resp = server.post("/auth/device/start").json(&json!({"client_name": "l8b test", "scope": scope})).await;
@@ -206,10 +198,22 @@ async fn login_is_rate_limited_per_ip() {
             .json(&json!({"username": "nobody", "password": "wrong"}))
             .await;
     }
-    server
+    let resp = server
         .post("/auth/login")
         .add_header("x-forwarded-for", ip.clone())
         .json(&json!({"username": "nobody", "password": "wrong"}))
-        .await
-        .assert_status(StatusCode::TOO_MANY_REQUESTS);
+        .await;
+    resp.assert_status(StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.json::<Value>(), json!({"error": "too many login attempts; retry shortly"}));
+}
+
+#[tokio::test]
+async fn login_failures_carry_a_json_reason() {
+    let mut server = test_server().await;
+    login(&server, "login-reason").await;
+    server.clear_cookies();
+    let resp = server.post("/auth/login").json(&json!({"username": "login-reason", "password": "wrong"})).await;
+    resp.assert_status(StatusCode::UNAUTHORIZED);
+    // Never says which half was wrong.
+    assert_eq!(resp.json::<Value>(), json!({"error": "invalid username or password"}));
 }

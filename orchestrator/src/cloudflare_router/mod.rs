@@ -76,7 +76,7 @@ impl RoutingProvider for CloudflareDnsRouter {
             by_node.entry(node_key).or_default().push(p);
         }
 
-        // 1. Master Caddy — local projects + dashboard/API
+        // Master Caddy — local projects + dashboard/API
         let local_projects = by_node.get("local").cloned().unwrap_or_default();
         let master_config = Self::build_master_caddy_config(
             &local_projects,
@@ -97,7 +97,7 @@ impl RoutingProvider for CloudflareDnsRouter {
         }
         tracing::info!(local_count = local_projects.len(), "master caddy config loaded");
 
-        // 2. Agent Caddys — include nodes with no active routes so stale
+        // Agent Caddys — include nodes with no active routes so stale
         // project/custom-domain routes are removed when a project becomes background.
         let remote_node_ids: Vec<String> =
             sqlx::query_scalar("SELECT id FROM nodes WHERE id != 'local' AND status != 'decommissioned'")
@@ -122,7 +122,7 @@ impl RoutingProvider for CloudflareDnsRouter {
             push_project_meta_to_agent(&node_id, &self.db, &self.node_clients, &self.config).await;
         }
 
-        // 3. Cloudflare DNS sync (skip for periodic checks where nothing changed)
+        // Cloudflare DNS sync (skip for periodic checks where nothing changed)
         if sync_dns {
             match self.sync_dns(projects, domain, dashboard_subdomain, poke_subdomain, false).await {
                 Ok(r) => tracing::info!(

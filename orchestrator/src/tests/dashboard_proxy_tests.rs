@@ -245,7 +245,7 @@ async fn dashboard_proxy_streams_response() {
         transport: Some(axum_test::Transport::HttpRandomPort),
         ..axum_test::TestServerConfig::new()
     };
-    let server = axum_test::TestServer::new_with_config(app, config).unwrap();
+    let server = axum_test::TestServer::new_with_config(app, config);
 
     let client = reqwest::Client::new();
     let mut resp =

@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::Path, extract::State, http::StatusCode};
+use axum::{Json, extract::Path, extract::State};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 use crate::AppState;
 use crate::nodes;
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::{ApiError, error_message};
 use litebin_common::types::ProjectStatus;
 
 use crate::routes::manage::helpers::{MessageResponse, ensure_node_reachable, sync_caddy};
@@ -49,20 +50,19 @@ pub async fn recreate_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     body: Option<Json<RecreateRequest>>,
-) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+) -> Result<Json<MessageResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     if let Some(node_id) = project.node_id.as_deref().filter(|n| *n != "local") {
         ensure_node_reachable(&state, node_id).await?;
     }
 
     if project.status == ProjectStatus::Deploying {
-        return Err((StatusCode::BAD_REQUEST, "project is already deploying".to_string()));
+        return Err(ApiError::bad_request("project is already deploying".to_string()));
     }
 
     // Multi-service or compose: stop all, remove all, then re-deploy from compose.yaml.
@@ -73,10 +73,12 @@ pub async fn recreate_project(
         let is_local = project.node_id.as_deref().map(|n| n == "local").unwrap_or(true);
         if !is_local {
             // Remote multi-service recreate: call agent batch-run
-            let node_id = project.node_id.as_deref().unwrap();
+            let Some(node_id) = project.node_id.as_deref() else {
+                return Err(ApiError::bad_request("project has no node"));
+            };
             let agent = nodes::client::AgentClient::resolve(&state, node_id)
                 .await
-                .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+                .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
 
             // The orchestrator's copy, or the node's when a copy never reached the orchestrator.
             let compose_yaml =
@@ -88,8 +90,7 @@ pub async fn recreate_project(
             )
             .bind(&project_id)
             .fetch_all(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+            .await?;
 
             let docker_observe = crate::capabilities::has_capability(
                 &state.db,
@@ -97,14 +98,14 @@ pub async fn recreate_project(
                 litebin_common::capabilities::ProjectCapability::DockerObserve,
             )
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
             let host_network = crate::capabilities::has_capability(
                 &state.db,
                 &project_id,
                 litebin_common::capabilities::ProjectCapability::HostNetwork,
             )
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
             let pull = body.as_ref().and_then(|b| b.0.pull_images).unwrap_or(false);
             let target_services = body.as_ref().and_then(|b| b.0.services.clone());
             let target_set = target_services.as_ref().map(|services| services.iter().cloned().collect());
@@ -133,7 +134,7 @@ pub async fn recreate_project(
                 },
             )
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("registry credentials unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("registry credentials unavailable: {e}")))?;
             let batch_result = match agent.batch_run(&payload).await {
                 Ok(result) => result,
                 Err(nodes::client::AgentClientError::Status { body: resp_body, .. }) => {
@@ -150,7 +151,7 @@ pub async fn recreate_project(
                         )
                         .await;
                     }
-                    return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("remote recreate failed: {resp_body}")));
+                    return Err(ApiError::internal(format!("remote recreate failed: {}", error_message(&resp_body))));
                 }
                 Err(e) => {
                     if target_services.is_some() {
@@ -165,7 +166,7 @@ pub async fn recreate_project(
                         )
                         .await;
                     }
-                    return Err(e.into_response_parts());
+                    return Err(e.into());
                 }
             };
             let service_errors: Vec<String> = batch_result
@@ -197,10 +198,10 @@ pub async fn recreate_project(
                     None,
                 )
                 .await;
-                return Err((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("one or more services failed to recreate: {}", service_errors.join("; ")),
-                ));
+                return Err(ApiError::service_unavailable(format!(
+                    "one or more services failed to recreate: {}",
+                    service_errors.join("; ")
+                )));
             }
 
             let _ = state.route_sync_tx.send(());
@@ -224,14 +225,14 @@ pub async fn recreate_project(
     // Acquire project lock to serialize with concurrent operations
     let semaphore =
         state.project_locks.entry(project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-    let _permit = semaphore.acquire().await.unwrap();
+    let _permit = semaphore.acquire().await.map_err(|_| ApiError::internal("project lock closed"))?;
 
     let now = chrono::Utc::now().timestamp();
     let node_id = project.node_id.as_deref().unwrap_or("local");
 
     let image = match &project.image {
         Some(img) => img,
-        None => return Err((StatusCode::BAD_REQUEST, "project has no image deployed yet".to_string())),
+        None => return Err(ApiError::bad_request("project has no image deployed yet".to_string())),
     };
     let internal_port = project.internal_port;
     let docker_observe = crate::capabilities::has_capability(
@@ -240,7 +241,7 @@ pub async fn recreate_project(
         litebin_common::capabilities::ProjectCapability::DockerObserve,
     )
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+    .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
     let volumes = project
         .volumes
         .as_deref()
@@ -252,7 +253,7 @@ pub async fn recreate_project(
     let mapped_port = if is_remote {
         let agent = nodes::client::AgentClient::resolve(&state, node_id)
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
 
         // Remove existing container on agent
         if let Some(old_container_id) = project.container_id.as_deref()
@@ -279,9 +280,9 @@ pub async fn recreate_project(
         let result = match agent.recreate(&run_request).await {
             Ok(result) => result,
             Err(nodes::client::AgentClientError::Status { body, .. }) => {
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("recreate failed: {body}")));
+                return Err(ApiError::internal(format!("recreate failed: {}", error_message(&body))));
             }
-            Err(e) => return Err(e.into_response_parts()),
+            Err(e) => return Err(e.into()),
         };
         let container_id = result.container_id;
         let port = result.mapped_port.unwrap_or(0);
@@ -299,8 +300,7 @@ pub async fn recreate_project(
             },
             None,
         )
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+        .await?;
 
         port
     } else {
@@ -321,9 +321,9 @@ pub async fn recreate_project(
         sqlx::query_scalar::<_, Option<i64>>("SELECT mapped_port FROM projects WHERE id = ?")
             .bind(&project_id)
             .fetch_one(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-            .unwrap_or(0) as u16
+            .await?
+            .map(|port| u16::try_from(port).unwrap_or(0))
+            .unwrap_or(0)
     };
 
     sync_caddy(&state).await;

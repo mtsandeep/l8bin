@@ -17,6 +17,7 @@ use litebin_common::waker::{
 
 use super::caddy::{find_public_service_upstream, get_domain, rebuild_local_caddy};
 use super::multi_service::{report_wake_to_master, wake_multi_service};
+use litebin_common::sync;
 
 /// Upstream for a just-woken single-service project, from Docker discovery.
 async fn single_service_upstream(state: &AgentState, project_id: &str) -> Option<String> {
@@ -33,10 +34,7 @@ async fn resolve_proxy_upstream(
     is_multi_service: bool,
     path: &str,
 ) -> Option<String> {
-    let routes = state
-        .project_meta
-        .read()
-        .unwrap()
+    let routes = sync::read(&state.project_meta)
         .get(subdomain)
         .and_then(|e| e.path_routes.clone())
         .map(|m| m.into_iter().collect::<Vec<(String, String)>>());
@@ -118,7 +116,7 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
     };
 
     let is_background =
-        state.project_meta.read().unwrap().get(&subdomain).map(|entry| entry.is_background).unwrap_or(false);
+        sync::read(&state.project_meta).get(&subdomain).map(|entry| entry.is_background).unwrap_or(false);
     if is_background {
         return not_found_page();
     }
@@ -288,7 +286,7 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
     }
 
     // Check auto_start_enabled before waking
-    let auto_start = state.project_meta.read().unwrap().get(&subdomain).map(|e| e.auto_start_enabled).unwrap_or(true); // default true if not pushed yet
+    let auto_start = sync::read(&state.project_meta).get(&subdomain).map(|e| e.auto_start_enabled).unwrap_or(true); // default true if not pushed yet
 
     if !auto_start {
         return match client {
@@ -376,11 +374,9 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
                     let result = async {
                         // Check if .env has changed — if so, recreate to pick up new vars
                         let env_changed = crate::routes::containers::env_has_changed(&subdomain_clone);
-                        let docker_observe = state_clone
-                            .project_meta
-                            .read()
-                            .ok()
-                            .and_then(|meta| meta.get(&subdomain_clone).cloned())
+                        let docker_observe = sync::read(&state_clone.project_meta)
+                            .get(&subdomain_clone)
+                            .cloned()
                             .is_some_and(|meta| meta.docker_observe);
 
                         if env_changed || docker_observe {

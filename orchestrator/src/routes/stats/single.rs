@@ -1,4 +1,4 @@
-use axum::{Json, extract::Path, extract::State, http::StatusCode};
+use axum::{Json, extract::Path, extract::State};
 
 use super::super::manage::sync_caddy;
 use super::helpers::{
@@ -7,6 +7,7 @@ use super::helpers::{
 use super::types::{DiskUsageResponse, LiveStats, StatsResponse};
 use crate::AppState;
 use crate::status;
+use litebin_common::error::ApiError;
 use litebin_common::types::ProjectStatus;
 
 #[utoipa::path(
@@ -27,13 +28,12 @@ use litebin_common::types::ProjectStatus;
 pub async fn project_stats(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<StatsResponse>, (StatusCode, String)> {
+) -> Result<Json<StatsResponse>, ApiError> {
     let mut project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     // Sync status from Docker for local projects
     let node_id = project.node_id.clone().unwrap_or_else(|| "local".to_string());
@@ -46,8 +46,7 @@ pub async fn project_stats(
         project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
             .bind(&project_id)
             .fetch_one(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+            .await?;
     }
 
     // Load services for this project (after sync so services are fresh)
@@ -146,13 +145,12 @@ pub async fn project_stats(
 pub async fn project_disk_usage(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<DiskUsageResponse>, (StatusCode, String)> {
+) -> Result<Json<DiskUsageResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     if project.status != ProjectStatus::Running {
         return Ok(Json(DiskUsageResponse { project_id, size_gb: 0.0 }));

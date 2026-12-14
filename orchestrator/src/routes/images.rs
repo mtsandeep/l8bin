@@ -2,8 +2,7 @@ use axum::{
     Json,
     body::{Body, Bytes},
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    http::HeaderMap,
 };
 use axum_login::AuthSession;
 use serde::{Deserialize, Serialize};
@@ -12,8 +11,9 @@ use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::nodes;
 use crate::routes::manage::get_node_from_db;
+use litebin_common::error::{ApiError, error_message};
 use litebin_common::upload::{
-    self, AGENT_UPLOAD_PREFIX, DEFAULT_TTL_SECS, MintRequest, UploadChunkResponse, UploadCommitResponse, UploadError,
+    self, AGENT_UPLOAD_PREFIX, DEFAULT_TTL_SECS, MintRequest, UploadChunkResponse, UploadCommitResponse,
     UploadStatusResponse,
 };
 
@@ -48,16 +48,13 @@ pub async fn upload_image(
     headers: HeaderMap,
     Query(params): Query<UploadQueryParams>,
     body: Body,
-) -> impl IntoResponse {
+) -> Result<Json<UploadResponse>, ApiError> {
     // Auth: session first, then deploy token fallback
-    let _user_id = match auth_session.user {
+    let _user_id = match auth_session.user().await {
         Some(u) => u.id,
         None => match crate::auth::extract_deploy_token(&state, &headers, &params.project_id).await {
             Some(uid) => uid,
-            None => {
-                return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-                    .into_response();
-            }
+            None => return Err(ApiError::unauthorized("Authentication required")),
         },
     };
 
@@ -69,56 +66,34 @@ pub async fn upload_image(
         let byte_stream = body.into_data_stream();
         if let Err(e) = state.docker.load_image(byte_stream).await {
             tracing::error!(error = %e, project = %params.project_id, "failed to load image");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("failed to load image: {e}")})),
-            )
-                .into_response();
+            return Err(ApiError::internal(format!("failed to load image: {e}")));
         }
         // Resolve the tag to the actual image ID Docker assigned.
         // OCI format tars may have a different manifest digest than the local config digest,
         // so we inspect by the tag to get the server-side image ID.
-        let resolved_id = match state.docker.inspect_image_id(&image_id).await {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::error!(error = %e, image_id = %image_id, project = %params.project_id, "image loaded but inspect failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": format!("image loaded but inspect failed: {e}")})),
-                )
-                    .into_response();
-            }
-        };
-        (StatusCode::OK, Json(UploadResponse { image_id: resolved_id })).into_response()
+        let resolved_id = state.docker.inspect_image_id(&image_id).await.map_err(|e| {
+            tracing::error!(error = %e, image_id = %image_id, project = %params.project_id, "image loaded but inspect failed");
+            ApiError::internal(format!("image loaded but inspect failed: {e}"))
+        })?;
+        Ok(Json(UploadResponse { image_id: resolved_id }))
     } else {
         // Remote path: stream body to agent via channel bridge
-        let resolved_id = match stream_to_agent(&state, node_id, body, &image_id).await {
-            Ok(id) => id,
-            Err((status, error)) => {
-                return (status, Json(serde_json::json!({"error": error}))).into_response();
-            }
-        };
-        (StatusCode::OK, Json(UploadResponse { image_id: resolved_id })).into_response()
+        let resolved_id = stream_to_agent(&state, node_id, body, &image_id).await?;
+        Ok(Json(UploadResponse { image_id: resolved_id }))
     }
 }
 
-async fn stream_to_agent(
-    state: &AppState,
-    node_id: &str,
-    body: Body,
-    image_id: &str,
-) -> Result<String, (StatusCode, String)> {
+async fn stream_to_agent(state: &AppState, node_id: &str, body: Body, image_id: &str) -> Result<String, ApiError> {
     use litebin_common::types::Node;
 
     let node = sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
         .bind(node_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?
-        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, format!("node '{}' not found", node_id)))?;
+        .await?
+        .ok_or_else(|| ApiError::service_unavailable(format!("node '{}' not found", node_id)))?;
 
     let client = nodes::client::get_node_client(&state.node_clients, node_id)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client not available: {e}")))?;
+        .map_err(|e| ApiError::service_unavailable(format!("node client not available: {e}")))?;
 
     let agent = nodes::client::AgentClient::new(client, &node, &state.config);
 
@@ -142,9 +117,9 @@ async fn stream_to_agent(
     let agent_resp = match agent.load_image_stream(image_id, streaming_body).await {
         Ok(resp) => resp,
         Err(nodes::client::AgentClientError::Status { body, .. }) => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("agent image load failed: {body}")));
+            return Err(ApiError::internal(format!("agent image load failed: {}", error_message(&body))));
         }
-        Err(e) => return Err(e.into_response_parts()),
+        Err(e) => return Err(e.into()),
     };
     let resolved_id = if agent_resp.image_id.is_empty() { image_id.to_string() } else { agent_resp.image_id };
 
@@ -190,16 +165,13 @@ pub async fn upload_target(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<UploadTargetRequest>,
-) -> Response {
+) -> Result<Json<UploadTargetResponse>, ApiError> {
     // Auth: session first, then deploy token fallback (same as upload_image).
-    let _user_id = match auth_session.user {
+    let _user_id = match auth_session.user().await {
         Some(u) => u.id,
         None => match crate::auth::extract_deploy_token(&state, &headers, &req.project_id).await {
             Some(uid) => uid,
-            None => {
-                return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"})))
-                    .into_response();
-            }
+            None => return Err(ApiError::unauthorized("Authentication required")),
         },
     };
 
@@ -210,41 +182,26 @@ pub async fn upload_target(
         .await
         .ok()
         .flatten();
-    let node_id = match nodes::selector::select_node_for_sticky(
-        &state.db,
-        sticky_node_id.as_deref(),
-        req.node_id.clone(),
-    )
-    .await
-    {
-        Ok(n) => n,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response();
-        }
-    };
+    let node_id = nodes::selector::select_node_for_sticky(&state.db, sticky_node_id.as_deref(), req.node_id.clone())
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     // Local node: stage on master, load to master Docker at commit.
     if node_id == nodes::selector::LOCAL_NODE {
-        return match state.upload_store.mint(&req.project_id, &req.image_id, "local", DEFAULT_TTL_SECS) {
-            Ok(s) => Json(UploadTargetResponse {
-                mode: "local".into(),
-                node_id: nodes::selector::LOCAL_NODE.to_string(),
-                token: s.token,
-                chunk_size: state.upload_store.chunk_size(),
-                expires_at: s.expires_at,
-                base_url: None,
-                ca_pem: None,
-            })
-            .into_response(),
-            Err(e) => err_response(e),
-        };
+        let s = state.upload_store.mint(&req.project_id, &req.image_id, "local", DEFAULT_TTL_SECS)?;
+        return Ok(Json(UploadTargetResponse {
+            mode: "local".into(),
+            node_id: nodes::selector::LOCAL_NODE.to_string(),
+            token: s.token,
+            chunk_size: state.upload_store.chunk_size(),
+            expires_at: s.expires_at,
+            base_url: None,
+            ca_pem: None,
+        }));
     }
 
     // Remote node.
-    let node = match get_node_from_db(&state.db, &node_id).await {
-        Ok(n) => n,
-        Err((status, msg)) => return (status, Json(serde_json::json!({"error": msg}))).into_response(),
-    };
+    let node = get_node_from_db(&state.db, &node_id).await?;
 
     let want_direct = req.mode.as_deref() != Some("relay");
     let has_public_ip = node.public_ip.as_deref().filter(|s| !s.is_empty()).is_some();
@@ -252,16 +209,8 @@ pub async fn upload_target(
 
     if want_direct && has_public_ip && has_ca {
         // Direct: ask the agent to mint a token.
-        let client = match nodes::client::get_node_client(&state.node_clients, &node_id) {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({"error": format!("node client not available: {e}")})),
-                )
-                    .into_response();
-            }
-        };
+        let client = nodes::client::get_node_client(&state.node_clients, &node_id)
+            .map_err(|e| ApiError::service_unavailable(format!("node client not available: {e}")))?;
         let agent = nodes::client::AgentClient::new(client, &node, &state.config);
         let mint_req = MintRequest {
             project_id: req.project_id.clone(),
@@ -272,20 +221,13 @@ pub async fn upload_target(
         let mint_resp = match agent.mint_upload_token(&mint_req).await {
             Ok(v) => v,
             Err(nodes::client::AgentClientError::Status { body, .. }) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({"error": format!("agent mint failed: {body}")})),
-                )
-                    .into_response();
+                return Err(ApiError::bad_gateway(format!("agent mint failed: {}", error_message(&body))));
             }
-            Err(e) => {
-                let (status_code, message) = e.into_response_parts();
-                return (status_code, Json(serde_json::json!({"error": message}))).into_response();
-            }
+            Err(e) => return Err(e.into()),
         };
         let ca_pem = std::fs::read_to_string(&state.config.ca_cert_path).ok();
         let public_ip = node.public_ip.as_deref().unwrap_or("");
-        return Json(UploadTargetResponse {
+        return Ok(Json(UploadTargetResponse {
             mode: "direct".into(),
             node_id: node_id.clone(),
             token: mint_resp.token,
@@ -293,38 +235,34 @@ pub async fn upload_target(
             expires_at: mint_resp.expires_at,
             base_url: Some(format!("https://{public_ip}{AGENT_UPLOAD_PREFIX}")),
             ca_pem,
-        })
-        .into_response();
+        }));
     }
 
     // Relay: stage on master, stream assembled tar to the agent at commit.
-    match state.upload_store.mint(&req.project_id, &req.image_id, &node_id, DEFAULT_TTL_SECS) {
-        Ok(s) => Json(UploadTargetResponse {
-            mode: "relay".into(),
-            node_id: node_id.clone(),
-            token: s.token,
-            chunk_size: state.upload_store.chunk_size(),
-            expires_at: s.expires_at,
-            base_url: None,
-            ca_pem: None,
-        })
-        .into_response(),
-        Err(e) => err_response(e),
-    }
+    let s = state.upload_store.mint(&req.project_id, &req.image_id, &node_id, DEFAULT_TTL_SECS)?;
+    Ok(Json(UploadTargetResponse {
+        mode: "relay".into(),
+        node_id: node_id.clone(),
+        token: s.token,
+        chunk_size: state.upload_store.chunk_size(),
+        expires_at: s.expires_at,
+        base_url: None,
+        ca_pem: None,
+    }))
 }
 
 /// `GET /images/upload/{token}/status` — which chunks the server already has.
-pub async fn chunk_status(State(state): State<AppState>, Path(token): Path<String>) -> Response {
-    match state.upload_store.status(&token) {
-        Ok((received, total, expires_at)) => Json(UploadStatusResponse {
-            received: upload::sorted_indices(received),
-            total,
-            expires_at,
-            chunk_size: state.upload_store.chunk_size(),
-        })
-        .into_response(),
-        Err(e) => err_response(e),
-    }
+pub async fn chunk_status(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Json<UploadStatusResponse>, ApiError> {
+    let (received, total, expires_at) = state.upload_store.status(&token)?;
+    Ok(Json(UploadStatusResponse {
+        received: upload::sorted_indices(received),
+        total,
+        expires_at,
+        chunk_size: state.upload_store.chunk_size(),
+    }))
 }
 
 /// `POST /images/upload/{token}/chunk/{index}` — idempotent chunk write.
@@ -333,44 +271,30 @@ pub async fn chunk_upload(
     Path((token, index)): Path<(String, u64)>,
     headers: HeaderMap,
     body: Bytes,
-) -> Response {
+) -> Result<Json<UploadChunkResponse>, ApiError> {
     let total = upload::total_chunks_header(&headers);
-    match state.upload_store.write_chunk(&token, index, total, body) {
-        Ok((received, total)) => {
-            Json(UploadChunkResponse { received: upload::sorted_indices(received), total }).into_response()
-        }
-        Err(e) => err_response(e),
-    }
+    let (received, total) = state.upload_store.write_chunk(&token, index, total, body).await?;
+    Ok(Json(UploadChunkResponse { received: upload::sorted_indices(received), total }))
 }
 
 /// `POST /images/upload/{token}/commit` — assemble + load (local) or stream to agent (relay).
-pub async fn chunk_commit(State(state): State<AppState>, Path(token): Path<String>) -> Response {
-    let prep = match state.upload_store.prepare_commit(&token) {
-        Ok(p) => p,
-        Err(e) => return err_response(e),
-    };
+pub async fn chunk_commit(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Json<UploadCommitResponse>, ApiError> {
+    let prep = state.upload_store.prepare_commit(&token)?;
 
     let resolved = if prep.node_id == "local" {
-        match upload::load_staged(&state.docker, prep.dir.clone(), prep.total, &prep.image_id).await {
-            Ok(id) => id,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": format!("image load failed: {e}")})),
-                )
-                    .into_response();
-            }
-        }
+        upload::load_staged(&state.docker, prep.dir.clone(), prep.total, &prep.image_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("image load failed: {e}")))?
     } else {
-        match relay_load_to_agent(&state, &prep.node_id, prep.dir.clone(), prep.total, &prep.image_id).await {
-            Ok(id) => id,
-            Err((status, msg)) => return (status, Json(serde_json::json!({"error": msg}))).into_response(),
-        }
+        relay_load_to_agent(&state, &prep.node_id, prep.dir.clone(), prep.total, &prep.image_id).await?
     };
 
     state.upload_store.mark_committed(&token);
-    state.upload_store.purge(&token);
-    Json(UploadCommitResponse { image_id: resolved }).into_response()
+    state.upload_store.purge(&token).await;
+    Ok(Json(UploadCommitResponse { image_id: resolved }))
 }
 
 /// Concatenate staged chunks and stream them to a remote agent's `/images/load`,
@@ -381,18 +305,17 @@ async fn relay_load_to_agent(
     dir: std::path::PathBuf,
     total: u64,
     image_id: &str,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<String, ApiError> {
     use litebin_common::types::Node;
 
     let node = sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
         .bind(node_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?
-        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, format!("node '{}' not found", node_id)))?;
+        .await?
+        .ok_or_else(|| ApiError::service_unavailable(format!("node '{}' not found", node_id)))?;
 
     let client = nodes::client::get_node_client(&state.node_clients, node_id)
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client not available: {e}")))?;
+        .map_err(|e| ApiError::service_unavailable(format!("node client not available: {e}")))?;
 
     let agent = nodes::client::AgentClient::new(client, &node, &state.config);
 
@@ -403,13 +326,9 @@ async fn relay_load_to_agent(
     let agent_resp = match agent.load_image_stream(image_id, body).await {
         Ok(resp) => resp,
         Err(nodes::client::AgentClientError::Status { body, .. }) => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("agent image load failed: {body}")));
+            return Err(ApiError::internal(format!("agent image load failed: {}", error_message(&body))));
         }
-        Err(e) => return Err(e.into_response_parts()),
+        Err(e) => return Err(e.into()),
     };
     Ok(if agent_resp.image_id.is_empty() { image_id.to_string() } else { agent_resp.image_id })
-}
-
-fn err_response(e: UploadError) -> Response {
-    (e.status(), Json(serde_json::json!({"error": e.to_string()}))).into_response()
 }

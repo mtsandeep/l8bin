@@ -12,6 +12,7 @@ use litebin_common::docker::{SidecarPortPublish, SidecarSpec};
 use litebin_common::types::RoutingMode;
 
 use crate::platform::PlatformSettings;
+use litebin_common::sync;
 
 pub const SIDECAR_CONTAINER_NAME: &str = "litebin-dns";
 pub const SIDECAR_DATA_VOLUME: &str = "litebin-dns-data";
@@ -41,6 +42,8 @@ impl DnsSidecarClient {
         Self {
             base,
             token,
+            // Only a timeout is set; the builder cannot fail.
+            #[allow(clippy::expect_used)]
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
@@ -274,7 +277,7 @@ pub async fn run_sidecar_reconcile(state: std::sync::Arc<crate::AppState>) {
             }
             state.docker.set_dns_servers(None);
             state.docker.set_split_dns_healthy(false);
-            *state.split_dns_status.write().expect("split dns status lock") = status;
+            *sync::write(&state.split_dns_status) = status;
             reconcile_wait(&state.split_dns_notify).await;
             continue;
         }
@@ -284,7 +287,7 @@ pub async fn run_sidecar_reconcile(state: std::sync::Arc<crate::AppState>) {
         let Some(image) = state.docker.self_image_name().await else {
             status.error = Some("split DNS requires the orchestrator to run in a container".into());
             state.docker.set_split_dns_healthy(false);
-            *state.split_dns_status.write().expect("split dns status lock") = status;
+            *sync::write(&state.split_dns_status) = status;
             reconcile_wait(&state.split_dns_notify).await;
             continue;
         };
@@ -294,7 +297,7 @@ pub async fn run_sidecar_reconcile(state: std::sync::Arc<crate::AppState>) {
         if rootless == Some(true) {
             status.error = Some("rootless Docker cannot host the bridge-IP DNS publish".into());
             state.docker.set_split_dns_healthy(false);
-            *state.split_dns_status.write().expect("split dns status lock") = status;
+            *sync::write(&state.split_dns_status) = status;
             reconcile_wait(&state.split_dns_notify).await;
             continue;
         }
@@ -304,7 +307,7 @@ pub async fn run_sidecar_reconcile(state: std::sync::Arc<crate::AppState>) {
             tracing::warn!(error = %e, "failed to ensure dns sidecar");
             status.error = Some(e.to_string());
             state.docker.set_split_dns_healthy(false);
-            *state.split_dns_status.write().expect("split dns status lock") = status;
+            *sync::write(&state.split_dns_status) = status;
             reconcile_wait(&state.split_dns_notify).await;
             continue;
         }
@@ -367,7 +370,7 @@ pub async fn run_sidecar_reconcile(state: std::sync::Arc<crate::AppState>) {
             }
         }
 
-        *state.split_dns_status.write().expect("split dns status lock") = status;
+        *sync::write(&state.split_dns_status) = status;
         reconcile_wait(&state.split_dns_notify).await;
     }
 }

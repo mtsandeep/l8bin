@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod agents_md;
 mod auth;
 mod build;
@@ -5,6 +7,7 @@ mod ci;
 mod commands;
 mod config;
 mod deploy;
+mod fs;
 mod http;
 mod mcp;
 mod mise;

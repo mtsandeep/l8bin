@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::Path, extract::State, http::StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, extract::Path, extract::State};
 use futures_util::FutureExt;
 use tokio::sync::Semaphore;
 
 use crate::AppState;
 use crate::nodes;
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::{ApiError, error_message};
 use litebin_common::types::ProjectStatus;
 
 use crate::routes::manage::helpers::{MessageResponse, ensure_node_reachable, project_is_staged, sync_caddy};
@@ -16,30 +18,14 @@ use crate::routes::manage::multi_service::{
 
 use super::shared::{can_attempt_full_stop, uses_compose_lifecycle};
 
-/// `POST /projects/{id}/stop` — [`stop_project`] with a JSON error body.
-pub async fn stop_project_route(
-    State(state): State<AppState>,
-    Path(project_id): Path<String>,
-) -> axum::response::Response {
-    json_or_error(stop_project(State(state), Path(project_id)).await)
+/// `POST /projects/{id}/stop`
+pub async fn stop_project_route(State(state): State<AppState>, Path(project_id): Path<String>) -> Response {
+    stop_project(State(state), Path(project_id)).await.into_response()
 }
 
-/// `POST /projects/{id}/start` — [`start_project`] with a JSON error body.
-pub async fn start_project_route(
-    State(state): State<AppState>,
-    Path(project_id): Path<String>,
-) -> axum::response::Response {
-    json_or_error(start_project(State(state), Path(project_id)).await)
-}
-
-/// `(StatusCode, String)` failures leave as `{"error": …}`, like the other manage endpoints.
-fn json_or_error(result: Result<Json<MessageResponse>, (StatusCode, String)>) -> axum::response::Response {
-    use axum::response::IntoResponse;
-
-    match result {
-        Ok(ok) => ok.into_response(),
-        Err((status, message)) => (status, Json(serde_json::json!({ "error": message }))).into_response(),
-    }
+/// `POST /projects/{id}/start`
+pub async fn start_project_route(State(state): State<AppState>, Path(project_id): Path<String>) -> Response {
+    start_project(State(state), Path(project_id)).await.into_response()
 }
 
 #[utoipa::path(
@@ -61,29 +47,26 @@ fn json_or_error(result: Result<Json<MessageResponse>, (StatusCode, String)>) ->
 pub async fn stop_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+) -> Result<Json<MessageResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     if let Some(node_id) = project.node_id.as_deref().filter(|n| *n != "local") {
         ensure_node_reachable(&state, node_id).await?;
     }
 
     if !can_attempt_full_stop(&project.status) {
-        return Err((StatusCode::BAD_REQUEST, format!("project is not running (status: {})", project.status)));
+        return Err(ApiError::bad_request(format!("project is not running (status: {})", project.status)));
     }
 
     // Branch: remote vs local
     let is_remote = project.node_id.as_deref().map(|n| n != "local").unwrap_or(false);
 
     // Set status to 'stopping' immediately and return — actual stop happens in background
-    status::set_project_stopping_only(&state.db, &project_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+    status::set_project_stopping_only(&state.db, &project_id).await?;
 
     // Resync Caddy to remove the route immediately
     sync_caddy(&state).await;
@@ -124,7 +107,7 @@ pub async fn stop_project(
                 {
                     return Err(match e {
                         nodes::client::AgentClientError::Status { body, .. } => {
-                            format!("agent project stop failed: {body}")
+                            format!("agent project stop failed: {}", error_message(&body))
                         }
                         e => format!("agent project stop response unavailable: {e}"),
                     });
@@ -135,7 +118,7 @@ pub async fn stop_project(
                 status::derive_and_set_project_status(&state.db, &project_id).await;
             } else {
                 // Local: stop all service containers (works for single and multi-service)
-                stop_services(&state, &project_id, None).await.map_err(|(_, error)| error)?;
+                stop_services(&state, &project_id, None).await.map_err(|e| e.message().to_string())?;
             }
             Ok(())
         })
@@ -218,22 +201,21 @@ async fn containers_exist(state: &AppState, project_id: &str) -> bool {
 pub async fn start_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+) -> Result<Json<MessageResponse>, ApiError> {
     // Serialize starts per project: concurrent callers wait here, re-read
     // the row, and hit the "already running" fast-path.
     let semaphore =
         state.project_locks.entry(project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
     let _permit = match semaphore.acquire().await {
         Ok(permit) => permit,
-        Err(_) => return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("project lock closed for '{project_id}'"))),
+        Err(_) => return Err(ApiError::internal(format!("project lock closed for '{project_id}'"))),
     };
 
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     if let Some(node_id) = project.node_id.as_deref().filter(|n| *n != "local") {
         ensure_node_reachable(&state, node_id).await?;
@@ -253,7 +235,7 @@ pub async fn start_project(
     }
 
     if project.status == ProjectStatus::Pending {
-        return Err((StatusCode::BAD_REQUEST, format!("project '{}' has not been staged yet", project_id)));
+        return Err(ApiError::bad_request(format!("project '{}' has not been staged yet", project_id)));
     }
 
     // Capability start gate: a missing grant (deferred or revoked) must block
@@ -261,7 +243,7 @@ pub async fn start_project(
     if uses_compose_lifecycle(project.deploy_type.as_ref()) {
         let missing = crate::capabilities::missing_for_start(&state.db, &project_id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability store error: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("capability store error: {e}")))?;
         if !missing.is_empty() {
             let detail: Vec<String> = missing
                 .iter()
@@ -270,32 +252,24 @@ pub async fn start_project(
                     None => m.info.id.clone(),
                 })
                 .collect();
-            return Err((
-                StatusCode::FORBIDDEN,
-                format!(
-                    "cannot start '{}': compose requires {}. Grant it in Settings → Capabilities, then start again",
-                    project_id,
-                    detail.join("; ")
-                ),
-            ));
+            return Err(ApiError::forbidden(format!(
+                "cannot start '{}': compose requires {}. Grant it in Settings → Capabilities, then start again",
+                project_id,
+                detail.join("; ")
+            )));
         }
     }
 
     if project.status == ProjectStatus::Unconfigured {
         if !project_is_staged(&project) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("project '{}' has no staged deployment data yet", project_id),
-            ));
+            return Err(ApiError::bad_request(format!("project '{}' has no staged deployment data yet", project_id)));
         }
         status::transition(&state.db, &project_id, ProjectStatus::Deploying, &ProjectUpdateFields::default(), None)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+            .await?;
     } else {
         // Surface the in-flight start; reaped by reconcile if it dies.
         status::transition(&state.db, &project_id, ProjectStatus::Starting, &ProjectUpdateFields::default(), None)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+            .await?;
     }
 
     let is_local = project.node_id.as_deref().map(|n| n == "local").unwrap_or(true);
@@ -333,8 +307,7 @@ pub async fn start_project(
                 sqlx::query_as("SELECT container_id, mapped_port FROM projects WHERE id = ?")
                     .bind(&project_id)
                     .fetch_optional(&state.db)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
+                    .await?
                     .unwrap_or((None, None));
             if let Some(container_id) = container_id {
                 if let Err(e) = sqlx::query(
@@ -362,10 +335,12 @@ pub async fn start_project(
         }
     } else if is_compose {
         // Remote multi-service: use agent batch-run (same as deploy/recreate)
-        let node_id = project.node_id.as_deref().unwrap();
+        let Some(node_id) = project.node_id.as_deref() else {
+            return Err(ApiError::bad_request("project has no node"));
+        };
         let agent = nodes::client::AgentClient::resolve(&state, node_id)
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
 
         let compose_yaml = crate::routes::manage::helpers::remote_compose_yaml(&state, node_id, &project_id).await?;
 
@@ -373,8 +348,7 @@ pub async fn start_project(
             sqlx::query_scalar("SELECT service_name FROM project_services WHERE project_id = ? ORDER BY service_name")
                 .bind(&project_id)
                 .fetch_all(&state.db)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+                .await?;
 
         let docker_observe = crate::capabilities::has_capability(
             &state.db,
@@ -382,14 +356,14 @@ pub async fn start_project(
             litebin_common::capabilities::ProjectCapability::DockerObserve,
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
         let host_network = crate::capabilities::has_capability(
             &state.db,
             &project_id,
             litebin_common::capabilities::ProjectCapability::HostNetwork,
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
 
         let payload = crate::routes::manage::multi_service::build_batch_run_payload(
             &state.db,
@@ -408,7 +382,7 @@ pub async fn start_project(
             },
         )
         .await
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("registry credentials unavailable: {e}")))?;
+        .map_err(|e| ApiError::service_unavailable(format!("registry credentials unavailable: {e}")))?;
         let batch_result = match agent.batch_run(&payload).await {
             Ok(result) => result,
             Err(nodes::client::AgentClientError::Status { body, .. }) => {
@@ -421,7 +395,7 @@ pub async fn start_project(
                     None,
                 )
                 .await;
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("remote start failed: {body}")));
+                return Err(ApiError::internal(format!("remote start failed: {}", error_message(&body))));
             }
             Err(e) => {
                 let _ = status::transition(
@@ -432,7 +406,7 @@ pub async fn start_project(
                     None,
                 )
                 .await;
-                return Err(e.into_response_parts());
+                return Err(e.into());
             }
         };
         let service_errors: Vec<String> = batch_result
@@ -459,23 +433,25 @@ pub async fn start_project(
             let _ =
                 status::transition(&state.db, &project_id, ProjectStatus::Error, &ProjectUpdateFields::default(), None)
                     .await;
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("one or more services failed to start: {}", service_errors.join("; ")),
-            ));
+            return Err(ApiError::service_unavailable(format!(
+                "one or more services failed to start: {}",
+                service_errors.join("; ")
+            )));
         }
 
         status::derive_and_set_project_status(&state.db, &project_id).await;
         let _ = state.route_sync_tx.send(());
     } else {
         // Remote single-service: agent start/recreate/run
-        let node_id = project.node_id.as_deref().unwrap();
+        let Some(node_id) = project.node_id.as_deref() else {
+            return Err(ApiError::bad_request("project has no node"));
+        };
         let agent = nodes::client::AgentClient::resolve(&state, node_id)
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
         let now = chrono::Utc::now().timestamp();
 
-        let image = project.image.as_deref().ok_or((StatusCode::BAD_REQUEST, "project has no image".to_string()))?;
+        let image = project.image.as_deref().ok_or(ApiError::bad_request("project has no image".to_string()))?;
         let internal_port = project.internal_port;
         let docker_observe = crate::capabilities::has_capability(
             &state.db,
@@ -483,14 +459,14 @@ pub async fn start_project(
             litebin_common::capabilities::ProjectCapability::DockerObserve,
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
         let volumes = project
             .volumes
             .as_deref()
             .and_then(|volumes| serde_json::from_str::<Vec<litebin_common::types::VolumeMount>>(volumes).ok());
         let registry_config = nodes::registry_auth::registry_config_for_node(&state.db, node_id)
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("registry config unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("registry config unavailable: {e}")))?;
 
         let run_request = litebin_common::agent_api::RunRequest {
             image: image.to_string(),
@@ -519,7 +495,7 @@ pub async fn start_project(
                         None,
                     )
                     .await;
-                    return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("remote run failed: {body}")));
+                    return Err(ApiError::internal(format!("remote run failed: {}", error_message(&body))));
                 }
                 Err(e) => {
                     let _ = status::transition(
@@ -530,7 +506,7 @@ pub async fn start_project(
                         None,
                     )
                     .await;
-                    return Err(e.into_response_parts());
+                    return Err(e.into());
                 }
             };
             let new_cid = result.container_id;
@@ -548,8 +524,7 @@ pub async fn start_project(
                 },
                 None,
             )
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+            .await?;
 
             if let Err(e) = sqlx::query(
                 "INSERT OR REPLACE INTO project_services (project_id, service_name, image, port, mapped_port, is_public, status, container_id, cmd, memory_limit_mb, cpu_limit)
@@ -572,7 +547,9 @@ pub async fn start_project(
 
             let _ = state.route_sync_tx.send(());
         } else {
-            let container_id = project.container_id.as_deref().unwrap();
+            let Some(container_id) = project.container_id.as_deref() else {
+                return Err(ApiError::bad_request("project has no container"));
+            };
 
             // Fast path: try starting existing container
             let start_request = litebin_common::agent_api::StartRequest {
@@ -600,8 +577,7 @@ pub async fn start_project(
                         },
                         None,
                     )
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+                    .await?;
                 }
                 Err(nodes::client::AgentClientError::Status { code, .. }) => {
                     tracing::warn!(project = %project_id, status = %code, "agent start returned non-success, falling back to recreate");
@@ -616,9 +592,9 @@ pub async fn start_project(
                     let result = match agent.recreate(&run_request).await {
                         Ok(result) => result,
                         Err(nodes::client::AgentClientError::Status { body, .. }) => {
-                            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("recreate failed: {body}")));
+                            return Err(ApiError::internal(format!("recreate failed: {}", error_message(&body))));
                         }
-                        Err(e) => return Err(e.into_response_parts()),
+                        Err(e) => return Err(e.into()),
                     };
 
                     status::transition(
@@ -633,11 +609,10 @@ pub async fn start_project(
                         },
                         None,
                     )
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+                    .await?;
                 }
                 Err(e) => {
-                    return Err(e.into_response_parts());
+                    return Err(e.into());
                 }
             }
         }

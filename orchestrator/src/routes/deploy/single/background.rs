@@ -79,7 +79,7 @@ pub(super) async fn run_deploy_task(
             },
         )
         .await
-        .map_err(|(_, error)| anyhow::anyhow!(error))?;
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let result: (String, i64) =
             sqlx::query_as("SELECT container_id, COALESCE(mapped_port, 0) FROM projects WHERE id = ?")
                 .bind(&payload_clone.project_id)
@@ -90,13 +90,13 @@ pub(super) async fn run_deploy_task(
             &payload_clone.project_id,
             &format!("Container started on port {}", result.1),
         );
-        (result.0, result.1 as u16, None)
+        (result.0, u16::try_from(result.1).unwrap_or(0), None)
     } else {
         // --- Remote node path ---
         crate::routes::deploy::logs::push_deploy_log(
             &state_clone,
             &payload_clone.project_id,
-            &format!("Deploying to remote node {}...", &node_id_clone),
+            &format!("Deploying to remote node {}...", node_id_clone),
         );
         if !project_exists(&state_clone.db, &payload_clone.project_id).await {
             tracing::info!(project_id = %payload_clone.project_id, "deploy aborted: project deleted mid-deploy");
@@ -125,14 +125,14 @@ pub(super) async fn run_deploy_task(
         let run_resp = match agent.run(&run_request).await {
             Ok(resp) => resp,
             Err(nodes::client::AgentClientError::Status { body, .. }) => {
-                anyhow::bail!("agent container run failed: {body}");
+                anyhow::bail!("agent container run failed: {}", litebin_common::error::error_message(&body));
             }
             Err(e) => return Err(e.into()),
         };
         (run_resp.container_id, run_resp.mapped_port.unwrap_or(0), run_resp.ready)
     };
 
-    // 6. Update DB with container info
+    // Update DB with container info
     status::transition(
         &state_clone.db,
         &payload_clone.project_id,
@@ -171,7 +171,7 @@ pub(super) async fn run_deploy_task(
                 let upstream = format!(
                     "{}:{}",
                     litebin_common::types::container_name(&payload_clone.project_id, "web", None),
-                    port as u16
+                    u16::try_from(port).unwrap_or(80)
                 );
                 let probe_set = vec![upstream];
                 let docker = state_clone.docker.clone();
@@ -218,7 +218,7 @@ pub(super) async fn run_deploy_task(
         anyhow::bail!("readiness probe failed: container up but port {port_label} not answering");
     }
 
-    // 7. Sync Caddy routes
+    // Sync Caddy routes
     crate::routes::deploy::logs::push_deploy_log(&state_clone, &payload_clone.project_id, "Syncing routes...");
     let orchestrator_upstream = format!("litebin-orchestrator:{}", state_clone.config.port);
     let route_entries = crate::routing_helpers::resolve_all_routes(
@@ -270,7 +270,7 @@ pub(super) async fn run_deploy_task(
         anyhow::bail!("failed to configure routing: {}", e);
     }
 
-    // 8. Clean up old image by digest (handles same-tag redeploy)
+    // Clean up old image by digest (handles same-tag redeploy)
     if let Some(ref digest) = old_digest {
         crate::routes::manage::cleanup_unused_image(&state_clone, old_node_id_clone.as_deref(), digest).await;
     }
@@ -282,7 +282,7 @@ pub(super) async fn run_deploy_task(
         crate::routes::manage::cleanup_unused_image(&state_clone, old_node_id_clone.as_deref(), old).await;
     }
 
-    // 9. Detect orphaned volumes and optionally clean up
+    // Detect orphaned volumes and optionally clean up
     if let Some(ref old) = old_volumes_clone {
         let new_names: std::collections::HashSet<String> = payload_clone
             .volumes

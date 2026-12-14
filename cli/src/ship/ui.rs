@@ -9,7 +9,9 @@ use super::flow::ProjectInfo;
 
 pub(super) fn spinner(template: &str) -> ProgressBar {
     let pb = ProgressBar::new_spinner();
-    pb.set_style(ProgressStyle::default_spinner().template(template).unwrap());
+    pb.set_style(
+        ProgressStyle::default_spinner().template(template).unwrap_or_else(|_| ProgressStyle::default_spinner()),
+    );
     pb.enable_steady_tick(std::time::Duration::from_millis(100));
     pb
 }

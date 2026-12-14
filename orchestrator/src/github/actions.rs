@@ -142,15 +142,17 @@ mod tests {
     /// Sealed-box roundtrip, mirroring put_secret's encryption half.
     #[test]
     fn sealed_box_roundtrip() {
-        let keypair = dryoc::keypair::KeyPair::gen_with_defaults();
+        let keypair = dryoc::keypair::StackKeyPair::generate();
         let secret = "l8b-deploy-token-value";
         let sealed = DryocBox::seal_to_vecbox(secret.as_bytes(), &keypair.public_key).unwrap();
+        // GitHub opens these with libsodium: 32-byte ephemeral key + 16-byte MAC on top of the message.
+        assert_eq!(sealed.to_vec().len(), secret.len() + 48);
         let encoded = base64::engine::general_purpose::STANDARD.encode(sealed.to_vec());
         assert_ne!(encoded, secret);
 
         let bytes = base64::engine::general_purpose::STANDARD.decode(&encoded).unwrap();
         let reopened = DryocBox::from_sealed_bytes(&bytes).unwrap();
-        let plaintext = reopened.unseal_to_vec(&keypair).unwrap();
+        let plaintext = reopened.open_to_vec(&keypair).unwrap();
         assert_eq!(plaintext, secret.as_bytes());
     }
 }

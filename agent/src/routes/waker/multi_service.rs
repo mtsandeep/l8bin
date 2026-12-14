@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::AgentState;
 
 use super::caddy::rebuild_local_caddy;
+use litebin_common::sync;
 
 async fn rollback_wake_containers(
     docker: &litebin_common::docker::DockerManager,
@@ -36,7 +37,7 @@ pub(super) async fn wake_multi_service(state: &AgentState, project_id: &str) -> 
 
     // Capability gate: waking degraded would silently drop host ports or strip
     // sockets — refuse instead.
-    let meta = state.project_meta.read().unwrap().get(project_id).cloned();
+    let meta = sync::read(&state.project_meta).get(project_id).cloned();
     let is_background = meta.as_ref().map(|e| e.is_background).unwrap_or(false);
     let required = match compose_bollard::analyze_compose_yaml_for_workload(
         &compose_yaml,
@@ -348,7 +349,7 @@ pub(super) async fn wake_multi_service(state: &AgentState, project_id: &str) -> 
 /// Fire-and-forget — if master is down, this silently fails.
 /// Requests are HMAC-signed so the orchestrator can verify authenticity.
 pub(super) async fn report_wake_to_master(state: &AgentState, project_id: &str, container_id: &str, mapped_port: u16) {
-    let reg = match state.registration.read().unwrap().clone() {
+    let reg = match sync::read(&state.registration).clone() {
         Some(r) => r,
         None => {
             tracing::debug!(project_id, "skipping wake report: agent not registered");

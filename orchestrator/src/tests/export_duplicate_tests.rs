@@ -1,3 +1,6 @@
+// `set_var`/`remove_var` are unsafe in edition 2024; every block below holds its folder's lock.
+#![allow(unsafe_code)]
+
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -5,7 +8,7 @@ use axum_test::{TestServer, TestServerConfig};
 use sqlx::SqlitePool;
 use tokio::sync::Semaphore;
 
-use crate::tests::helpers::{TEST_SETUP_CODE, build_router, build_test_state, test_config, test_server_with_db};
+use crate::tests::helpers::{build_router, build_test_state, login, test_config, test_server_with_db};
 
 // Env-var-backed folders are process-global; tests that repoint them serialize.
 static EXPORTS_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -68,21 +71,10 @@ async fn insert_project(db: &SqlitePool, id: &str, name: Option<&str>, status: &
     .unwrap();
 }
 
-async fn login(server: &TestServer) {
-    // Register (first user becomes admin) + login, so manage routes authorize.
-    server
-        .post("/auth/register")
-        .json(
-            &serde_json::json!({"username": "tester", "password": "test-password-123", "setup_code": TEST_SETUP_CODE}),
-        )
-        .await;
-    server.post("/auth/login").json(&serde_json::json!({"username": "tester", "password": "test-password-123"})).await;
-}
-
 #[tokio::test]
 async fn duplicate_unknown_project_returns_404() {
     let (server, _db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     let res = server.post("/projects/nope/duplicate").json(&serde_json::json!({})).await;
     assert_eq!(res.status_code(), StatusCode::NOT_FOUND);
 }
@@ -90,7 +82,7 @@ async fn duplicate_unknown_project_returns_404() {
 #[tokio::test]
 async fn duplicate_conflicts_while_transient() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     insert_project(&db, "busy", Some("Busy"), "deploying", Some("compose")).await;
     let res = server.post("/projects/busy/duplicate").json(&serde_json::json!({})).await;
     assert_eq!(res.status_code(), StatusCode::CONFLICT);
@@ -99,7 +91,7 @@ async fn duplicate_conflicts_while_transient() {
 #[tokio::test]
 async fn duplicate_creates_rows_with_suffixed_id() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     insert_project(&db, "my-app", Some("My App"), "running", Some("compose")).await;
     let now = chrono::Utc::now().timestamp();
     sqlx::query(
@@ -180,7 +172,7 @@ async fn duplicate_creates_rows_with_suffixed_id() {
 #[tokio::test]
 async fn duplicate_carries_raw_ports_with_conflict_warning() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     insert_project(&db, "ports-app", Some("Ports"), "stopped", Some("compose")).await;
     sqlx::query("UPDATE projects SET allow_raw_ports = 1 WHERE id = 'ports-app'").execute(&db).await.unwrap();
 
@@ -202,7 +194,7 @@ async fn duplicate_carries_raw_ports_with_conflict_warning() {
 #[tokio::test]
 async fn duplicate_warns_about_anonymous_volume_mounts() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     insert_project(&db, "anon-app", Some("Anon"), "running", Some("compose")).await;
     sqlx::query(
         "INSERT INTO project_volumes (project_id, service_name, volume_name, container_path) \
@@ -226,7 +218,7 @@ async fn duplicate_warns_about_anonymous_volume_mounts() {
 #[tokio::test]
 async fn duplicate_rejects_cross_arch_uploaded_images() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     insert_project(&db, "static", Some("Static"), "running", Some("image")).await;
     sqlx::query("UPDATE projects SET image = 'sha256:abcdef' WHERE id = 'static'").execute(&db).await.unwrap();
 
@@ -263,7 +255,7 @@ async fn duplicate_rejects_cross_arch_uploaded_images() {
 #[tokio::test]
 async fn export_unknown_project_returns_404() {
     let (server, _db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     let res = server.post("/projects/nope/export").json(&serde_json::json!({})).await;
     assert_eq!(res.status_code(), StatusCode::NOT_FOUND);
 }
@@ -271,7 +263,7 @@ async fn export_unknown_project_returns_404() {
 #[tokio::test]
 async fn export_conflicts_while_transient() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     insert_project(&db, "busy", Some("Busy"), "migrating", Some("compose")).await;
     let res = server.post("/projects/busy/export").json(&serde_json::json!({})).await;
     assert_eq!(res.status_code(), StatusCode::CONFLICT);
@@ -284,9 +276,8 @@ async fn export_starts_job_and_reports_status() {
     let server = TestServer::new_with_config(
         build_router(state.clone()),
         TestServerConfig { save_cookies: true, ..TestServerConfig::new() },
-    )
-    .unwrap();
-    login(&server).await;
+    );
+    login(&server, "tester").await;
     insert_project(&db, "idle", Some("Idle"), "stopped", Some("compose")).await;
 
     // The job's first step stops the source under the project's operation lock.
@@ -343,7 +334,7 @@ async fn export_starts_job_and_reports_status() {
 async fn exports_folder_list_and_delete() {
     let exports = ExportsDir::new("l8b-exports-test");
     let (server, _db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
 
     // One bundle in the exports folder.
     std::fs::write(exports.dir.join("demo-20260101-000000.l8b.tar.gz"), b"fake").unwrap();
@@ -442,7 +433,7 @@ async fn write_test_bundle(dir: &std::path::Path, file: &str, id: &str) {
 async fn import_from_folder_creates_project_with_new_id() {
     let _guard = IMPORTS_DIR_LOCK.lock().unwrap();
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
 
     let dir = std::env::temp_dir().join(format!("l8b-imports-test-{}", uuid::Uuid::new_v4()));
     write_test_bundle(&dir, "bundled.l8b.tar.gz", "bundle-app").await;
@@ -514,7 +505,7 @@ async fn import_from_folder_creates_project_with_new_id() {
 async fn import_skips_claimed_custom_domain_and_aliases() {
     let _guard = IMPORTS_DIR_LOCK.lock().unwrap();
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
 
     let dir = std::env::temp_dir().join(format!("l8b-imports-claims-{}", uuid::Uuid::new_v4()));
     write_test_bundle(&dir, "claimed.l8b.tar.gz", "claim-app").await;
@@ -574,7 +565,7 @@ async fn import_skips_claimed_custom_domain_and_aliases() {
 async fn import_rejects_bad_bundles_and_names() {
     let _guard = IMPORTS_DIR_LOCK.lock().unwrap();
     let (server, _db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
 
     let dir = std::env::temp_dir().join(format!("l8b-imports-bad-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

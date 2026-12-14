@@ -1,12 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use axum::http::StatusCode;
-
 use crate::AppState;
 use crate::status;
 
 use crate::routes::manage::helpers::read_local_project_env;
 use litebin_common::agent_api::{BatchRunRequest, ServiceResources};
+use litebin_common::error::ApiError;
 
 pub(in crate::routes::manage) fn proxy_needed_after_stop(
     requesters: &HashSet<String>,
@@ -22,14 +21,14 @@ pub(in crate::routes::manage) fn proxy_needed_after_stop(
 pub(in crate::routes::manage) async fn approved_docker_observe_requesters(
     state: &AppState,
     project: &crate::db::models::Project,
-) -> Result<HashSet<String>, (StatusCode, String)> {
+) -> Result<HashSet<String>, ApiError> {
     let approved = crate::capabilities::has_capability(
         &state.db,
         &project.id,
         litebin_common::capabilities::ProjectCapability::DockerObserve,
     )
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("capability lookup failed: {e}")))?;
+    .map_err(|e| ApiError::internal(format!("capability lookup failed: {e}")))?;
     if !approved {
         return Ok(HashSet::new());
     }
@@ -37,9 +36,9 @@ pub(in crate::routes::manage) async fn approved_docker_observe_requesters(
     let extra_env = read_local_project_env(&project.id);
     let plan = if let Some(yaml) = litebin_common::docker::DockerManager::read_compose(&project.id) {
         let compose = compose_bollard::ComposeParser::parse_with_interpolation(&yaml, &extra_env, false)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid stored compose.yaml: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("invalid stored compose.yaml: {e}")))?;
         litebin_common::compose_run::ComposeRunPlan::from_compose(&compose, &project.id, &extra_env, None)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("stored compose plan error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("stored compose plan error: {e}")))?
     } else {
         litebin_common::compose_run::ComposeRunPlan::single_service(
             litebin_common::types::RunServiceConfig::from_project(project, extra_env),

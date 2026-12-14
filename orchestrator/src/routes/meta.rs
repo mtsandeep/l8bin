@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::auth::guard::TokenContext;
+use litebin_common::error::ApiError;
 use litebin_common::types::TokenScope;
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -92,25 +93,26 @@ pub async fn get_meta(State(state): State<AppState>) -> Json<MetaResponse> {
 pub async fn whoami(
     auth_session: AuthSession<PasswordBackend>,
     token: Option<Extension<TokenContext>>,
-) -> Json<WhoamiResponse> {
-    if let Some(user) = auth_session.user {
-        return Json(WhoamiResponse {
+) -> Result<Json<WhoamiResponse>, ApiError> {
+    if let Some(user) = auth_session.user().await {
+        return Ok(Json(WhoamiResponse {
             kind: "session".to_string(),
             username: Some(user.username),
             token_id: None,
             name: None,
             scope: None,
             project_id: None,
-        });
+        }));
     }
-    let TokenContext { token_id, token_name, scope, project_id, .. } =
-        token.expect("authenticated requests carry a session or a token context").0;
-    Json(WhoamiResponse {
+    let Some(Extension(TokenContext { token_id, token_name, scope, project_id, .. })) = token else {
+        return Err(ApiError::unauthorized("authentication required"));
+    };
+    Ok(Json(WhoamiResponse {
         kind: "token".to_string(),
         username: None,
         token_id: Some(token_id),
         name: token_name,
         scope: Some(scope),
         project_id,
-    })
+    }))
 }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -12,6 +12,8 @@ use crate::backup::{
 };
 
 use super::global_settings::{get_setting, upsert_setting};
+use litebin_common::error::ApiError;
+use litebin_common::sync;
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct BackupS3Status {
@@ -115,7 +117,7 @@ pub struct BackupActionResponse {
     pub restarting: bool,
 }
 
-async fn load_s3(state: &AppState) -> Result<backup::S3Config, (StatusCode, String)> {
+async fn load_s3(state: &AppState) -> Result<backup::S3Config, ApiError> {
     Ok(backup::S3Config {
         endpoint: get_setting(&state.db, SETTING_S3_ENDPOINT).await?.unwrap_or_default(),
         bucket: get_setting(&state.db, SETTING_S3_BUCKET).await?.unwrap_or_default(),
@@ -125,13 +127,13 @@ async fn load_s3(state: &AppState) -> Result<backup::S3Config, (StatusCode, Stri
     })
 }
 
-async fn load_points(state: &AppState) -> Result<Vec<BackupPoint>, (StatusCode, String)> {
+async fn load_points(state: &AppState) -> Result<Vec<BackupPoint>, ApiError> {
     let rows = sqlx::query_as::<_, (i64, String, String)>(
         "SELECT id, name, timestamp FROM backup_points ORDER BY timestamp DESC, id DESC",
     )
     .fetch_all(&state.db)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let data_dir = backup::resolve_data_dir(&state.config.database_url);
     Ok(rows
         .into_iter()
@@ -143,7 +145,7 @@ async fn load_points(state: &AppState) -> Result<Vec<BackupPoint>, (StatusCode, 
         .collect())
 }
 
-async fn load_status(state: &AppState) -> Result<BackupStatus, (StatusCode, String)> {
+async fn load_status(state: &AppState) -> Result<BackupStatus, ApiError> {
     let enabled = get_setting(&state.db, SETTING_BACKUP_ENABLED).await?.as_deref() == Some("1");
     let s3 = load_s3(state).await?;
 
@@ -181,7 +183,7 @@ async fn load_status(state: &AppState) -> Result<BackupStatus, (StatusCode, Stri
     } else {
         Vec::new()
     };
-    let destination_health = state.destination_health.read().expect("destination health lock").clone();
+    let destination_health = sync::read(&state.destination_health).clone();
     let revertible_to = data_dir.as_deref().and_then(|dir| {
         std::fs::metadata(dir.join("litebin.db.pre-restore"))
             .ok()
@@ -213,28 +215,24 @@ async fn load_status(state: &AppState) -> Result<BackupStatus, (StatusCode, Stri
 
 /// Write litestream.yml from current settings and (re)start the sidecar so it
 /// picks the new config up. Best-effort restart — a fresh create also re-reads.
-async fn sync_sidecar_config(state: &AppState) -> Result<(), (StatusCode, String)> {
+async fn sync_sidecar_config(state: &AppState) -> Result<(), ApiError> {
     let data_dir = backup::resolve_data_dir(&state.config.database_url)
-        .ok_or((StatusCode::CONFLICT, "backup unavailable: in-memory database".into()))?;
+        .ok_or(ApiError::conflict("backup unavailable: in-memory database"))?;
     let s3 = load_s3(state).await?;
     backup::write_litestream_yml(&data_dir, &s3)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("write litestream.yml: {e}")))?;
-    if let Some(id) = state.docker.find_container_by_name(SIDECAR_CONTAINER_NAME).await.map_err(internal)? {
-        state.docker.restart_container(&id).await.map_err(internal)?;
+        .map_err(|e| ApiError::internal(format!("write litestream.yml: {e}")))?;
+    if let Some(id) = state.docker.find_container_by_name(SIDECAR_CONTAINER_NAME).await? {
+        state.docker.restart_container(&id).await?;
     }
     Ok(())
 }
 
-fn internal(e: anyhow::Error) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
 /// Checkpoint the live WAL so the db file moved aside at swap time is self-contained.
-async fn checkpoint_live_db(state: &AppState) -> Result<(), (StatusCode, String)> {
+async fn checkpoint_live_db(state: &AppState) -> Result<(), ApiError> {
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&state.db)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("checkpoint: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("checkpoint: {e}")))?;
     Ok(())
 }
 
@@ -246,7 +244,7 @@ async fn checkpoint_live_db(state: &AppState) -> Result<(), (StatusCode, String)
     tag = "backup",
     security(("session_auth" = []))
 )]
-pub async fn backup_status(State(state): State<AppState>) -> Result<Json<BackupStatus>, (StatusCode, String)> {
+pub async fn backup_status(State(state): State<AppState>) -> Result<Json<BackupStatus>, ApiError> {
     Ok(Json(load_status(&state).await?))
 }
 
@@ -261,22 +259,17 @@ pub async fn backup_status(State(state): State<AppState>) -> Result<Json<BackupS
     tag = "backup",
     security(("session_auth" = []))
 )]
-pub async fn backup_enable(State(state): State<AppState>) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+pub async fn backup_enable(State(state): State<AppState>) -> Result<Json<BackupActionResponse>, ApiError> {
     let data_dir = backup::resolve_data_dir(&state.config.database_url)
-        .ok_or((StatusCode::CONFLICT, "backup unavailable: in-memory database".into()))?;
-    let bind = state.docker.detect_mount_bind_source(&data_dir.to_string_lossy()).await.ok_or((
-        StatusCode::CONFLICT,
-        "backup unavailable: no shared data mount detected (is the orchestrator running in a container?)".into(),
+        .ok_or(ApiError::conflict("backup unavailable: in-memory database"))?;
+    let bind = state.docker.detect_mount_bind_source(&data_dir.to_string_lossy()).await.ok_or(ApiError::conflict(
+        "backup unavailable: no shared data mount detected (is the orchestrator running in a container?)",
     ))?;
 
     let s3 = load_s3(&state).await?;
     backup::write_litestream_yml(&data_dir, &s3)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("write litestream.yml: {e}")))?;
-    state
-        .docker
-        .ensure_sidecar_container(&backup::sidecar_spec(state.docker.network(), &bind))
-        .await
-        .map_err(internal)?;
+        .map_err(|e| ApiError::internal(format!("write litestream.yml: {e}")))?;
+    state.docker.ensure_sidecar_container(&backup::sidecar_spec(state.docker.network(), &bind)).await?;
     upsert_setting(&state.db, SETTING_BACKUP_ENABLED, "1").await?;
 
     Ok(Json(BackupActionResponse { status: load_status(&state).await?, restarting: false }))
@@ -290,8 +283,8 @@ pub async fn backup_enable(State(state): State<AppState>) -> Result<Json<BackupA
     tag = "backup",
     security(("session_auth" = []))
 )]
-pub async fn backup_disable(State(state): State<AppState>) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
-    state.docker.remove_sidecar_container(SIDECAR_CONTAINER_NAME).await.map_err(internal)?;
+pub async fn backup_disable(State(state): State<AppState>) -> Result<Json<BackupActionResponse>, ApiError> {
+    state.docker.remove_sidecar_container(SIDECAR_CONTAINER_NAME).await?;
     upsert_setting(&state.db, SETTING_BACKUP_ENABLED, "0").await?;
     Ok(Json(BackupActionResponse { status: load_status(&state).await?, restarting: false }))
 }
@@ -312,26 +305,26 @@ pub async fn backup_disable(State(state): State<AppState>) -> Result<Json<Backup
 pub async fn backup_add_s3(
     State(state): State<AppState>,
     Json(payload): Json<BackupS3Request>,
-) -> Result<Json<BackupS3Response>, (StatusCode, String)> {
+) -> Result<Json<BackupS3Response>, ApiError> {
     let endpoint = payload.endpoint.trim().to_string();
     let bucket = payload.bucket.trim().to_string();
     if endpoint.is_empty() || bucket.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "endpoint and bucket are required".into()));
+        return Err(ApiError::bad_request("endpoint and bucket are required"));
     }
     if payload.access_key_id.trim().is_empty() || payload.secret_access_key.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "access_key_id and secret_access_key are required".into()));
+        return Err(ApiError::bad_request("access_key_id and secret_access_key are required"));
     }
     if get_setting(&state.db, SETTING_BACKUP_ENABLED).await?.as_deref() != Some("1") {
-        return Err((StatusCode::CONFLICT, "enable backup before configuring S3".into()));
+        return Err(ApiError::conflict("enable backup before configuring S3"));
     }
     let prefix = payload.prefix.unwrap_or_else(|| "litebin/".into()).trim().trim_matches('/').to_string();
 
     // Validate the destination before saving anything: probe via the running sidecar.
     let data_dir = backup::resolve_data_dir(&state.config.database_url)
-        .ok_or((StatusCode::CONFLICT, "backup unavailable: in-memory database".into()))?;
+        .ok_or(ApiError::conflict("backup unavailable: in-memory database"))?;
     match state.docker.find_container_by_name(SIDECAR_CONTAINER_NAME).await {
         Ok(Some(id)) if state.docker.is_container_running(&id).await.unwrap_or(false) => {}
-        _ => return Err((StatusCode::CONFLICT, "backup sidecar is not running".into())),
+        _ => return Err(ApiError::conflict("backup sidecar is not running")),
     }
     let candidate = backup::S3Config {
         endpoint: endpoint.clone(),
@@ -345,9 +338,9 @@ pub async fn backup_add_s3(
         Ok(backup::DestinationProbe::Empty) => false,
         Ok(backup::DestinationProbe::Failed(detail)) => {
             tracing::warn!(detail = %detail, "backup: destination probe failed");
-            return Err((StatusCode::BAD_REQUEST, format!("destination check failed: {detail}")));
+            return Err(ApiError::bad_request(format!("destination check failed: {detail}")));
         }
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("destination probe: {e}"))),
+        Err(e) => return Err(ApiError::internal(format!("destination probe: {e}"))),
     };
     // A credential-only update on the same destination resumes the existing store —
     // the files found there are its own, no "alongside" decision needed.
@@ -370,7 +363,7 @@ pub async fn backup_add_s3(
 
     sync_sidecar_config(&state).await?;
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    *state.destination_health.write().expect("destination health lock") =
+    *sync::write(&state.destination_health) =
         Some(backup::DestinationHealth { ok: true, checked_at, failing_since: None, detail: None });
     Ok(Json(BackupS3Response { status: load_status(&state).await?, existing_files: existing }))
 }
@@ -383,9 +376,7 @@ pub async fn backup_add_s3(
     tag = "backup",
     security(("session_auth" = []))
 )]
-pub async fn backup_remove_s3(
-    State(state): State<AppState>,
-) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+pub async fn backup_remove_s3(State(state): State<AppState>) -> Result<Json<BackupActionResponse>, ApiError> {
     for key in [
         SETTING_S3_ENDPOINT,
         SETTING_S3_BUCKET,
@@ -416,14 +407,14 @@ pub async fn backup_remove_s3(
 pub async fn backup_create_point(
     State(state): State<AppState>,
     Json(payload): Json<BackupPointRequest>,
-) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+) -> Result<Json<BackupActionResponse>, ApiError> {
     let name = payload.name.trim().to_string();
     if name.is_empty() || name.len() > 64 {
-        return Err((StatusCode::BAD_REQUEST, "name must be 1-64 characters".into()));
+        return Err(ApiError::bad_request("name must be 1-64 characters"));
     }
     let data_dir = backup::resolve_data_dir(&state.config.database_url)
-        .ok_or((StatusCode::CONFLICT, "backup unavailable: in-memory database".into()))?;
-    backup::take_named_point(&state.db, &data_dir, &name).await.map_err(internal)?;
+        .ok_or(ApiError::conflict("backup unavailable: in-memory database"))?;
+    backup::take_named_point(&state.db, &data_dir, &name).await?;
     Ok(Json(BackupActionResponse { status: load_status(&state).await?, restarting: false }))
 }
 
@@ -441,14 +432,14 @@ pub async fn backup_create_point(
 pub async fn backup_delete_point(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
-) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+) -> Result<Json<BackupActionResponse>, ApiError> {
     let result = sqlx::query("DELETE FROM backup_points WHERE id = ?")
         .bind(id)
         .execute(&state.db)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if result.rows_affected() == 0 {
-        return Err((StatusCode::NOT_FOUND, "backup point not found".into()));
+        return Err(ApiError::not_found("backup point not found"));
     }
     if let Some(dir) = backup::resolve_data_dir(&state.config.database_url) {
         let _ = std::fs::remove_file(backup::point_file(&dir, id));
@@ -472,14 +463,14 @@ pub async fn backup_delete_point(
 pub async fn backup_restore(
     State(state): State<AppState>,
     Json(payload): Json<BackupRestoreRequest>,
-) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+) -> Result<Json<BackupActionResponse>, ApiError> {
     let sidecar = match state.docker.find_container_by_name(SIDECAR_CONTAINER_NAME).await {
         Ok(Some(id)) => id,
-        Ok(None) => return Err((StatusCode::CONFLICT, "backup sidecar is not installed".into())),
-        Err(e) => return Err((StatusCode::CONFLICT, format!("backup sidecar lookup failed: {e}"))),
+        Ok(None) => return Err(ApiError::conflict("backup sidecar is not installed")),
+        Err(e) => return Err(ApiError::conflict(format!("backup sidecar lookup failed: {e}"))),
     };
     if !state.docker.is_container_running(&sidecar).await.unwrap_or(false) {
-        return Err((StatusCode::CONFLICT, "backup sidecar is not running".into()));
+        return Err(ApiError::conflict("backup sidecar is not running"));
     }
 
     let mut cmd = vec![
@@ -498,14 +489,14 @@ pub async fn backup_restore(
     // litestream ≥0.5 requires a positional DB_PATH (config alone is not enough)
     cmd.push(backup::SIDECAR_DB_PATH);
 
-    let exec = tokio::time::timeout(Duration::from_secs(300), state.docker.exec_container(&sidecar, &cmd))
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "litestream restore timed out".into()))?
-        .map_err(internal)?;
+    let exec = match tokio::time::timeout(Duration::from_secs(300), state.docker.exec_container(&sidecar, &cmd)).await {
+        Ok(exec) => exec?,
+        Err(_) => return Err(ApiError::gateway_timeout("litestream restore timed out")),
+    };
 
     if exec.exit_code != 0 {
         tracing::error!(exit_code = exec.exit_code, output = %exec.output, "litestream restore failed");
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("litestream restore failed: {}", exec.output)));
+        return Err(ApiError::internal(format!("litestream restore failed: {}", exec.output)));
     }
 
     checkpoint_live_db(&state).await?;
@@ -524,23 +515,21 @@ pub async fn backup_restore(
     tag = "backup",
     security(("session_auth" = []))
 )]
-pub async fn backup_revert_restore(
-    State(state): State<AppState>,
-) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+pub async fn backup_revert_restore(State(state): State<AppState>) -> Result<Json<BackupActionResponse>, ApiError> {
     let data_dir = backup::resolve_data_dir(&state.config.database_url)
-        .ok_or((StatusCode::CONFLICT, "backup unavailable: in-memory database".into()))?;
+        .ok_or(ApiError::conflict("backup unavailable: in-memory database"))?;
     let pre = data_dir.join("litebin.db.pre-restore");
     if !pre.is_file() {
-        return Err((StatusCode::NOT_FOUND, "no restore to undo (litebin.db.pre-restore not found)".into()));
+        return Err(ApiError::not_found("no restore to undo (litebin.db.pre-restore not found)"));
     }
 
     checkpoint_live_db(&state).await?;
     std::fs::copy(&pre, data_dir.join("litebin.db.restored"))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("copy pre-restore: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("copy pre-restore: {e}")))?;
     let pre_wal = data_dir.join("litebin.db.pre-restore-wal");
     if pre_wal.is_file() {
         std::fs::copy(&pre_wal, data_dir.join("litebin.db.restored-wal"))
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("copy pre-restore WAL: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("copy pre-restore WAL: {e}")))?;
     }
     tracing::info!("revert staged — restarting orchestrator to undo the last restore");
     stage_restart();
@@ -573,21 +562,21 @@ fn stage_restart() {
 pub async fn backup_restore_local(
     State(state): State<AppState>,
     Json(payload): Json<BackupRestoreLocalRequest>,
-) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+) -> Result<Json<BackupActionResponse>, ApiError> {
     let date = payload.date.trim();
     let valid = date.len() == 10
         && date.as_bytes()[4] == b'-'
         && date.as_bytes()[7] == b'-'
         && date.bytes().enumerate().all(|(i, b)| b.is_ascii_digit() || (i == 4 || i == 7) && b == b'-');
     if !valid {
-        return Err((StatusCode::BAD_REQUEST, "date must be YYYY-MM-DD".into()));
+        return Err(ApiError::bad_request("date must be YYYY-MM-DD"));
     }
 
     let data_dir = backup::resolve_data_dir(&state.config.database_url)
-        .ok_or((StatusCode::CONFLICT, "backup unavailable: in-memory database".into()))?;
+        .ok_or(ApiError::conflict("backup unavailable: in-memory database"))?;
     let src = data_dir.join("backups").join("daily").join(format!("litebin-{date}.db"));
     if !src.is_file() {
-        return Err((StatusCode::NOT_FOUND, format!("no local daily snapshot for {date}")));
+        return Err(ApiError::not_found(format!("no local daily snapshot for {date}")));
     }
     stage_file_restore(&state, &src).await
 }
@@ -607,21 +596,21 @@ pub async fn backup_restore_local(
 pub async fn backup_restore_point(
     State(state): State<AppState>,
     Json(payload): Json<BackupRestorePointRequest>,
-) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+) -> Result<Json<BackupActionResponse>, ApiError> {
     let name: Option<String> = sqlx::query_scalar("SELECT name FROM backup_points WHERE id = ?")
         .bind(payload.point_id)
         .fetch_optional(&state.db)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     let Some(name) = name else {
-        return Err((StatusCode::NOT_FOUND, "backup point not found".into()));
+        return Err(ApiError::not_found("backup point not found"));
     };
 
     let data_dir = backup::resolve_data_dir(&state.config.database_url)
-        .ok_or((StatusCode::CONFLICT, "backup unavailable: in-memory database".into()))?;
+        .ok_or(ApiError::conflict("backup unavailable: in-memory database"))?;
     let src = backup::point_file(&data_dir, payload.point_id);
     if !src.is_file() {
-        return Err((StatusCode::NOT_FOUND, format!("snapshot file for point \"{name}\" is missing")));
+        return Err(ApiError::not_found(format!("snapshot file for point \"{name}\" is missing")));
     }
     stage_file_restore(&state, &src).await
 }
@@ -629,15 +618,12 @@ pub async fn backup_restore_point(
 /// Copy a snapshot file next to the live DB as the pending restore; the swap
 /// happens at boot. Exits after the response flushes — the restart policy
 /// brings us back.
-async fn stage_file_restore(
-    state: &AppState,
-    src: &std::path::Path,
-) -> Result<Json<BackupActionResponse>, (StatusCode, String)> {
+async fn stage_file_restore(state: &AppState, src: &std::path::Path) -> Result<Json<BackupActionResponse>, ApiError> {
     checkpoint_live_db(state).await?;
     let data_dir = backup::resolve_data_dir(&state.config.database_url)
-        .ok_or((StatusCode::CONFLICT, "backup unavailable: in-memory database".into()))?;
+        .ok_or(ApiError::conflict("backup unavailable: in-memory database"))?;
     let dest = data_dir.join("litebin.db.restored");
-    std::fs::copy(src, &dest).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("copy snapshot: {e}")))?;
+    std::fs::copy(src, &dest).map_err(|e| ApiError::internal(format!("copy snapshot: {e}")))?;
 
     stage_restart();
     Ok(Json(BackupActionResponse { status: load_status(state).await?, restarting: true }))

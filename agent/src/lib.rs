@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod config;
 pub mod routes;
 
@@ -6,26 +8,14 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use dashmap::DashMap;
 use litebin_common::caddy::CaddyClient;
 use litebin_common::docker::DockerManager;
+use litebin_common::error::panic_response;
 use litebin_common::upload::UploadStore;
 use tower_http::catch_panic::CatchPanicLayer;
-
-/// Panic responder: log the cause, return a generic 500 (never leak internals).
-fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
-    let detail = err
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| err.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic payload");
-    tracing::error!(panic = %detail, "handler panicked");
-    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(serde_json::json!({ "error": "internal server error" })))
-        .into_response()
-}
 
 pub use config::{AgentRegistration, Config};
 pub use litebin_common::wake_wait::WakeGuard;
@@ -181,6 +171,7 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/update/status", get(routes::update::update_status))
         .fallback(routes::waker::wake)
         .layer(CatchPanicLayer::custom(panic_response))
+        .layer(axum::middleware::from_fn(litebin_common::error::label_request))
         .with_state(state)
 }
 
@@ -194,5 +185,6 @@ pub fn build_upload_router(state: AgentState) -> Router {
         .route(&agent_commit_route(), post(routes::upload::commit_upload))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_UPLOAD_BODY))
         .layer(CatchPanicLayer::custom(panic_response))
+        .layer(axum::middleware::from_fn(litebin_common::error::label_request))
         .with_state(state)
 }

@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
 };
 use serde::Serialize;
 
+use litebin_common::error::ApiError;
 use litebin_common::types::{DeployType, find_compose_file};
 
 use crate::AppState;
@@ -51,36 +51,31 @@ pub struct ComposeViewResponse {
 pub async fn get_project_compose(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<ComposeViewResponse>, (StatusCode, String)> {
+) -> Result<Json<ComposeViewResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{project_id}' not found")))?;
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
 
     if project.deploy_type != Some(DeployType::Compose) {
-        return Err((StatusCode::BAD_REQUEST, format!("project '{}' is not a compose project", project.id)));
+        return Err(ApiError::bad_request(format!("project '{}' is not a compose project", project.id)));
     }
 
     let dir = PathBuf::from("projects").join(&project.id);
     let Some(filename) = find_compose_file(&dir) else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!(
-                "compose file is not available on the master for project '{}' — redeploy to restore it",
-                project.id
-            ),
-        ));
+        return Err(ApiError::not_found(format!(
+            "compose file is not available on the master for project '{}' — redeploy to restore it",
+            project.id
+        )));
     };
 
     let content = std::fs::read_to_string(dir.join(filename))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to read {filename}: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("failed to read {filename}: {e}")))?;
     if content.len() > MAX_COMPOSE_BYTES {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("compose file is larger than {MAX_COMPOSE_BYTES} bytes and cannot be displayed"),
-        ));
+        return Err(ApiError::payload_too_large(format!(
+            "compose file is larger than {MAX_COMPOSE_BYTES} bytes and cannot be displayed"
+        )));
     }
 
     let (content, redacted) = redact_compose(&content);

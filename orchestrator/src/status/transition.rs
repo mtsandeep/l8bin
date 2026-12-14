@@ -36,7 +36,7 @@ pub async fn transition(
     let now = chrono::Utc::now().timestamp();
     let mut tx = db.begin().await?;
 
-    // 1. Update projects table using QueryBuilder for dynamic fields
+    // Update projects table using QueryBuilder for dynamic fields
     let mut qb = sqlx::QueryBuilder::new("UPDATE projects SET ");
     qb.push("status = ").push_bind(new_status.clone());
     qb.push(", updated_at = ").push_bind(now);
@@ -67,7 +67,7 @@ pub async fn transition(
 
     qb.build().execute(&mut *tx).await?;
 
-    // 2. Update project_services table
+    // Update project_services table
     match &new_status {
         ProjectStatus::Deploying | ProjectStatus::Importing | ProjectStatus::Starting | ProjectStatus::Running => {
             if let Some(services) = service_filter {

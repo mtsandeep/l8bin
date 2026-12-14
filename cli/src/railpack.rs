@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 
 use crate::config::MAX_RETRIES;
+use crate::fs::find_file;
 
 /// Return the path to the Railpack binary and its version tag,
 /// downloading it if not cached. (Linux / macOS native only — Windows uses Docker.)
@@ -133,21 +134,4 @@ async fn download_railpack(bin_path: &Path, ci_mode: bool) -> Result<String> {
     let _ = std::fs::remove_dir_all(&extract_dir);
 
     Ok(version.to_string())
-}
-
-fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.file_name().map(|n| n == name).unwrap_or(false) {
-                return Some(path);
-            }
-            if path.is_dir()
-                && let Some(found) = find_file(&path, name)
-            {
-                return Some(found);
-            }
-        }
-    }
-    None
 }

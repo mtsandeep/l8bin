@@ -9,7 +9,6 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -18,6 +17,7 @@ use crate::AppState;
 use crate::nodes;
 use crate::status::{self, ProjectUpdateFields};
 use litebin_common::docker::TransferKind;
+use litebin_common::error::ApiError;
 use litebin_common::types::{Node, Project, ProjectStatus};
 
 use super::shared::uses_compose_lifecycle;
@@ -50,71 +50,51 @@ pub async fn migrate_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(payload): Json<MigrateRequest>,
-) -> impl IntoResponse {
-    let project = match sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(p)) => p,
-        Ok(None) => return err(StatusCode::NOT_FOUND, format!("project '{project_id}' not found")),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")),
-    };
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
 
     let source_node = project.node_id.clone().unwrap_or_else(|| "local".to_string());
     if payload.target_node_id == source_node {
-        return err(StatusCode::BAD_REQUEST, format!("project is already on node '{source_node}'"));
+        return Err(ApiError::bad_request(format!("project is already on node '{source_node}'")));
     }
     if matches!(
         project.status,
         ProjectStatus::Deploying | ProjectStatus::Migrating | ProjectStatus::Exporting | ProjectStatus::Stopping
     ) {
-        return err(StatusCode::CONFLICT, format!("project is {} — wait for it to settle", project.status));
+        return Err(ApiError::conflict(format!("project is {} — wait for it to settle", project.status)));
     }
 
     let target_node: Node = match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
         .bind(&payload.target_node_id)
         .fetch_optional(&state.db)
-        .await
+        .await?
     {
-        Ok(Some(n)) if n.status == litebin_common::types::NodeStatus::Online => n,
-        Ok(Some(n)) => {
-            return err(StatusCode::BAD_REQUEST, format!("target node '{}' is not online", n.id));
-        }
-        Ok(None) => return err(StatusCode::NOT_FOUND, format!("target node '{}' not found", payload.target_node_id)),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")),
+        Some(n) if n.status == litebin_common::types::NodeStatus::Online => n,
+        Some(n) => return Err(ApiError::bad_request(format!("target node '{}' is not online", n.id))),
+        None => return Err(ApiError::not_found(format!("target node '{}' not found", payload.target_node_id))),
     };
 
-    let source_node: Node = match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
+    let source_node: Node = sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
         .bind(&source_node)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(n)) => n,
-        Ok(None) => {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("source node '{source_node}' missing from DB"));
-        }
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")),
-    };
+        .await?
+        .ok_or_else(|| ApiError::internal(format!("source node '{source_node}' missing from DB")))?;
 
     let image_refs = project_image_refs(&project, &state.db).await;
     let uploaded: Vec<&str> = image_refs.iter().map(String::as_str).filter(|r| r.starts_with("sha256:")).collect();
     let archs_differ = arch_mismatch(&source_node, &target_node);
     if archs_differ && !uploaded.is_empty() {
-        return err(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "source and target architectures differ and the project has uploaded (sha256:) images — \
-             redeploy from source on the target node instead of migrating"
-                .to_string(),
-        );
+             redeploy from source on the target node instead of migrating",
+        ));
     }
 
-    if let Err(e) =
-        status::transition(&state.db, &project_id, ProjectStatus::Migrating, &ProjectUpdateFields::default(), None)
-            .await
-    {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}"));
-    }
+    status::transition(&state.db, &project_id, ProjectStatus::Migrating, &ProjectUpdateFields::default(), None).await?;
 
     let state = state.clone();
     let project_id_bg = project_id.clone();
@@ -155,7 +135,7 @@ pub async fn migrate_project(
         }
     });
 
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "project_id": project_id,
@@ -163,12 +143,7 @@ pub async fn migrate_project(
             "warnings": warnings,
             "status": "migrating",
         })),
-    )
-        .into_response()
-}
-
-fn err(status: StatusCode, message: String) -> axum::response::Response {
-    (status, Json(json!({"error": message}))).into_response()
+    ))
 }
 
 fn arch_mismatch(source: &Node, target: &Node) -> bool {
@@ -204,13 +179,13 @@ async fn run_migration(
         .fetch_one(&state.db)
         .await?;
 
-    // 1. Stop on the source.
+    // Stop on the source.
     stop_on_source(state, project_id, source_id).await?;
 
-    // 2. Transfer everything under projects/{id} (compose.yaml, .env, metadata).
+    // Transfer everything under projects/{id} (compose.yaml, .env, metadata).
     transfer(state, source_id, target_id, &TransferKind::ProjectDir(project_id.to_string())).await?;
 
-    // 3. Transfer volumes.
+    // Transfer volumes.
     if migrate_volumes {
         for volume in super::volume_list(&state.db, &project).await {
             match transfer(state, source_id, target_id, &TransferKind::Volume(volume.clone())).await {
@@ -222,7 +197,7 @@ async fn run_migration(
         }
     }
 
-    // 4. Transfer uploaded images (registry refs pull fresh on the target).
+    // Transfer uploaded images (registry refs pull fresh on the target).
     let target_ref = if target_id == "local" {
         crate::copy_engine::NodeRef::Local
     } else {
@@ -239,8 +214,8 @@ async fn run_migration(
         }
     }
 
-    // 5. Remove source containers and networks. Volumes stay — both nodes
-    //    may share a Docker daemon.
+    // Remove source containers and networks. Volumes stay — both nodes
+    // may share a Docker daemon.
     if source_id == "local" {
         if let Err(e) = state.docker.cleanup_project_resources(project_id, &[]).await {
             tracing::warn!(project = %project_id, error = %e, "source cleanup incomplete");
@@ -263,7 +238,7 @@ async fn run_migration(
         }
     }
 
-    // 6. Switch the node and clear stale container state; start picks it up.
+    // Switch the node and clear stale container state; start picks it up.
     let now = chrono::Utc::now().timestamp();
     sqlx::query("UPDATE projects SET node_id = ?, container_id = NULL, mapped_port = NULL, status = 'stopped', updated_at = ? WHERE id = ?")
         .bind(target_id)
@@ -278,13 +253,13 @@ async fn run_migration(
     .execute(&state.db)
     .await?;
 
-    // 7. Start on the target.
+    // Start on the target.
     match start_project(axum::extract::State(state.clone()), axum::extract::Path(project_id.to_string())).await {
         Ok(_) => tracing::info!(project = %project_id, target = %target_id, "migration deployed on target"),
-        Err((code, message)) => anyhow::bail!("start on target failed ({code}): {message}"),
+        Err(e) => anyhow::bail!("start on target failed ({}): {}", e.status(), e.message()),
     }
 
-    // 8. Refresh agent metadata on both nodes and rebuild routes.
+    // Refresh agent metadata on both nodes and rebuild routes.
     for node_id in [source_id, target_id] {
         if node_id != "local" {
             crate::cloudflare_router::push_project_meta_to_agent(

@@ -2,30 +2,28 @@ use axum::{
     Json,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use litebin_common::agent_api::{BatchStatsRequest, ContainerStatsResponse};
-use litebin_common::docker::DockerErrorKind;
+use litebin_common::docker::{DiskUsage, DockerErrorKind};
+use litebin_common::error::ApiError;
 use litebin_common::types::ContainerStatus;
 
 use crate::AgentState;
 
-use super::types::{ErrorResponse, LogsQuery};
+use super::types::LogsQuery;
 
 // ── Container Inspection / Stats Handlers ────────────────────────────────────
 
 /// GET /containers/:id/status
-pub async fn container_status(State(state): State<AgentState>, Path(id): Path<String>) -> impl IntoResponse {
-    let inspect = match state.docker.inspect_container(&id).await {
-        Ok(info) => info,
-        Err(e) => {
-            let (status, message) = match DockerErrorKind::from_anyhow(&e) {
-                DockerErrorKind::NotFound => (StatusCode::NOT_FOUND, "container not found".to_string()),
-                _ => (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to inspect container: {e}")),
-            };
-            return (status, Json(ErrorResponse { error: message })).into_response();
-        }
-    };
+pub async fn container_status(
+    State(state): State<AgentState>,
+    Path(id): Path<String>,
+) -> Result<Json<ContainerStatus>, ApiError> {
+    let inspect = state.docker.inspect_container(&id).await.map_err(|e| match DockerErrorKind::from_anyhow(&e) {
+        DockerErrorKind::NotFound => ApiError::not_found("container not found"),
+        _ => ApiError::internal(format!("failed to inspect container: {e}")),
+    })?;
 
     let container_state = inspect
         .state
@@ -56,7 +54,7 @@ pub async fn container_status(State(state): State<AgentState>, Path(id): Path<St
         memory_limit: stats.memory_limit,
     };
 
-    (StatusCode::OK, Json(status)).into_response()
+    Ok(Json(status))
 }
 
 /// GET /containers/:id/logs?tail=100
@@ -64,24 +62,20 @@ pub async fn container_logs(
     State(state): State<AgentState>,
     Path(id): Path<String>,
     Query(query): Query<LogsQuery>,
-) -> impl IntoResponse {
+) -> Result<Response, ApiError> {
     let tail = query.tail.unwrap_or(100);
-
-    match state.docker.container_logs(&id, tail).await {
-        Ok(lines) => {
-            let body = lines.join("");
-            (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/plain")], body).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() })).into_response(),
-    }
+    let lines = state.docker.container_logs(&id, tail).await?;
+    let body = lines.join("");
+    Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "text/plain")], body).into_response())
 }
 
 /// GET /containers/:id/disk-usage
-pub async fn container_disk_usage(State(state): State<AgentState>, Path(id): Path<String>) -> impl IntoResponse {
-    match state.docker.disk_usage(&id).await {
-        Ok(usage) => (StatusCode::OK, Json(usage)).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { error: e.to_string() })).into_response(),
-    }
+pub async fn container_disk_usage(
+    State(state): State<AgentState>,
+    Path(id): Path<String>,
+) -> Result<Json<DiskUsage>, ApiError> {
+    let usage = state.docker.disk_usage(&id).await?;
+    Ok(Json(usage))
 }
 
 /// POST /containers/stats

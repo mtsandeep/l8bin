@@ -172,8 +172,11 @@ impl DockerManager {
         };
 
         // Fix volume permissions for non-root containers.
-        let image_user = self.inspect_image_user(&image).await;
-        self.chown_bind_mounts(config, filtered_binds.as_ref(), image_user.as_deref());
+        #[cfg(unix)]
+        {
+            let image_user = self.inspect_image_user(&image).await;
+            Self::chown_bind_mounts(config, filtered_binds.as_deref().unwrap_or(&[]), image_user.as_deref()).await;
+        }
 
         // Per-service resource limits (fall back to global defaults when not specified).
         // A value <= 0 means explicitly unlimited (no Docker resource cap).
@@ -185,6 +188,8 @@ impl DockerManager {
             None if default_mem <= 0 => None,
             None => Some(default_mem),
         };
+        // `as` saturates: cpu limits are small, the product fits an i64 with room to spare.
+        #[allow(clippy::cast_possible_truncation)]
         let nano_cpus: Option<i64> = match config.cpu_limit {
             Some(cpus) if cpus <= 0.0 => None,
             Some(cpus) => Some((cpus * 1_000_000_000.0) as i64),
@@ -490,12 +495,7 @@ impl DockerManager {
     /// Creates directories and chowns them to the container's user:group
     /// so that non-root processes can write to them.
     #[cfg(unix)]
-    fn chown_bind_mounts(
-        &self,
-        config: &RunServiceConfig,
-        filtered_binds: Option<&Vec<String>>,
-        image_user: Option<&str>,
-    ) {
+    async fn chown_bind_mounts(config: &RunServiceConfig, filtered_binds: &[String], image_user: Option<&str>) {
         // Resolve effective user: compose override > image default
         let effective_user = config
             .user
@@ -516,24 +516,34 @@ impl DockerManager {
         // - config.binds: single-service path and litebin-scoped volumes
         // - bollard_host_config.binds: compose-mapped volumes (e.g., ./data:/app/data)
         let mut all_binds: Vec<&str> = Vec::new();
-        if let Some(binds) = filtered_binds {
-            all_binds.extend(binds.iter().map(|s| s.as_str()));
-        }
+        all_binds.extend(filtered_binds.iter().map(String::as_str));
         if let Some(hc) = config.bollard_host_config.as_ref()
             && let Some(binds) = hc.binds.as_ref()
         {
-            all_binds.extend(binds.iter().map(|s| s.as_str()));
+            all_binds.extend(binds.iter().map(String::as_str));
+        }
+        let sources: Vec<String> = all_binds
+            .into_iter()
+            .filter_map(|bind| bind.split(':').next())
+            .filter(|s| s.starts_with("projects/") && !s.contains(".."))
+            .map(str::to_string)
+            .collect();
+        if sources.is_empty() {
+            return;
         }
 
+        // `chown -R` / `chmod -R` walk the folder in a subprocess: off the async runtime.
+        let user = user_str.to_string();
+        let _ = tokio::task::spawn_blocking(move || Self::chown_sources(&user, &sources)).await;
+    }
+
+    /// Create each bind source under `projects/` and hand it to the container's user.
+    #[cfg(unix)]
+    fn chown_sources(user_str: &str, sources: &[String]) {
         // Use container-local `projects/` path (not `host_projects_dir`, which is for the host Docker daemon).
         let project_base = std::path::Path::new("projects").canonicalize().ok();
 
-        for bind in &all_binds {
-            let source = match bind.split(':').next() {
-                Some(s) if s.starts_with("projects/") && !s.contains("..") => s,
-                _ => continue,
-            };
-
+        for source in sources {
             if let Err(e) = std::fs::create_dir_all(source) {
                 tracing::warn!(path = %source, error = %e, "failed to create bind mount directory for non-root container");
                 continue;
@@ -575,15 +585,6 @@ impl DockerManager {
                 }
             }
         }
-    }
-
-    #[cfg(not(unix))]
-    fn chown_bind_mounts(
-        &self,
-        _config: &RunServiceConfig,
-        _filtered_binds: Option<&Vec<String>>,
-        _image_user: Option<&str>,
-    ) {
     }
 }
 

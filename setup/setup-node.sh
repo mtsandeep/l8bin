@@ -15,7 +15,7 @@ CERTS_DEST="/etc/litebin/certs"
 
 echo "==> Setting up LiteBin Agent node: $NODE_NAME"
 
-# 1. Install Docker Engine if absent
+# Install Docker Engine if absent
 if ! command -v docker &>/dev/null; then
     echo "==> Installing Docker Engine..."
     curl -fsSL https://get.docker.com | sh
@@ -23,7 +23,7 @@ else
     echo "==> Docker already installed: $(docker --version)"
 fi
 
-# 2. Create litebin user and add to docker group
+# Create litebin user and add to docker group
 if ! id litebin &>/dev/null; then
     echo "==> Creating litebin user..."
     useradd -r -s /bin/false litebin
@@ -31,7 +31,7 @@ fi
 usermod -aG docker litebin
 echo "==> litebin user added to docker group"
 
-# 3. Configure UFW
+# Configure UFW
 if command -v ufw &>/dev/null; then
     echo "==> Configuring UFW..."
     ufw --force reset
@@ -46,7 +46,7 @@ else
     echo "WARNING: UFW not found, skipping firewall configuration"
 fi
 
-# 4. Copy certs
+# Copy certs
 echo "==> Copying certificates to $CERTS_DEST..."
 mkdir -p "$CERTS_DEST"
 cp "$CERTS_SRC/ca.pem" "$CERTS_DEST/ca.pem"
@@ -56,7 +56,7 @@ chmod 600 "$CERTS_DEST/agent-key.pem"
 chown -R litebin:litebin "$CERTS_DEST"
 echo "==> Certificates installed"
 
-# 5. Pull and run litebin-agent container
+# Pull and run litebin-agent container
 echo "==> Pulling litebin-agent image..."
 docker pull "$AGENT_IMAGE"
 

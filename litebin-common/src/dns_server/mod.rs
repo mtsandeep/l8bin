@@ -21,6 +21,8 @@ use hickory_proto::rr::{RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub use zone::ZoneSpec;
 
+use crate::sync;
+
 /// Shared zone state: swapped atomically by `/load`, read per query.
 pub type SharedZone = Arc<RwLock<ZoneSpec>>;
 
@@ -36,18 +38,20 @@ pub struct DnsServerConfig {
 }
 
 impl DnsServerConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> anyhow::Result<Self> {
         let dns_listen = std::env::var("DNS_LISTEN").unwrap_or_else(|_| "0.0.0.0:53".into());
         let http_listen = std::env::var("DNS_HTTP_LISTEN").unwrap_or_else(|_| "0.0.0.0:5380".into());
         let push_token = std::env::var("DNS_PUSH_TOKEN").ok().filter(|t| !t.is_empty());
         let zone_path = std::env::var("DNS_ZONE_PATH").unwrap_or_else(|_| "data/dns-zone.json".into());
-        Self {
-            dns_listen: dns_listen.parse().expect("DNS_LISTEN must be a socket addr"),
-            http_listen: http_listen.parse().expect("DNS_HTTP_LISTEN must be a socket addr"),
+        Ok(Self {
+            dns_listen: dns_listen.parse().map_err(|e| anyhow::anyhow!("DNS_LISTEN must be a socket addr: {e}"))?,
+            http_listen: http_listen
+                .parse()
+                .map_err(|e| anyhow::anyhow!("DNS_HTTP_LISTEN must be a socket addr: {e}"))?,
             push_token,
             upstreams: upstreams_from_env(),
             zone_path: zone_path.into(),
-        }
+        })
     }
 }
 
@@ -117,7 +121,7 @@ pub async fn run() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = DnsServerConfig::from_env();
+    let config = DnsServerConfig::from_env()?;
     let zone = ZoneSpec::load(&config.zone_path).unwrap_or_default();
     tracing::info!(
         zone_path = %config.zone_path.display(),
@@ -139,12 +143,12 @@ pub async fn run() -> anyhow::Result<()> {
 /// Re-persist the zone whenever `/load` swaps it (crash-safe best effort —
 /// the orchestrator re-pushes on boot regardless).
 async fn zone_persistence(shared: SharedZone, path: std::path::PathBuf) -> anyhow::Result<()> {
-    let mut last = shared.read().expect("zone lock").hash_hex();
+    let mut last = sync::read(&shared).hash_hex();
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let current = shared.read().expect("zone lock").hash_hex();
+        let current = sync::read(&shared).hash_hex();
         if current != last {
-            let snapshot = shared.read().expect("zone lock").clone();
+            let snapshot = sync::read(&shared).clone();
             match snapshot.save(&path) {
                 Ok(()) => {
                     tracing::info!(zone_sha256 = %current, "dns zone persisted");
@@ -224,7 +228,7 @@ impl QueryHandler {
     /// (unparseable query, or every upstream failed).
     async fn respond(&self, query_bytes: &[u8]) -> Option<Vec<u8>> {
         let query = Message::from_vec(query_bytes).ok()?;
-        if let Some(local) = answer_local(&query, &self.shared.read().expect("zone lock")) {
+        if let Some(local) = answer_local(&query, &sync::read(&self.shared)) {
             return local.to_vec().ok();
         }
         forward(query_bytes, &self.upstreams).await
@@ -232,7 +236,9 @@ impl QueryHandler {
 }
 
 fn framed_message(bytes: &[u8]) -> Vec<u8> {
-    let mut framed = (bytes.len() as u16).to_be_bytes().to_vec();
+    // A TCP DNS frame is u16-length-prefixed; valid messages fit, oversized ones were
+    // already unusable.
+    let mut framed = u16::try_from(bytes.len()).unwrap_or(u16::MAX).to_be_bytes().to_vec();
     framed.extend_from_slice(bytes);
     framed
 }

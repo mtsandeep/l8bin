@@ -4,7 +4,7 @@
 //! `agent_secret`; the orchestrator recomputes and verifies the signature.
 //! Message format: `"{timestamp}\n{node_id}"`, HMAC-SHA256, hex-encoded.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;

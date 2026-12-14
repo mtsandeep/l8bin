@@ -106,8 +106,8 @@ async fn stop_local_source(state: &AppState, project_id: &str) -> anyhow::Result
     }
 
     // Sync rows and status through the normal stop path; its stops are no-ops now.
-    if let Err((code, message)) = crate::routes::manage::multi_service::stop_services(state, project_id, None).await {
-        tracing::warn!(project = project_id, code = %code, error = %message, "source stop: service status sync incomplete");
+    if let Err(error) = crate::routes::manage::multi_service::stop_services(state, project_id, None).await {
+        tracing::warn!(project = project_id, status = %error.status(), error = %error, "source stop: service status sync incomplete");
     }
 
     // Confirm against the daemon: the rows can be stale.

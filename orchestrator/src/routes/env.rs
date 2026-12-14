@@ -6,12 +6,11 @@ use std::collections::{BTreeMap, HashMap};
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::StatusCode,
 };
 use axum_login::AuthSession;
 use serde::{Deserialize, Serialize};
 
-use litebin_common::agent_api::EnvWriteRequest;
+use litebin_common::{agent_api::EnvWriteRequest, error::ApiError};
 
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
@@ -147,29 +146,29 @@ fn masked_vars(raw: &str) -> Vec<EnvVarInfo> {
     parse_env(raw).into_iter().map(|(key, value)| EnvVarInfo { masked: mask_value(&value), key }).collect()
 }
 
-pub(crate) fn validate_env_map(env: &BTreeMap<String, String>) -> Result<(), (StatusCode, String)> {
+pub(crate) fn validate_env_map(env: &BTreeMap<String, String>) -> Result<(), ApiError> {
     for key in env.keys() {
         if !valid_key(key) {
-            return Err((StatusCode::BAD_REQUEST, format!("invalid key '{key}': must match [A-Za-z_][A-Za-z0-9_]*")));
+            return Err(ApiError::bad_request(format!("invalid key '{key}': must match [A-Za-z_][A-Za-z0-9_]*")));
         }
     }
     for value in env.values() {
         if !valid_value(value) {
-            return Err((StatusCode::BAD_REQUEST, "values must be single-line strings (no newlines)".into()));
+            return Err(ApiError::bad_request("values must be single-line strings (no newlines)"));
         }
     }
     Ok(())
 }
 
-fn validate(payload: &UpdateEnvRequest) -> Result<(), (StatusCode, String)> {
+fn validate(payload: &UpdateEnvRequest) -> Result<(), ApiError> {
     if payload.env.is_empty() && payload.delete.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "nothing to update: provide `env` and/or `delete`".into()));
+        return Err(ApiError::bad_request("nothing to update: provide `env` and/or `delete`"));
     }
     let map: BTreeMap<String, String> = payload.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     validate_env_map(&map)?;
     for key in &payload.delete {
         if !valid_key(key) {
-            return Err((StatusCode::BAD_REQUEST, format!("invalid delete key '{key}'")));
+            return Err(ApiError::bad_request(format!("invalid delete key '{key}'")));
         }
     }
     Ok(())
@@ -181,7 +180,7 @@ pub(crate) async fn apply_deploy_env(
     project_id: &str,
     node_id: &str,
     env: &BTreeMap<String, String>,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), ApiError> {
     if env.is_empty() {
         return Ok(());
     }
@@ -191,12 +190,12 @@ pub(crate) async fn apply_deploy_env(
     } else {
         let agent = nodes::client::AgentClient::resolve(state, node_id)
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
         agent.get_env_file(project_id).await.map(|r| r.content).unwrap_or_default()
     };
     let new_content = apply_env_update(&current_raw, env, &[], EnvUpdateMode::Merge);
     if new_content.len() > MAX_ENV_BYTES {
-        return Err((StatusCode::PAYLOAD_TOO_LARGE, format!("env file would exceed {MAX_ENV_BYTES} bytes")));
+        return Err(ApiError::payload_too_large(format!("env file would exceed {MAX_ENV_BYTES} bytes")));
     }
     write_env_content(state, project_id, node_id, &new_content).await
 }
@@ -206,12 +205,11 @@ async fn write_env_content(
     project_id: &str,
     node_id: &str,
     new_content: &str,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), ApiError> {
     if node_id == "local" {
         crate::routes::manage::helpers::ensure_project_dir_and_env(project_id);
         let env_path = std::path::PathBuf::from("projects").join(project_id).join(".env");
-        std::fs::write(&env_path, new_content)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to write .env: {e}")))?;
+        std::fs::write(&env_path, new_content).map_err(|e| ApiError::internal(format!("failed to write .env: {e}")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -220,28 +218,27 @@ async fn write_env_content(
     } else {
         let agent = nodes::client::AgentClient::resolve(state, node_id)
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
         agent
             .write_env_file(&EnvWriteRequest { project_id: project_id.to_string(), content: new_content.to_string() })
             .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("failed to write env on node: {e}")))?;
+            .map_err(|e| ApiError::bad_gateway(format!("failed to write env on node: {e}")))?;
     }
     Ok(())
 }
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
-async fn load_project(state: &AppState, project_id: &str) -> Result<Project, (StatusCode, String)> {
+async fn load_project(state: &AppState, project_id: &str) -> Result<Project, ApiError> {
     sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
         .bind(project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("project '{project_id}' not found")))
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))
 }
 
 /// Current `.env` content + pending flag (local FS or node agent).
-async fn read_env(state: &AppState, project: &Project) -> Result<(String, bool), (StatusCode, String)> {
+async fn read_env(state: &AppState, project: &Project) -> Result<(String, bool), ApiError> {
     let node_id = project.node_id.as_deref().unwrap_or("local");
     if node_id == "local" {
         Ok((read_local_env_raw(&project.id), crate::routes::manage::helpers::local_env_has_changed(&project.id)))
@@ -249,11 +246,11 @@ async fn read_env(state: &AppState, project: &Project) -> Result<(String, bool),
         ensure_node_reachable(state, node_id).await?;
         let agent = nodes::client::AgentClient::resolve(state, node_id)
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
         let resp = agent
             .get_env_file(&project.id)
             .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("failed to read env from node: {e}")))?;
+            .map_err(|e| ApiError::bad_gateway(format!("failed to read env from node: {e}")))?;
         Ok((resp.content, resp.has_pending_changes))
     }
 }
@@ -279,7 +276,7 @@ async fn read_env(state: &AppState, project: &Project) -> Result<(String, bool),
 pub async fn get_project_env(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<EnvResponse>, (StatusCode, String)> {
+) -> Result<Json<EnvResponse>, ApiError> {
     let project = load_project(&state, &project_id).await?;
     let (raw, pending_apply) = read_env(&state, &project).await?;
     Ok(Json(EnvResponse { project_id: project.id, vars: masked_vars(&raw), pending_apply }))
@@ -311,7 +308,7 @@ pub async fn update_project_env(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(payload): Json<UpdateEnvRequest>,
-) -> Result<Json<UpdateEnvResponse>, (StatusCode, String)> {
+) -> Result<Json<UpdateEnvResponse>, ApiError> {
     validate(&payload)?;
     let project = load_project(&state, &project_id).await?;
 
@@ -320,14 +317,14 @@ pub async fn update_project_env(
     let (current_raw, _) = read_env(&state, &project).await?;
     let new_content = apply_env_update(&current_raw, &sets, &payload.delete, payload.mode);
     if new_content.len() > MAX_ENV_BYTES {
-        return Err((StatusCode::PAYLOAD_TOO_LARGE, format!("env file would exceed {MAX_ENV_BYTES} bytes")));
+        return Err(ApiError::payload_too_large(format!("env file would exceed {MAX_ENV_BYTES} bytes")));
     }
 
     let node_id = project.node_id.as_deref().unwrap_or("local");
     write_env_content(&state, &project.id, node_id, &new_content).await?;
 
     // Audit: keys only, never values.
-    let actor = if let Some(u) = &auth_session.user {
+    let actor = if let Some(u) = auth_session.user().await.as_ref() {
         format!("session user '{}'", u.username)
     } else if let Some(Extension(ctx)) = &token {
         format!("deploy-token(user {}, scope {})", ctx.user_id, ctx.scope)

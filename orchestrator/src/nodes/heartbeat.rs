@@ -148,7 +148,7 @@ fn schedule_backoff(state: &AppState, node: &litebin_common::types::Node, next_c
         return;
     }
     let base = state.config.heartbeat_interval_secs;
-    let shift = (node.fail_count - 5).min(5) as u32;
+    let shift = u32::try_from((node.fail_count - 5).min(5)).unwrap_or(5);
     let secs = (base << shift).min(900);
     next_check.insert(node.id.clone(), Instant::now() + Duration::from_secs(secs));
 }

@@ -10,7 +10,6 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -20,6 +19,7 @@ use crate::copy_engine::{self, NodeRef, bundle, manifest};
 use crate::routes::exports::ExportJob;
 use crate::status::{self, ProjectUpdateFields};
 use litebin_common::docker::TransferKind;
+use litebin_common::error::ApiError;
 use litebin_common::types::{Project, ProjectStatus};
 
 use super::stop_start::start_project;
@@ -59,16 +59,12 @@ pub async fn export_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(payload): Json<ExportRequest>,
-) -> impl IntoResponse {
-    let project = match sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-    {
-        Ok(Some(p)) => p,
-        Ok(None) => return err(StatusCode::NOT_FOUND, format!("project '{project_id}' not found")),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")),
-    };
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
 
     if matches!(
         project.status,
@@ -78,7 +74,7 @@ pub async fn export_project(
             | ProjectStatus::Stopping
             | ProjectStatus::Importing
     ) {
-        return err(StatusCode::CONFLICT, format!("project is {} — wait for it to settle", project.status));
+        return Err(ApiError::conflict(format!("project is {} — wait for it to settle", project.status)));
     }
 
     let was_running = matches!(project.status, ProjectStatus::Running | ProjectStatus::Degraded);
@@ -123,7 +119,7 @@ pub async fn export_project(
             .await
     {
         state.export_jobs.remove(&job_id);
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}"));
+        return Err(e.into());
     }
 
     let state_bg = state.clone();
@@ -159,7 +155,7 @@ pub async fn export_project(
         }
     });
 
-    (
+    Ok((
         StatusCode::ACCEPTED,
         Json(json!({
             "job_id": job_id,
@@ -167,12 +163,7 @@ pub async fn export_project(
             "status": "exporting",
             "warnings": warnings,
         })),
-    )
-        .into_response()
-}
-
-fn err(status: StatusCode, message: String) -> axum::response::Response {
-    (status, Json(json!({ "error": message }))).into_response()
+    ))
 }
 
 async fn run_export(
@@ -197,11 +188,11 @@ async fn run_export(
     tokio::fs::create_dir_all(&tmp).await?;
     tokio::fs::create_dir_all(copy_engine::exports_dir()).await?;
 
-    // 1. Stop for a consistent snapshot; the hold lasts through step 3.
+    // Stop for a consistent snapshot; the hold lasts until the bundle is written.
     logs(state, project_id, "stopping for export snapshot");
     let source_hold = copy_engine::stop_on_source(state, project_id, &source).await?;
 
-    // 2. Manifest.
+    // Manifest.
     let export_source = manifest::ExportSource {
         master_version: env!("CARGO_PKG_VERSION").to_string(),
         node_id: source.node_id().to_string(),
@@ -211,7 +202,7 @@ async fn run_export(
         .await?;
     let manifest_json = serde_json::to_vec(&m)?;
 
-    // 3. Bundle: manifest + project dir + volumes + uploaded images.
+    // Bundle: manifest + project dir + volumes + uploaded images.
     let out = copy_engine::exports_dir().join(format!(
         "{}-{}.l8b.tar.gz",
         project.id,
@@ -283,12 +274,12 @@ async fn run_export(
         job.finished_at = Some(chrono::Utc::now().timestamp());
     }
 
-    // 4. Restart the source if it was running.
+    // Restart the source if it was running.
     if was_running || stopped_any {
         logs(state, project_id, "restarting source");
         let _ = start_project(axum::extract::State(state.clone()), axum::extract::Path(project_id.to_string()))
             .await
-            .map_err(|(code, message)| anyhow::anyhow!("restart after export failed ({code}): {message}"))?;
+            .map_err(|e| anyhow::anyhow!("restart after export failed ({}): {}", e.status(), e.message()))?;
     } else {
         status::transition(&state.db, project_id, ProjectStatus::Stopped, &ProjectUpdateFields::default(), None)
             .await?;

@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use axum::{Json, http::StatusCode, response::IntoResponse};
+use axum::Json;
 use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::AppState;
 use crate::nodes;
 use crate::status::{self, ProjectUpdateFields};
+use litebin_common::error::{ApiError, error_message};
 use litebin_common::types::{ProjectStatus, VolumeMount};
 
 use super::types::DeployRequest;
@@ -27,23 +28,17 @@ async fn resolve_deploy_settings(
     state: &AppState,
     payload: &DeployRequest,
     is_update: bool,
-) -> Result<DeploySettings, axum::response::Response> {
-    let granted_capabilities = match payload
+) -> Result<DeploySettings, ApiError> {
+    let granted_capabilities = payload
         .grant_capabilities
         .as_deref()
         .unwrap_or_default()
         .iter()
         .map(|id| {
             litebin_common::capabilities::ProjectCapability::parse(id)
-                .ok_or_else(|| format!("unknown capability '{id}'"))
+                .ok_or_else(|| ApiError::bad_request(format!("unknown capability '{id}'")))
         })
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(capabilities) => capabilities,
-        Err(error) => {
-            return Err((StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response());
-        }
-    };
+        .collect::<Result<Vec<_>, _>>()?;
 
     // Requests that omit workload type or port keep the project's current
     // settings — both are set once and sticky afterwards.
@@ -63,16 +58,10 @@ async fn resolve_deploy_settings(
     let port = resolve_port(payload.port, existing_port);
 
     if is_background && port.is_some() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "background projects must not provide an HTTP port"})),
-        )
-            .into_response());
+        return Err(ApiError::bad_request("background projects must not provide an HTTP port"));
     }
     if !is_background && port.is_none() {
-        return Err(
-            (StatusCode::BAD_REQUEST, Json(json!({"error": "web projects require an HTTP port"}))).into_response()
-        );
+        return Err(ApiError::bad_request("web projects require an HTTP port"));
     }
 
     let existing_status: Option<ProjectStatus> = sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
@@ -166,7 +155,7 @@ async fn upsert_project(
     sleep: &SleepSettings,
     granted_capabilities: &[litebin_common::capabilities::ProjectCapability],
     now: i64,
-) -> Result<(PreviousDeployment, crate::db::models::Project), axum::response::Response> {
+) -> Result<(PreviousDeployment, crate::db::models::Project), ApiError> {
     // Capture old image and node before upsert (for cleanup after deploy)
     let (old_image, old_node_id) =
         sqlx::query_as::<_, (Option<String>, Option<String>)>("SELECT image, node_id FROM projects WHERE id = ?")
@@ -274,36 +263,21 @@ async fn upsert_project(
     };
 
     if let Err(e) = result {
-        let is_conflict = crate::validation::is_unique_constraint(&e);
-        let status = if is_conflict { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
-        return Err((
-            status,
-            Json(json!({"error": if is_conflict { format!("project '{}' already exists", payload.project_id) } else { format!("database error: {e}") } })),
-        ).into_response());
+        if crate::validation::is_unique_constraint(&e) {
+            return Err(ApiError::conflict(format!("project '{}' already exists", payload.project_id)));
+        }
+        return Err(e.into());
     }
 
-    if let Err(error) =
-        crate::capabilities::grant_many(&state.db, &payload.project_id, granted_capabilities, Some(user_id)).await
-    {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("failed to store capability grants: {error}")})),
-        )
-            .into_response());
-    }
+    crate::capabilities::grant_many(&state.db, &payload.project_id, granted_capabilities, Some(user_id))
+        .await
+        .map_err(|error| ApiError::internal(format!("failed to store capability grants: {error}")))?;
 
     // Read project back from DB (so cmd reflects stored value, not just payload)
-    let project = match sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
+    let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&payload.project_id)
         .fetch_one(&state.db)
-        .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("database error: {e}")})))
-                .into_response());
-        }
-    };
+        .await?;
 
     Ok((PreviousDeployment { old_image, old_node_id, old_volumes }, project))
 }
@@ -317,20 +291,13 @@ async fn stage_only_path(
     node_id: &str,
     is_background: bool,
     granted_capabilities: &[litebin_common::capabilities::ProjectCapability],
-) -> axum::response::Response {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if node_id == "local" {
         crate::routes::manage::ensure_project_dir_and_env(&payload.project_id);
     } else {
-        let agent = match nodes::client::AgentClient::resolve(state, node_id).await {
-            Ok(a) => a,
-            Err(e) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error": format!("node client unavailable: {e}")})),
-                )
-                    .into_response();
-            }
-        };
+        let agent = nodes::client::AgentClient::resolve(state, node_id)
+            .await
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
         let stage_request = litebin_common::agent_api::RunRequest {
             image: payload.image.clone(),
             internal_port: payload.port,
@@ -346,14 +313,9 @@ async fn stage_only_path(
         };
         if let Err(e) = agent.run(&stage_request).await {
             if let nodes::client::AgentClientError::Status { body, .. } = &e {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error": format!("remote stage failed: {body}")})),
-                )
-                    .into_response();
+                return Err(ApiError::service_unavailable(format!("remote stage failed: {}", error_message(body))));
             }
-            let (status_code, message) = e.into_response_parts();
-            return (status_code, Json(json!({"error": message}))).into_response();
+            return Err(e.into());
         }
     }
 
@@ -387,11 +349,7 @@ async fn stage_only_path(
     .await
     {
         tracing::error!(project_id = %payload.project_id, error = %e, "deploy: failed to mark staged project unconfigured");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": "failed to persist staged deployment status"})),
-        )
-            .into_response();
+        return Err(ApiError::internal("failed to persist staged deployment status"));
     }
 
     tracing::info!(
@@ -400,18 +358,14 @@ async fn stage_only_path(
         "deployment staged; awaiting runtime configuration"
     );
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "unconfigured",
-            "project_id": payload.project_id,
-            "node_id": node_id,
-            "url": if is_background { serde_json::Value::Null } else { json!(crate::routes::deploy::resolved_project_url(&payload.project_id, project.custom_domain.as_deref(), &state.platform.domain())) },
-            "custom_domain": project.custom_domain,
-            "message": "Deployment staged. Configure runtime secrets, then start the project.",
-        })),
-    )
-        .into_response()
+    Ok(Json(json!({
+        "status": "unconfigured",
+        "project_id": payload.project_id,
+        "node_id": node_id,
+        "url": if is_background { serde_json::Value::Null } else { json!(crate::routes::deploy::resolved_project_url(&payload.project_id, project.custom_domain.as_deref(), &state.platform.domain())) },
+        "custom_domain": project.custom_domain,
+        "message": "Deployment staged. Configure runtime secrets, then start the project.",
+    })))
 }
 
 /// Shared deploy execution logic. When `is_update` is true, uses upsert (ON CONFLICT DO UPDATE).
@@ -420,28 +374,20 @@ pub(super) async fn execute_deploy(
     user_id: String,
     mut payload: DeployRequest,
     is_update: bool,
-) -> axum::response::Response {
+) -> Result<Json<serde_json::Value>, ApiError> {
     // Validate + canonicalize custom_domain before it reaches the DB or Caddy host matchers.
-    if let Some(ref env) = payload.env
-        && let Err((code, msg)) = crate::routes::env::validate_env_map(env)
-    {
-        return (code, Json(json!({"error": msg}))).into_response();
+    if let Some(ref env) = payload.env {
+        crate::routes::env::validate_env_map(env)?;
     }
     payload.custom_domain = match payload.custom_domain.as_deref() {
         None => None,
         Some(d) if d.trim().is_empty() => None,
-        Some(d) => match crate::validation::validate_custom_domain(d) {
-            Ok(canonical) => Some(canonical),
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-        },
+        Some(d) => Some(crate::validation::validate_custom_domain(d).map_err(ApiError::bad_request)?),
     };
 
     let now = chrono::Utc::now().timestamp();
 
-    let settings = match resolve_deploy_settings(&state, &payload, is_update).await {
-        Ok(settings) => settings,
-        Err(resp) => return resp,
-    };
+    let settings = resolve_deploy_settings(&state, &payload, is_update).await?;
     let is_background = settings.is_background;
     let stage_only = settings.stage_only;
     // payload.port is always concrete from here on.
@@ -449,13 +395,13 @@ pub(super) async fn execute_deploy(
 
     let sleep = resolve_sleep_settings(&state, &payload, is_update, is_background).await;
 
-    // 1. Acquire deploy lock for this project_id (serializes concurrent deploys)
+    // Acquire deploy lock for this project_id (serializes concurrent deploys)
     let semaphore =
         state.project_locks.entry(payload.project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-    let _permit = semaphore.acquire().await.unwrap();
+    let _permit = semaphore.acquire().await.map_err(|_| ApiError::internal("project deploy lock closed"))?;
 
     // 2-3. Upsert the project row, grant capabilities, read the row back
-    let (previous, project) = match upsert_project(
+    let (previous, project) = upsert_project(
         &state,
         &payload,
         &user_id,
@@ -466,13 +412,9 @@ pub(super) async fn execute_deploy(
         &settings.granted_capabilities,
         now,
     )
-    .await
-    {
-        Ok(result) => result,
-        Err(resp) => return resp,
-    };
+    .await?;
 
-    // 4. Select target node
+    // Select target node
     let node_id = match nodes::selector::select_node(&state.db, &project, payload.node_id.clone()).await {
         Ok(id) => id,
         Err(e) => {
@@ -488,7 +430,7 @@ pub(super) async fn execute_deploy(
             {
                 tracing::warn!(project_id = %payload.project_id, error = %e, "deploy: failed to transition after node selection error");
             }
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e.to_string()}))).into_response();
+            return Err(ApiError::service_unavailable(e.to_string()));
         }
     };
 
@@ -504,10 +446,8 @@ pub(super) async fn execute_deploy(
     }
 
     // Apply optional runtime env vars before staging or starting containers.
-    if let Some(ref env) = payload.env
-        && let Err((code, msg)) = crate::routes::env::apply_deploy_env(&state, &payload.project_id, &node_id, env).await
-    {
-        return (code, Json(json!({"error": msg}))).into_response();
+    if let Some(ref env) = payload.env {
+        crate::routes::env::apply_deploy_env(&state, &payload.project_id, &node_id, env).await?;
     }
 
     // First-deploy staging: create runtime .env / metadata, do not start containers.
@@ -516,7 +456,7 @@ pub(super) async fn execute_deploy(
             .await;
     }
 
-    // 5. Spawn background task for heavy lifting (Pull, Start, Route Sync)
+    // Spawn background task for heavy lifting (Pull, Start, Route Sync)
     let state_clone = state.clone();
     let payload_clone = payload.clone();
     let project_clone = project.clone();
@@ -561,17 +501,13 @@ pub(super) async fn execute_deploy(
         }
     });
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "deploying",
-            "project_id": payload.project_id,
-            "url": if is_background { serde_json::Value::Null } else { json!(crate::routes::deploy::resolved_project_url(&payload.project_id, project.custom_domain.as_deref(), &state.platform.domain())) },
-            "custom_domain": project.custom_domain,
-            "message": "Deployment started in background"
-        })),
-    )
-        .into_response()
+    Ok(Json(json!({
+        "status": "deploying",
+        "project_id": payload.project_id,
+        "url": if is_background { serde_json::Value::Null } else { json!(crate::routes::deploy::resolved_project_url(&payload.project_id, project.custom_domain.as_deref(), &state.platform.domain())) },
+        "custom_domain": project.custom_domain,
+        "message": "Deployment started in background"
+    })))
 }
 
 fn resolve_background(requested: Option<bool>, existing: Option<bool>) -> bool {

@@ -4,6 +4,7 @@ use axum::{Json, extract::State, http::StatusCode};
 use litebin_common::agent_api::ProjectMetaRequest;
 
 use crate::{AgentState, ProjectMetaEntry};
+use litebin_common::sync;
 
 /// POST /internal/project-meta — called by orchestrator to push lifecycle and capability flags.
 /// Replaces the full project meta map, persists to disk + memory.
@@ -71,13 +72,13 @@ pub async fn update_project_meta(
 
     // Update in-memory state + persist
     {
-        let mut guard = state.project_meta.write().unwrap();
+        let mut guard = sync::write(&state.project_meta);
         *guard = meta;
     }
 
     // Persist to disk — never hold the lock across the write: a stalled fs
     // write would starve every reader (write-preferring RwLock) and wedge the agent.
-    let snapshot = state.project_meta.read().unwrap().clone();
+    let snapshot = sync::read(&state.project_meta).clone();
     let _ = tokio::task::spawn_blocking(move || crate::save_project_meta_to_file(&snapshot)).await;
 
     StatusCode::OK

@@ -3,6 +3,7 @@ use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+use litebin_common::error::ApiError;
 use litebin_common::types::ProjectStatus;
 use litebin_common::waker::proxy_url_with_retry;
 
@@ -164,6 +165,7 @@ fn demo_host_override(
 }
 
 /// Recreate a container on a remote agent (no image pull).
+#[allow(clippy::result_large_err)] // the error is the ready-made axum response
 pub(super) async fn remote_recreate(
     state: &AppState,
     project: &crate::db::models::Project,
@@ -206,12 +208,14 @@ pub(super) async fn remote_recreate(
     let result = match agent.recreate(&run_request).await {
         Ok(result) => result,
         Err(nodes::client::AgentClientError::Status { body, .. }) => {
-            tracing::error!(project = %project.id, "waker: recreate failed: {}", body);
+            tracing::error!(project = %project.id, "waker: recreate failed: {}", litebin_common::error::error_message(&body));
             return Err((StatusCode::INTERNAL_SERVER_ERROR, "failed to recreate container").into_response());
         }
         Err(e) => {
             tracing::error!(error = %e, project = %project.id, "waker: recreate failed to reach agent");
-            return Err(e.into_response_parts().into_response());
+            // Visitors get the reason as plain text, like every other waker failure.
+            let error = ApiError::from(e);
+            return Err((error.status(), error.message().to_string()).into_response());
         }
     };
     let new_container_id = result.container_id;
@@ -285,8 +289,8 @@ pub(super) async fn start_stopped_services(state: &AppState, project: &crate::db
             let _ = state.route_sync_tx.send(());
             tracing::info!(project = %project.id, "waker: background recovery succeeded");
         }
-        Err((s, e)) => {
-            tracing::warn!(project = %project.id, status = %s, error = %e, "waker: background recovery failed")
+        Err(error) => {
+            tracing::warn!(project = %project.id, status = %error.status(), error = %error, "waker: background recovery failed")
         }
     }
 }
@@ -344,6 +348,7 @@ pub(super) async fn handle_down_services(
     }
 }
 
+#[allow(clippy::result_large_err)] // the error is the ready-made axum response
 pub(super) async fn start_stopped_container(
     state: &AppState,
     project: &crate::db::models::Project,
@@ -352,7 +357,7 @@ pub(super) async fn start_stopped_container(
     let is_remote = project.node_id.as_deref().map(|n| n != "local").unwrap_or(false);
 
     if is_remote {
-        let node_id = project.node_id.as_deref().unwrap().to_string();
+        let node_id = project.node_id.clone().unwrap_or_default();
 
         let agent = match nodes::client::AgentClient::resolve(state, &node_id).await {
             Ok(a) => a,
@@ -419,13 +424,13 @@ pub(super) async fn start_stopped_container(
             }
             Err(nodes::client::AgentClientError::Status { body, .. }) => {
                 // Start failed — container may have been pruned. Fall back to recreate.
-                tracing::warn!(project = %subdomain, body = %body, "waker: agent start failed, trying recreate");
+                tracing::warn!(project = %subdomain, error = %litebin_common::error::error_message(&body), "waker: agent start failed, trying recreate");
                 return remote_recreate(state, project, &agent).await;
             }
             Err(e) => {
                 tracing::error!(error = %e, project = %subdomain, "waker: failed to call agent start");
-                let (status_code, message) = e.into_response_parts();
-                return Err((status_code, message).into_response());
+                let error = ApiError::from(e);
+                return Err((error.status(), error.message().to_string()).into_response());
             }
         }
     }
@@ -445,9 +450,10 @@ pub(super) async fn start_stopped_container(
         },
     )
     .await
-    .map_err(|(s, e)| (s, e).into_response())
+    .map_err(|error| (error.status(), error.message().to_string()).into_response())
 }
 
+#[allow(clippy::result_large_err)] // the error is the ready-made axum response
 pub(super) async fn restart_crashed_container(
     state: &AppState,
     project: &crate::db::models::Project,
@@ -455,7 +461,7 @@ pub(super) async fn restart_crashed_container(
     let is_remote = project.node_id.as_deref().map(|n| n != "local").unwrap_or(false);
 
     if is_remote {
-        let node_id = project.node_id.as_deref().unwrap().to_string();
+        let node_id = project.node_id.clone().unwrap_or_default();
 
         let agent = match nodes::client::AgentClient::resolve(state, &node_id).await {
             Ok(a) => a,
@@ -484,7 +490,7 @@ pub(super) async fn restart_crashed_container(
         },
     )
     .await
-    .map_err(|(s, e)| (s, e).into_response())
+    .map_err(|error| (error.status(), error.message().to_string()).into_response())
 }
 
 /// Look up a project by alias route. Handles both:

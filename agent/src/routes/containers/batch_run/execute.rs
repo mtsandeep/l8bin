@@ -10,6 +10,7 @@ use super::types::{BatchRunRequest, ServiceRunResult};
 /// everything on any failure (including proxy readiness) and reports the
 /// removed-services metadata.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)] // the error is the ready-made axum response
 pub(super) async fn execute_levels(
     state: &AgentState,
     req: &BatchRunRequest,
@@ -97,6 +98,7 @@ pub(super) async fn execute_levels(
                             )
                             .await;
                             return Err(batch_run_error(
+                                &req.project_id,
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "Docker observation proxy failed to start",
                                 removed_services,
@@ -115,6 +117,7 @@ pub(super) async fn execute_levels(
                             )
                             .await;
                             return Err(batch_run_error(
+                                &req.project_id,
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 format!("Docker observation proxy failed health check: {e}"),
                                 removed_services,
@@ -132,6 +135,7 @@ pub(super) async fn execute_levels(
                                     )
                                     .await;
                                     return Err(batch_run_error(
+                                        &req.project_id,
                                         StatusCode::INTERNAL_SERVER_ERROR,
                                         "Docker observation proxy did not receive its required loopback mapping",
                                         removed_services,
@@ -146,6 +150,7 @@ pub(super) async fn execute_levels(
                                     )
                                     .await;
                                     return Err(batch_run_error(
+                                        &req.project_id,
                                         StatusCode::INTERNAL_SERVER_ERROR,
                                         format!("failed to inspect Docker observation proxy mapping: {error}"),
                                         removed_services,
@@ -177,6 +182,7 @@ pub(super) async fn execute_levels(
                     )
                     .await;
                     return Err(batch_run_error(
+                        &req.project_id,
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("service task failed: {e}"),
                         removed_services,
@@ -192,6 +198,7 @@ pub(super) async fn execute_levels(
             rollback_started_containers(&state.docker, &req.project_id, &operation_services, &started_container_ids)
                 .await;
             return Err(batch_run_error(
+                &req.project_id,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("one or more services failed: {}", level_errors.join("; ")),
                 removed_services,

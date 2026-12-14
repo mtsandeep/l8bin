@@ -377,7 +377,7 @@ pub(super) async fn batch_load_services(
             Option<i64>,
             Option<f64>,
         ),
-    >(&query);
+    >(sqlx::AssertSqlSafe(query));
     for pid in project_ids {
         builder = builder.bind(pid);
     }
@@ -438,7 +438,8 @@ pub(super) async fn batch_load_services(
             "SELECT project_id, service_name, volume_name, container_path FROM project_volumes WHERE project_id IN ({})",
             vol_placeholders
         );
-        let mut vol_builder = sqlx::query_as::<_, (String, String, Option<String>, String)>(&vol_query);
+        let mut vol_builder =
+            sqlx::query_as::<_, (String, String, Option<String>, String)>(sqlx::AssertSqlSafe(vol_query));
         for pid in project_ids {
             vol_builder = vol_builder.bind(pid);
         }

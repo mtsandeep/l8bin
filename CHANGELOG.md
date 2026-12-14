@@ -12,12 +12,23 @@ All notable changes to this project will be documented in this file.
 
 - **Consistent dashboard modals** — every modal now uses one of two widths (narrow `max-w-lg` / wide `max-w-3xl`) and a shared top offset for top-aligned dialogs.
 - **One waker protocol for both routing modes** — the responses, container proxy and held-request flow that the orchestrator and agent wakers each carried a copy of now live in `litebin-common/src/waker.rs`. Requests are answered as before, apart from the fixes below and two alignments on agent nodes: the failed-wake page now sends `Retry-After: 30` (matching the page's own refresh), and retiring a finished wake guard no longer removes a newer one that is still waking.
+- **Rust 1.100.1 and refreshed dependencies** — the toolchain moves up from 1.94.1 and the lockfile to the latest compatible versions, clearing 36 of the 41 published security advisories that matched the old lock.
+- **sqlx, the session stack and jsonwebtoken on their current majors** — sqlx 0.9 brings the bundled SQLite from 3.46 to 3.54, and jsonwebtoken 12 follows.
+- **Smaller release binaries** — release builds strip their symbols: Linux binaries are 23–29% smaller, and panic backtraces in Linux release builds no longer list stack frames.
+- **Stricter build setup** — dependency versions live in `[workspace.dependencies]`, CI runs `cargo audit` on dependency changes and weekly, `unsafe` is denied workspace-wide, and `unwrap()`, `expect()` and narrowing casts are denied in the agent, the CLI and the compose parser.
+- **No `unwrap()` or narrowing casts left in the orchestrator or the shared library** — the lints are now denied there too instead of switched off; a panic or a truncated port can no longer hide in server code.
+- **One error shape for the whole API** — every error from the orchestrator and the agents is `{"error": "…"}` JSON, including the endpoints that answered in plain text or with a bare status. A request that cannot be parsed still gets a plain-text error.
 
 ### Fixed
 
 - **Stopped compose services restarted on a host reboot** — `restart: unless-stopped` was mapped to Docker's `always`; it now maps correctly, so a stopped or slept service stays stopped. Existing containers pick it up when recreated.
 - **Orchestrator waker 503s for API clients were labelled `text/plain`** — the `starting`, `pending`, `unconfigured` and `offline` JSON answers are now served as `application/json`, as they already were on agent nodes.
 - **Waker pages on agent nodes had no declared charset** — the waiting, error and offline pages contain `…` and `—`; they are now served as `text/html; charset=utf-8`, as they already were on the orchestrator.
+- **A panic no longer leaves a shared lock unusable until restart** — long-lived `std::sync` locks are now taken through `litebin_common::sync`, which ignores the poisoning flag.
+- **Slow operations no longer stall other requests** — password hashing, bind-mount `chown` at container start, upload chunk writes and project-folder deletion run off the async runtime, and the agent's `/health` refreshes only memory and CPU instead of every process.
+- **Server errors are no longer silent** — every 5xx from the orchestrator or an agent is logged with its request, status and message. Errors passed on from an agent or printed by the CLI now show the server's reason instead of raw JSON.
+- **A database failure answered 404 or 400** — on the container-scan and registry endpoints it is now a 500, and a duplicate registry name gets a message that says so.
+- **A failed multi-service start cleans up after a panicked service** — the rollback now still sees the containers a panicked task started.
 
 ## [0.4.38] - 2026-12-10
 

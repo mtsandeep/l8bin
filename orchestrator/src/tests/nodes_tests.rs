@@ -1,21 +1,11 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::helpers::{TEST_SETUP_CODE, test_server};
-
-async fn logged_in_server() -> axum_test::TestServer {
-    let server = test_server().await;
-    server
-        .post("/auth/register")
-        .json(&json!({"username": "admin", "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": "admin", "password": "pass"})).await;
-    server
-}
+use super::helpers::{logged_in_server_with, test_server};
 
 #[tokio::test]
 async fn list_nodes_returns_local_node() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("admin").await;
     let resp = server.get("/nodes").await;
     resp.assert_status(StatusCode::OK);
     let nodes: Value = resp.json();
@@ -32,21 +22,23 @@ async fn list_nodes_requires_auth() {
 
 #[tokio::test]
 async fn delete_local_node_returns_400() {
-    let server = logged_in_server().await;
-    server.delete("/nodes/local").await.assert_status(StatusCode::BAD_REQUEST);
+    let server = logged_in_server_with("admin").await;
+    let resp = server.delete("/nodes/local").await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    assert_eq!(resp.json::<Value>(), json!({"error": "cannot decommission the local node"}));
 }
 
 #[tokio::test]
 async fn delete_nonexistent_node_returns_204() {
     // Deleting a node that doesn't exist is idempotent — no rows deleted, still 204
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("admin").await;
     server.delete("/nodes/ghost-node").await.assert_status(StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
 async fn create_node_returns_pending_setup() {
     // create_node no longer does health check — returns pending_setup immediately
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("admin").await;
     let resp = server
         .post("/nodes")
         .json(&json!({
@@ -65,7 +57,7 @@ async fn create_node_returns_pending_setup() {
 
 #[tokio::test]
 async fn connect_online_node_returns_ok() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("admin").await;
     let resp = server.post("/nodes/local/connect").await;
     resp.assert_status(StatusCode::OK);
     let body: Value = resp.json();
@@ -75,7 +67,7 @@ async fn connect_online_node_returns_ok() {
 
 #[tokio::test]
 async fn update_node_changes_name_and_host_for_agent() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("admin").await;
     let created: Value = server
         .post("/nodes")
         .json(&json!({
@@ -104,7 +96,7 @@ async fn update_node_changes_name_and_host_for_agent() {
 
 #[tokio::test]
 async fn update_local_node_rejects_host_change_but_allows_name() {
-    let server = logged_in_server().await;
+    let server = logged_in_server_with("admin").await;
     server.patch("/nodes/local").json(&json!({ "host": "1.2.3.4" })).await.assert_status(StatusCode::BAD_REQUEST);
 
     let ok = server.patch("/nodes/local").json(&json!({ "name": "Primary" })).await;

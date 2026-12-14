@@ -14,6 +14,7 @@ use tokio::sync::RwLock;
 
 use crate::AppState;
 use crate::nodes::client::AgentClient;
+use litebin_common::error::ApiError;
 use litebin_common::types::{Node, NodeStatus};
 use litebin_common::version::{INSTALL_URL, LatestRelease, fetch_latest_stable_release, is_newer_stable};
 
@@ -157,28 +158,26 @@ pub async fn check_updates(State(state): State<AppState>, Query(query): Query<Ch
     )
 }
 
-async fn run_master_updater(state: &AppState, no_restart: bool, status_label: &str) -> axum::response::Response {
+async fn run_master_updater(
+    state: &AppState,
+    no_restart: bool,
+    status_label: &str,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     if state.docker.is_updater_running(MASTER_UPDATER).await {
-        return (StatusCode::CONFLICT, Json(json!({ "error": "master update already in progress" }))).into_response();
+        return Err(ApiError::conflict("master update already in progress"));
     }
 
     let Some(install_dir) = state.docker.self_install_dir("litebin-orchestrator").await else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("cannot detect master install directory — update via SSH: curl -fsSL {INSTALL_URL} | bash -s update")
-            })),
-        )
-            .into_response();
+        return Err(ApiError::bad_request(format!(
+            "cannot detect master install directory — update via SSH: curl -fsSL {INSTALL_URL} | bash -s update"
+        )));
     };
 
     if let Err(e) = state.docker.spawn_updater_helper(MASTER_UPDATER, &install_dir, no_restart).await {
-        tracing::error!(error = %e, "master self-update failed to start");
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("failed to start updater: {e}") })))
-            .into_response();
+        return Err(ApiError::internal(format!("failed to start updater: {e}")));
     }
 
-    (StatusCode::ACCEPTED, Json(json!({ "status": status_label }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "status": status_label }))))
 }
 
 #[utoipa::path(
@@ -198,7 +197,7 @@ async fn run_master_updater(state: &AppState, no_restart: bool, status_label: &s
 pub async fn update_master(
     State(state): State<AppState>,
     body: Option<Json<UpdateActionRequest>>,
-) -> impl IntoResponse {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let restart = body.map(|b| b.restart).unwrap_or(false);
     let label = if restart { "restarting" } else { "staging" };
     run_master_updater(&state, !restart, label).await
@@ -217,7 +216,7 @@ pub async fn update_master(
     tag = "updates",
     security(("session_auth" = []), ("bearer_token" = []))
 )]
-pub async fn restart_master(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn restart_master(State(state): State<AppState>) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     run_master_updater(&state, false, "restarting").await
 }
 
@@ -239,26 +238,20 @@ pub struct UpdateLogsResponse {
     tag = "updates",
     security(("session_auth" = []), ("bearer_token" = []))
 )]
-pub async fn master_update_logs(State(state): State<AppState>) -> impl IntoResponse {
-    match state.docker.updater_container_status(MASTER_UPDATER, 200).await {
-        Ok((lines, running, exit_code)) => {
-            (StatusCode::OK, Json(UpdateLogsResponse { lines, running, exit_code })).into_response()
-        }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))).into_response(),
-    }
+pub async fn master_update_logs(State(state): State<AppState>) -> Result<Json<UpdateLogsResponse>, ApiError> {
+    let (lines, running, exit_code) = state
+        .docker
+        .updater_container_status(MASTER_UPDATER, 200)
+        .await
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    Ok(Json(UpdateLogsResponse { lines, running, exit_code }))
 }
 
-async fn resolve_remote_agent(state: &AppState, id: &str) -> Result<AgentClient, axum::response::Response> {
+async fn resolve_remote_agent(state: &AppState, id: &str) -> Result<AgentClient, ApiError> {
     if id == "local" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "use /updates/master endpoints to update the local master" })),
-        )
-            .into_response());
+        return Err(ApiError::bad_request("use /updates/master endpoints to update the local master"));
     }
-    AgentClient::resolve(state, id)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))).into_response())
+    AgentClient::resolve(state, id).await.map_err(|e| ApiError::not_found(e.to_string()))
 }
 
 #[utoipa::path(
@@ -280,20 +273,14 @@ pub async fn update_agent_node(
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Option<Json<UpdateActionRequest>>,
-) -> impl IntoResponse {
-    let agent = match resolve_remote_agent(&state, &id).await {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let agent = resolve_remote_agent(&state, &id).await?;
 
     let restart = body.map(|b| b.restart).unwrap_or(false);
-    if let Err(e) = agent.trigger_update(restart).await {
-        let (code, msg) = e.into_response_parts();
-        return (code, Json(json!({ "error": msg }))).into_response();
-    }
+    agent.trigger_update(restart).await?;
 
     let status_label = if restart { "restarting" } else { "staging" };
-    (StatusCode::ACCEPTED, Json(json!({ "status": status_label, "node_id": id }))).into_response()
+    Ok((StatusCode::ACCEPTED, Json(json!({ "status": status_label, "node_id": id }))))
 }
 
 #[utoipa::path(
@@ -310,18 +297,13 @@ pub async fn update_agent_node(
     tag = "updates",
     security(("session_auth" = []), ("bearer_token" = []))
 )]
-pub async fn restart_agent_node(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let agent = match resolve_remote_agent(&state, &id).await {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-
-    if let Err(e) = agent.restart_agent().await {
-        let (code, msg) = e.into_response_parts();
-        return (code, Json(json!({ "error": msg }))).into_response();
-    }
-
-    (StatusCode::ACCEPTED, Json(json!({ "status": "restarting", "node_id": id }))).into_response()
+pub async fn restart_agent_node(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let agent = resolve_remote_agent(&state, &id).await?;
+    agent.restart_agent().await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "restarting", "node_id": id }))))
 }
 
 #[utoipa::path(
@@ -337,26 +319,16 @@ pub async fn restart_agent_node(State(state): State<AppState>, Path(id): Path<St
     tag = "updates",
     security(("session_auth" = []), ("bearer_token" = []))
 )]
-pub async fn agent_update_logs(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let agent = match resolve_remote_agent(&state, &id).await {
-        Ok(a) => a,
-        Err(resp) => return resp,
-    };
-
-    match agent.update_status().await {
-        Ok(s) => (
-            StatusCode::OK,
-            Json(json!({
-                "lines": s.lines,
-                "running": s.running,
-                "exit_code": s.exit_code,
-                "pending_restart": s.pending_restart,
-            })),
-        )
-            .into_response(),
-        Err(e) => {
-            let (code, msg) = e.into_response_parts();
-            (code, Json(json!({ "error": msg }))).into_response()
-        }
-    }
+pub async fn agent_update_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let agent = resolve_remote_agent(&state, &id).await?;
+    let s = agent.update_status().await?;
+    Ok(Json(json!({
+        "lines": s.lines,
+        "running": s.running,
+        "exit_code": s.exit_code,
+        "pending_restart": s.pending_restart,
+    })))
 }

@@ -1,8 +1,9 @@
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use litebin_common::cloudflare::CloudflareClient;
+use litebin_common::error::ApiError;
 use litebin_common::routing::RoutingProvider as _;
 
 use super::get_setting;
@@ -24,20 +25,19 @@ pub struct CleanupDnsResponse {
     tag = "global-settings",
     security(("session_auth" = []))
 )]
-pub async fn cleanup_dns(State(state): State<AppState>) -> Result<Json<CleanupDnsResponse>, (StatusCode, String)> {
+pub async fn cleanup_dns(State(state): State<AppState>) -> Result<Json<CleanupDnsResponse>, ApiError> {
     let cf_token = get_setting(&state.db, "cloudflare_api_token").await?.unwrap_or_default();
     let cf_zone = get_setting(&state.db, "cloudflare_zone_id").await?.unwrap_or_default();
 
     if cf_token.is_empty() || cf_zone.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Cloudflare API token and Zone ID must be configured".into()));
+        return Err(ApiError::bad_request("Cloudflare API token and Zone ID must be configured"));
     }
 
     // Delete only records LiteBin created (dns_records ledger) — records the
     // user created themselves are left alone. This covers the whole zone
     // (platform-domain subdomains and project custom domains alike), since
     // Cloudflare integration is being removed entirely.
-    let records =
-        crate::dns_ledger::rows(&state.db).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let records = crate::dns_ledger::rows(&state.db).await.map_err(|e| ApiError::internal(e.to_string()))?;
 
     let cloudflare = CloudflareClient::new(&cf_token, &cf_zone);
 
@@ -93,7 +93,7 @@ pub struct CloudflareValidateResponse {
 pub async fn validate_cloudflare(
     State(state): State<AppState>,
     body: Option<Json<CloudflareValidateRequest>>,
-) -> Result<Json<CloudflareValidateResponse>, (StatusCode, String)> {
+) -> Result<Json<CloudflareValidateResponse>, ApiError> {
     let typed = body.map(|Json(b)| b);
     let (typed_token, typed_zone) = match &typed {
         Some(b) => (b.cloudflare_api_token.clone(), b.cloudflare_zone_id.clone()),
@@ -114,7 +114,10 @@ pub async fn validate_cloudflare(
         return Ok(Json(CloudflareValidateResponse { ok: false, zone_name: None, errors }));
     }
 
-    let cf = CloudflareClient::new(token.as_deref().unwrap(), zone.as_deref().unwrap());
+    let (Some(token), Some(zone)) = (token.as_deref(), zone.as_deref()) else {
+        return Ok(Json(CloudflareValidateResponse { ok: false, zone_name: None, errors }));
+    };
+    let cf = CloudflareClient::new(token, zone);
     let mut zone_name = None;
     match cf.get_zone_name().await {
         Ok(name) => {
@@ -165,13 +168,13 @@ pub struct SyncDnsResponse {
 pub async fn sync_dns(
     State(state): State<AppState>,
     body: Option<Json<SyncDnsRequest>>,
-) -> Result<Json<SyncDnsResponse>, (StatusCode, String)> {
+) -> Result<Json<SyncDnsResponse>, ApiError> {
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
     let cf_token = get_setting(&state.db, "cloudflare_api_token").await?.unwrap_or_default();
     let cf_zone = get_setting(&state.db, "cloudflare_zone_id").await?.unwrap_or_default();
 
     if cf_token.is_empty() || cf_zone.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Cloudflare API token and Zone ID must be configured".into()));
+        return Err(ApiError::bad_request("Cloudflare API token and Zone ID must be configured"));
     }
 
     let snap = state.platform.snapshot();
@@ -179,7 +182,7 @@ pub async fn sync_dns(
 
     let routes = crate::routing_helpers::resolve_all_routes(&state.db, &snap.domain, &orchestrator_upstream)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     // Reconcile directly from configured creds — independent of routing mode.
     let cloudflare = CloudflareClient::new(&cf_token, &cf_zone);
@@ -196,9 +199,9 @@ pub async fn sync_dns(
         .map_err(|e| {
             let msg = e.to_string();
             if msg.starts_with("cloudflare") {
-                (StatusCode::BAD_REQUEST, "Cloudflare rejected the request — check the API token and Zone ID".into())
+                ApiError::bad_request("Cloudflare rejected the request — check the API token and Zone ID")
             } else {
-                (StatusCode::INTERNAL_SERVER_ERROR, msg)
+                ApiError::internal(msg)
             }
         })?;
 

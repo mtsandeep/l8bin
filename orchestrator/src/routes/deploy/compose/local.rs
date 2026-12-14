@@ -49,7 +49,7 @@ pub(super) async fn run_local_compose_deploy(
         }
 
         // Start only the targeted services
-        if let Err((_, msg)) = crate::routes::manage::start_services(
+        if let Err(e) = crate::routes::manage::start_services(
             &state_clone,
             &project_clone,
             crate::routes::manage::StartServicesOpts {
@@ -64,7 +64,7 @@ pub(super) async fn run_local_compose_deploy(
         )
         .await
         {
-            anyhow::bail!("start_services failed: {}", msg);
+            anyhow::bail!("start_services failed: {}", e.message());
         }
     } else {
         // Full deploy: clean up existing containers, pull images, start all services
@@ -110,7 +110,7 @@ pub(super) async fn run_local_compose_deploy(
         }
 
         // Start all services using the unified function
-        if let Err((_, msg)) = crate::routes::manage::start_services(
+        if let Err(e) = crate::routes::manage::start_services(
             &state_clone,
             &project_clone,
             crate::routes::manage::StartServicesOpts {
@@ -125,7 +125,7 @@ pub(super) async fn run_local_compose_deploy(
         )
         .await
         {
-            anyhow::bail!("start_services failed: {}", msg);
+            anyhow::bail!("start_services failed: {}", e.message());
         }
     }
 

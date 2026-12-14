@@ -1,10 +1,11 @@
 use std::collections::HashSet;
 
-use axum::{Json, extract::Path, extract::State, http::StatusCode};
+use axum::{Json, extract::Path, extract::State};
 
 use crate::AppState;
 use crate::nodes;
 use crate::status;
+use litebin_common::error::{ApiError, error_message};
 
 use crate::routes::manage::helpers::{MessageResponse, ensure_node_reachable, sync_caddy};
 use crate::routes::manage::multi_service::{
@@ -32,13 +33,12 @@ use super::recreate::{RecreateRequest, recreate_project};
 pub async fn start_service(
     State(state): State<AppState>,
     Path((project_id, service_name)): Path<(String, String)>,
-) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+) -> Result<Json<MessageResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     if project.node_id.as_deref().is_some_and(|node| node != "local") {
         return recreate_project(
@@ -91,20 +91,19 @@ pub async fn start_service(
 pub async fn stop_service(
     State(state): State<AppState>,
     Path((project_id, service_name)): Path<(String, String)>,
-) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+) -> Result<Json<MessageResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     if let Some(node_id) = project.node_id.as_deref().filter(|node| *node != "local") {
         ensure_node_reachable(&state, node_id).await?;
         let requesters = approved_docker_observe_requesters(&state, &project).await?;
         let agent = nodes::client::AgentClient::resolve(&state, node_id)
             .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
         if let Err(e) = agent
             .stop_service(&litebin_common::agent_api::StopServiceRequest {
                 project_id: project_id.clone(),
@@ -114,22 +113,19 @@ pub async fn stop_service(
         {
             return Err(match e {
                 nodes::client::AgentClientError::Status { body, .. } => {
-                    (StatusCode::BAD_GATEWAY, format!("remote service stop failed: {body}"))
+                    ApiError::bad_gateway(format!("remote service stop failed: {}", error_message(&body)))
                 }
-                e => e.into_response_parts(),
+                e => e.into(),
             });
         }
-        status::set_service_stopped(&state.db, &project_id, &service_name)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+        status::set_service_stopped(&state.db, &project_id, &service_name).await?;
         status::derive_and_set_project_status(&state.db, &project_id).await;
         let running_services: HashSet<String> = sqlx::query_scalar(
             "SELECT service_name FROM project_services WHERE project_id = ? AND status IN ('running', 'stopping')",
         )
         .bind(&project_id)
         .fetch_all(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
+        .await?
         .into_iter()
         .collect();
         let no_additional_stops = HashSet::new();
@@ -138,10 +134,11 @@ pub async fn stop_service(
                 litebin_common::types::container_name(&project_id, litebin_common::types::DOCKER_PROXY_SERVICE, None);
             if let Err(e) = agent.remove(&litebin_common::agent_api::RemoveRequest { container_id: proxy_name }).await {
                 return Err(match e {
-                    nodes::client::AgentClientError::Status { body, .. } => {
-                        (StatusCode::BAD_GATEWAY, format!("remote Docker observation proxy cleanup failed: {body}"))
-                    }
-                    e => (StatusCode::SERVICE_UNAVAILABLE, format!("failed to remove Docker observation proxy: {e}")),
+                    nodes::client::AgentClientError::Status { body, .. } => ApiError::bad_gateway(format!(
+                        "remote Docker observation proxy cleanup failed: {}",
+                        error_message(&body)
+                    )),
+                    e => ApiError::service_unavailable(format!("failed to remove Docker observation proxy: {e}")),
                 });
             }
         }
@@ -179,13 +176,12 @@ pub async fn stop_service(
 pub async fn restart_service(
     State(state): State<AppState>,
     Path((project_id, service_name)): Path<(String, String)>,
-) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+) -> Result<Json<MessageResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     if project.node_id.as_deref().is_some_and(|node| node != "local") {
         return recreate_project(

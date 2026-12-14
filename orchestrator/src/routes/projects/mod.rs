@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::db::models::Project;
+use litebin_common::error::ApiError;
 
 pub use compose_view::*;
 pub use custom_routes::*;
@@ -47,32 +48,27 @@ pub async fn create_project(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Json(payload): Json<CreateProjectRequest>,
-) -> Result<(StatusCode, Json<ProjectResponse>), (StatusCode, Json<serde_json::Value>)> {
-    let user_id = match auth_session.user {
+) -> Result<(StatusCode, Json<ProjectResponse>), ApiError> {
+    let user_id = match auth_session.user().await {
         Some(u) => u.id,
-        None => {
-            return Err((StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "Authentication required"}))));
-        }
+        None => return Err(ApiError::unauthorized("Authentication required")),
     };
 
     // Validate project ID (DNS-safe label)
     if !crate::validation::is_valid_project_id(&payload.id) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(
-                serde_json::json!({"error": "Project ID must be 1-63 lowercase letters, digits, or hyphens (no leading/trailing hyphens)"}),
-            ),
+        return Err(ApiError::bad_request(
+            "Project ID must be 1-63 lowercase letters, digits, or hyphens (no leading/trailing hyphens)",
         ));
     }
 
     // Reserve the dashboard subdomain
     if payload.id == state.platform.dashboard_subdomain() {
-        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "This ID is reserved"}))));
+        return Err(ApiError::bad_request("This ID is reserved"));
     }
 
     // Reserve the poke subdomain
     if payload.id == state.platform.poke_subdomain() {
-        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "This ID is reserved"}))));
+        return Err(ApiError::bad_request("This ID is reserved"));
     }
 
     // Reject project IDs that conflict with existing alias routes
@@ -85,12 +81,10 @@ pub async fn create_project(
     .unwrap_or(None);
 
     if let Some(pid) = alias_conflict {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(
-                serde_json::json!({"error": format!("project ID '{}' is already used as an alias for project '{}'", payload.id, pid)}),
-            ),
-        ));
+        return Err(ApiError::conflict(format!(
+            "project ID '{}' is already used as an alias for project '{}'",
+            payload.id, pid
+        )));
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -115,16 +109,15 @@ pub async fn create_project(
             let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
                 .bind(&payload.id)
                 .fetch_one(&state.db)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": format!("{e}")}))))?;
+                .await?;
             let response = to_project_response(&project, &state).await;
             Ok((StatusCode::CREATED, Json(response)))
         }
         Err(e) => {
             if crate::validation::is_unique_constraint(&e) {
-                Err((StatusCode::CONFLICT, Json(serde_json::json!({"error": "Project already exists"}))))
+                Err(ApiError::conflict("Project already exists"))
             } else {
-                Err((StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))))
+                Err(e.into())
             }
         }
     }
@@ -148,19 +141,16 @@ pub async fn create_project(
 pub async fn get_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<ProjectResponse>, (StatusCode, String)> {
-    let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?;
+) -> Result<Json<ProjectResponse>, ApiError> {
+    let project =
+        sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?").bind(&id).fetch_optional(&state.db).await?;
 
     match project {
         Some(p) => {
             let response = to_project_response(&p, &state).await;
             Ok(Json(response))
         }
-        None => Err((StatusCode::NOT_FOUND, format!("project '{id}' not found"))),
+        None => Err(ApiError::not_found(format!("project '{id}' not found"))),
     }
 }
 
@@ -175,13 +165,12 @@ pub async fn get_project(
     tag = "projects",
     security(("session_auth" = []))
 )]
-pub async fn list_projects(State(state): State<AppState>) -> Result<Json<Vec<ProjectResponse>>, (StatusCode, String)> {
+pub async fn list_projects(State(state): State<AppState>) -> Result<Json<Vec<ProjectResponse>>, ApiError> {
     // Demo instances stay off the main grid — they render nested under their parent.
     let projects =
         sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE demo_parent_id IS NULL ORDER BY updated_at DESC")
             .fetch_all(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("database error: {e}")))?;
+            .await?;
 
     let mut responses = Vec::with_capacity(projects.len());
     for project in &projects {

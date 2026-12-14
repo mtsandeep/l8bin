@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::{Json, http::StatusCode, response::IntoResponse};
-use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::AppState;
+use litebin_common::error::ApiError;
 use litebin_common::types::{DeployType, ProjectStatus};
 
 use super::form::ComposeForm;
@@ -31,7 +30,7 @@ pub(super) async fn persist_compose_deploy(
     form: &ComposeForm,
     v: &ValidatedCompose,
     now: i64,
-) -> Result<PersistedCompose, axum::response::Response> {
+) -> Result<PersistedCompose, ApiError> {
     let project_id = &form.project_id;
     let compose = &v.compose;
 
@@ -39,16 +38,13 @@ pub(super) async fn persist_compose_deploy(
     let custom_domain = match form.custom_domain.as_deref() {
         None => None,
         Some(d) if d.trim().is_empty() => None,
-        Some(d) => match crate::validation::validate_custom_domain(d) {
-            Ok(canonical) => Some(canonical),
-            Err(e) => return Err((StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response()),
-        },
+        Some(d) => Some(crate::validation::validate_custom_domain(d).map_err(ApiError::bad_request)?),
     };
 
     // Acquire deploy lock
     let semaphore =
         state.project_locks.entry(project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-    let _permit = semaphore.acquire().await.unwrap();
+    let _permit = semaphore.acquire().await.map_err(|_| ApiError::internal("project deploy lock closed"))?;
 
     // Re-read the sticky node under the deploy lock so a queued redeploy sees
     // the target selected by the deploy that ran immediately before it.
@@ -74,10 +70,10 @@ pub(super) async fn persist_compose_deploy(
     {
         Ok(id) => id,
         Err(TargetPreflightError::Selection(error)) => {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": format!("{error:?}")}))).into_response());
+            return Err(ApiError::service_unavailable(format!("{error:?}")));
         }
         Err(TargetPreflightError::Eligibility(error)) => {
-            return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": error.to_string()}))).into_response());
+            return Err(ApiError::unprocessable_entity(error.to_string()));
         }
     };
 
@@ -90,20 +86,13 @@ pub(super) async fn persist_compose_deploy(
 
     // Ensure project directory exists and write compose.yaml (and optional runtime .env) to disk
     crate::routes::manage::ensure_project_dir_and_env(project_id);
-    if let Some(ref env) = form.env
-        && let Err((code, msg)) = crate::routes::env::apply_deploy_env(state, project_id, "local", env).await
-    {
-        return Err((code, Json(json!({"error": msg}))).into_response());
+    if let Some(ref env) = form.env {
+        crate::routes::env::apply_deploy_env(state, project_id, "local", env).await?;
     }
 
     let compose_path = std::path::PathBuf::from("projects").join(project_id).join("compose.yaml");
-    if let Err(e) = std::fs::write(&compose_path, &v.compose_yaml) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("failed to write compose.yaml: {e}")})),
-        )
-            .into_response());
-    }
+    std::fs::write(&compose_path, &v.compose_yaml)
+        .map_err(|e| ApiError::internal(format!("failed to write compose.yaml: {e}")))?;
 
     // Determine the public service's port for the projects row
     let public_svc = v.public_service.as_deref().map(|name| &compose.services[name]);
@@ -198,67 +187,36 @@ pub(super) async fn persist_compose_deploy(
     .await;
 
     if let Err(e) = result {
-        let is_conflict = crate::validation::is_unique_constraint(&e);
-        let status = if is_conflict { StatusCode::CONFLICT } else { StatusCode::INTERNAL_SERVER_ERROR };
-        return Err((
-            status,
-            Json(json!({"error": if is_conflict { format!("project '{}' already exists", project_id) } else { format!("database error: {e}") } })),
-        ).into_response());
+        if crate::validation::is_unique_constraint(&e) {
+            return Err(ApiError::conflict(format!("project '{}' already exists", project_id)));
+        }
+        return Err(e.into());
     }
 
     // Persist any newly approved capabilities (syncs legacy allow_* columns).
-    if let Err(e) = crate::capabilities::grant_many(&state.db, project_id, &v.pending_grants, Some(user_id)).await {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("failed to grant capabilities: {e}")})),
-        )
-            .into_response());
-    }
+    crate::capabilities::grant_many(&state.db, project_id, &v.pending_grants, Some(user_id))
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to grant capabilities: {e}")))?;
 
     // Read project back from DB
-    let project = match sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
+    let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(project_id)
         .fetch_one(&state.db)
-        .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("database error: {e}")})))
-                .into_response());
-        }
-    };
-    let docker_observe = match crate::capabilities::has_capability(
+        .await?;
+    let docker_observe = crate::capabilities::has_capability(
         &state.db,
         project_id,
         litebin_common::capabilities::ProjectCapability::DockerObserve,
     )
     .await
-    {
-        Ok(granted) => granted,
-        Err(e) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("failed to read docker-observe grant: {e}")})),
-            )
-                .into_response());
-        }
-    };
-    let host_network = match crate::capabilities::has_capability(
+    .map_err(|e| ApiError::internal(format!("failed to read docker-observe grant: {e}")))?;
+    let host_network = crate::capabilities::has_capability(
         &state.db,
         project_id,
         litebin_common::capabilities::ProjectCapability::HostNetwork,
     )
     .await
-    {
-        Ok(granted) => granted,
-        Err(e) => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("failed to read host-network grant: {e}")})),
-            )
-                .into_response());
-        }
-    };
+    .map_err(|e| ApiError::internal(format!("failed to read host-network grant: {e}")))?;
 
     // Seed project_services rows for each service in the compose file
     let target_set: Option<std::collections::HashSet<String>> =

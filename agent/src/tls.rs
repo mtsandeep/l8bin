@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use litebin_common::tls::crypto_provider;
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -21,7 +22,9 @@ pub fn build_server_tls_config(cert_path: &str, key_path: &str, ca_cert_path: &s
 
     // Build client verifier requiring cert signed by Root CA
     let client_verifier =
-        WebPkiClientVerifier::builder(Arc::new(root_store)).build().context("failed to build client verifier")?;
+        WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), Arc::new(crypto_provider()))
+            .build()
+            .context("failed to build client verifier")?;
 
     // Load server cert chain
     let server_certs: Vec<CertificateDer<'static>> = {
@@ -41,7 +44,8 @@ pub fn build_server_tls_config(cert_path: &str, key_path: &str, ca_cert_path: &s
             .into()
     };
 
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(server_certs, server_key)
         .context("failed to build ServerConfig")?;

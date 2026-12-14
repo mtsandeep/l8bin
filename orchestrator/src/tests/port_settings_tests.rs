@@ -1,17 +1,7 @@
 use axum::http::StatusCode;
 use serde_json::json;
 
-use super::helpers::{TEST_SETUP_CODE, test_server_with_db};
-
-async fn logged_in_server_with_db() -> (axum_test::TestServer, sqlx::SqlitePool) {
-    let (server, db) = test_server_with_db().await;
-    server
-        .post("/auth/register")
-        .json(&json!({"username": "portuser", "password": "pass", "setup_code": TEST_SETUP_CODE}))
-        .await;
-    server.post("/auth/login").json(&json!({"username": "portuser", "password": "pass"})).await;
-    (server, db)
-}
+use super::helpers::logged_in_server_with_db;
 
 async fn insert_project(db: &sqlx::SqlitePool, project_id: &str, deploy_type: &str) {
     let user_id: String =
@@ -45,7 +35,7 @@ async fn insert_project(db: &sqlx::SqlitePool, project_id: &str, deploy_type: &s
 
 #[tokio::test]
 async fn port_patch_updates_project_and_public_service_row() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("portuser").await;
     let project_id = "port-fix-1";
     insert_project(&db, project_id, "image").await;
 
@@ -67,7 +57,7 @@ async fn port_patch_updates_project_and_public_service_row() {
 
 #[tokio::test]
 async fn port_patch_rejected_for_compose_projects() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("portuser").await;
     let project_id = "port-compose-1";
     insert_project(&db, project_id, "compose").await;
 
@@ -77,7 +67,7 @@ async fn port_patch_rejected_for_compose_projects() {
 
 #[tokio::test]
 async fn port_patch_rejects_out_of_range() {
-    let (server, db) = logged_in_server_with_db().await;
+    let (server, db) = logged_in_server_with_db("portuser").await;
     let project_id = "port-range-1";
     insert_project(&db, project_id, "image").await;
 

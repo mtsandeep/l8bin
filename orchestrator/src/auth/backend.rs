@@ -12,6 +12,7 @@ use crate::db::models::User;
 pub enum AuthError {
     Database(sqlx::Error),
     Bcrypt(bcrypt::BcryptError),
+    Task(tokio::task::JoinError),
 }
 
 impl fmt::Display for AuthError {
@@ -19,6 +20,7 @@ impl fmt::Display for AuthError {
         match self {
             AuthError::Database(e) => write!(f, "Database error: {}", e),
             AuthError::Bcrypt(e) => write!(f, "Bcrypt error: {}", e),
+            AuthError::Task(e) => write!(f, "Background task error: {}", e),
         }
     }
 }
@@ -62,7 +64,10 @@ impl PasswordBackend {
     ) -> Result<User, AuthError> {
         let id = generate_id();
         let now = chrono::Utc::now().timestamp();
-        let password_hash = hash(password.as_bytes(), DEFAULT_COST)?;
+        let password = password.to_string();
+        let password_hash = tokio::task::spawn_blocking(move || hash(password.as_bytes(), DEFAULT_COST))
+            .await
+            .map_err(AuthError::Task)??;
 
         let user = sqlx::query_as::<_, User>(
             r#"
@@ -103,13 +108,13 @@ impl AuthnBackend for PasswordBackend {
             .fetch_optional(&self.db)
             .await?;
 
-        if let Some(user) = user
-            && verify(creds.password.as_bytes(), &user.password_hash)?
-        {
-            return Ok(Some(user));
-        }
+        let Some(user) = user else { return Ok(None) };
+        let (password, password_hash) = (creds.password, user.password_hash.clone());
+        let verified = tokio::task::spawn_blocking(move || verify(password.as_bytes(), &password_hash))
+            .await
+            .map_err(AuthError::Task)??;
 
-        Ok(None)
+        Ok(verified.then_some(user))
     }
 
     async fn get_user(&self, user_id: &UserId<Self>) -> Result<Option<Self::User>, Self::Error> {

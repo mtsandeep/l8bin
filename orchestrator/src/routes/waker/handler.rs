@@ -40,13 +40,18 @@ pub(crate) async fn resolve_request_upstream(
     resolve_local_upstream(state, project).await
 }
 
+/// A DB port for an upstream address; a stored value outside the port range falls back to HTTP's default.
+fn port_u16(port: i64) -> u16 {
+    u16::try_from(port).unwrap_or(80)
+}
+
 async fn all_service_upstreams(state: &AppState, project: &crate::db::models::Project) -> Vec<String> {
     if project.deploy_type != Some(litebin_common::types::DeployType::Compose) {
         if let Some(port) = project.internal_port {
             return vec![format!(
                 "{}:{}",
                 litebin_common::types::container_name(&project.id, "web", None),
-                port as u16
+                port_u16(port)
             )];
         }
         return Vec::new();
@@ -64,7 +69,7 @@ async fn all_service_upstreams(state: &AppState, project: &crate::db::models::Pr
             format!(
                 "{}:{}",
                 litebin_common::types::container_name(&project.id, svc_name, None),
-                port.unwrap_or(80) as u16
+                port_u16(port.unwrap_or(80))
             )
         })
         .collect()
@@ -73,7 +78,7 @@ async fn all_service_upstreams(state: &AppState, project: &crate::db::models::Pr
 async fn resolve_local_upstream(state: &AppState, project: &crate::db::models::Project) -> Option<String> {
     if project.deploy_type != Some(litebin_common::types::DeployType::Compose) {
         let port = project.internal_port?;
-        return Some(format!("{}:{}", litebin_common::types::container_name(&project.id, "web", None), port as u16));
+        return Some(format!("{}:{}", litebin_common::types::container_name(&project.id, "web", None), port_u16(port)));
     }
     let svc = sqlx::query_as::<_, (String, Option<i64>)>(
         "SELECT service_name, port FROM project_services WHERE project_id = ? AND is_public = 1 AND status = 'running' LIMIT 1",
@@ -87,7 +92,7 @@ async fn resolve_local_upstream(state: &AppState, project: &crate::db::models::P
     Some(format!(
         "{}:{}",
         litebin_common::types::container_name(&project.id, &svc_name, None),
-        port.unwrap_or(80) as u16
+        port_u16(port.unwrap_or(80))
     ))
 }
 
@@ -361,7 +366,7 @@ pub async fn wake_for_host(
                 && state.docker.is_container_running(container_id).await.unwrap_or(true)
             {
                 if let Ok(Some(actual_port)) = state.docker.inspect_mapped_port(container_id).await {
-                    let db_port = project.mapped_port.unwrap_or(0) as u16;
+                    let db_port = u16::try_from(project.mapped_port.unwrap_or(0)).unwrap_or(0);
                     if actual_port != db_port {
                         let now = chrono::Utc::now().timestamp();
                         if let Err(e) = sqlx::query("UPDATE projects SET mapped_port = ?, updated_at = ? WHERE id = ?")
@@ -384,7 +389,7 @@ pub async fn wake_for_host(
                     }
                 }
                 let _ = state.route_sync_tx.send(());
-                if let Some(port) = project.internal_port.map(|p| p as u16) {
+                if let Some(port) = project.internal_port.map(port_u16) {
                     let upstream =
                         format!("{}:{}", litebin_common::types::container_name(&project_id, "web", None), port);
                     let resp = proxy_with_retry(
@@ -481,7 +486,7 @@ pub async fn wake_for_host(
                     tracing::warn!(project_id = %project_id, error = %e, "waker: failed to sync stale Running status");
                 }
                 let container_name = litebin_common::types::container_name(&project_id, &svc_name, None);
-                let upstream = format!("{}:{}", container_name, port.unwrap_or(80) as u16);
+                let upstream = format!("{}:{}", container_name, port_u16(port.unwrap_or(80)));
                 let resp = proxy_request(
                     &state.proxy_client,
                     method.clone(),
@@ -570,9 +575,9 @@ pub async fn wake_for_host(
                 )
                 .await
                 .map(|_| ())
-                .map_err(|(status, message)| {
-                    tracing::warn!(project = %id, status = %status, error = %message, "waker: stack start failed");
-                    (status, message).into_response()
+                .map_err(|error| {
+                    tracing::warn!(project = %id, status = %error.status(), error = %error, "waker: stack start failed");
+                    (error.status(), error.message().to_string()).into_response()
                 })
             }))
         } else {
@@ -610,7 +615,7 @@ pub async fn wake_for_host(
                     },
                 )
                 .await
-                .map_err(|(s, e)| (s, e).into_response())
+                .map_err(|error| (error.status(), error.message().to_string()).into_response())
             }
             .boxed()
         };

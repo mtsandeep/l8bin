@@ -11,6 +11,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::github::{API_BASE, USER_AGENT, http};
+use litebin_common::sync;
 pub use litebin_common::version::{RELEASES_URL, REPO};
 
 const CACHE_TTL: Duration = Duration::from_secs(3600);
@@ -85,18 +86,18 @@ pub async fn latest() -> Json<LatestVersionResponse> {
     // Fresh cache serves immediately; otherwise refresh without holding the
     // lock across the request (a concurrent double fetch is harmless).
     let fresh = {
-        let cache = CACHE.lock().unwrap();
+        let cache = sync::lock(&CACHE);
         cache.as_ref().is_some_and(|c| c.fetched_at.elapsed() < CACHE_TTL)
     };
     if !fresh {
         let fetched = fetch_latest().await;
-        let mut cache = CACHE.lock().unwrap();
+        let mut cache = sync::lock(&CACHE);
         // On failure keep serving a stale entry rather than an empty answer.
         if let Some(fetched) = fetched {
             *cache = Some(fetched);
         }
     }
-    let cache = CACHE.lock().unwrap();
+    let cache = sync::lock(&CACHE);
     match cache.clone() {
         Some(c) => Json(LatestVersionResponse {
             latest_version: c.version,

@@ -1,0 +1,34 @@
+name: Audit
+
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - .cargo/audit.toml
+      - .github/workflows/audit.yml
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - .cargo/audit.toml
+      - .github/workflows/audit.yml
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit dependencies
+        run: cargo audit

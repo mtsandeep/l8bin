@@ -183,13 +183,14 @@ fn status(out: &Out) -> Result<()> {
             payload["server"] = json!(server);
         }
         SetupState::PairingPending { .. } => {
-            let p = pairing.as_ref().unwrap();
-            payload["pairing"] = json!({
-                "server": p.server,
-                "user_code": p.user_code,
-                "approval_url": p.approval_url(),
-                "expires_at": p.expires_at,
-            });
+            if let Some(p) = pairing.as_ref() {
+                payload["pairing"] = json!({
+                    "server": p.server,
+                    "user_code": p.user_code,
+                    "approval_url": p.approval_url(),
+                    "expires_at": p.expires_at,
+                });
+            }
         }
         _ => {}
     }

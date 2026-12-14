@@ -26,3 +26,25 @@ pub fn disk_space() -> (u64, u64) {
         }
     }
 }
+
+/// Wait for Ctrl+C, or SIGTERM on Unix, so a container stop shuts the process down.
+pub async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = sigterm.recv() => {},
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to install the SIGTERM handler; only Ctrl+C will stop this process");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

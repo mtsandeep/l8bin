@@ -143,13 +143,13 @@ pub fn teardown_instance(
     let state = state.clone();
     let project_id = project_id.to_string();
     Box::pin(async move {
-        if let Err((code, message)) = crate::routes::manage::handlers::delete_project(
+        if let Err(error) = crate::routes::manage::handlers::delete_project(
             axum::extract::State(state),
             axum::extract::Path(project_id.clone()),
         )
         .await
         {
-            tracing::warn!(project = project_id, status = %code, error = %message, "demo: instance teardown failed");
+            tracing::warn!(project = project_id, status = %error.status(), error = %error, "demo: instance teardown failed");
         }
     })
 }

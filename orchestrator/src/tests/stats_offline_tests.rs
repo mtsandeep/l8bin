@@ -2,20 +2,10 @@
 //! Its projects are served from DB state and the response returns fast.
 
 use axum::http::StatusCode;
-use axum_test::TestServer;
+
 use sqlx::SqlitePool;
 
-use crate::tests::helpers::{TEST_SETUP_CODE, test_server_with_db};
-
-async fn login(server: &TestServer) {
-    server
-        .post("/auth/register")
-        .json(
-            &serde_json::json!({"username": "tester", "password": "test-password-123", "setup_code": TEST_SETUP_CODE}),
-        )
-        .await;
-    server.post("/auth/login").json(&serde_json::json!({"username": "tester", "password": "test-password-123"})).await;
-}
+use crate::tests::helpers::{login, test_server_with_db};
 
 async fn insert_dead_node(db: &SqlitePool) {
     let now = chrono::Utc::now().timestamp();
@@ -64,7 +54,7 @@ async fn insert_remote_project(db: &SqlitePool) {
 #[tokio::test]
 async fn stats_skips_offline_node_and_returns_fast() {
     let (server, db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     insert_dead_node(&db).await;
     insert_remote_project(&db).await;
 
@@ -87,7 +77,7 @@ async fn stats_skips_offline_node_and_returns_fast() {
 #[tokio::test]
 async fn stats_second_poll_served_from_cache() {
     let (server, _db) = test_server_with_db().await;
-    login(&server).await;
+    login(&server, "tester").await;
     insert_dead_node(&_db).await;
     insert_remote_project(&_db).await;
 

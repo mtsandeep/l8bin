@@ -1,14 +1,13 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
 };
 use axum_login::AuthSession;
 use serde_json::json;
 
 use crate::AppState;
 use crate::auth::backend::PasswordBackend;
+use litebin_common::error::ApiError;
 
 #[utoipa::path(
     delete,
@@ -30,20 +29,21 @@ pub async fn delete_volume(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Path((project_id, name)): Path<(String, String)>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Authentication required"}))).into_response();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
     }
 
     let scoped = litebin_common::types::scope_volume_source(&name, &project_id);
 
-    if let Err(e) = state.docker.remove_volume_by_name(&scoped).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("Failed to remove volume: {e}")})))
-            .into_response();
-    }
+    state
+        .docker
+        .remove_volume_by_name(&scoped)
+        .await
+        .map_err(|e| ApiError::internal(format!("Failed to remove volume: {e}")))?;
 
     tracing::info!(project = %project_id, volume = %scoped, "volume deleted");
-    (StatusCode::OK, Json(json!({"deleted": scoped}))).into_response()
+    Ok(Json(json!({"deleted": scoped})))
 }
 
 #[utoipa::path(
@@ -65,9 +65,9 @@ pub async fn delete_all_volumes(
     auth_session: AuthSession<PasswordBackend>,
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> impl IntoResponse {
-    if auth_session.user.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Authentication required"}))).into_response();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("Authentication required"));
     }
 
     // Collect all scoped volume names for the project
@@ -90,5 +90,5 @@ pub async fn delete_all_volumes(
     }
 
     tracing::info!(project = %project_id, count = deleted.len(), "all volumes deleted");
-    (StatusCode::OK, Json(json!({"deleted": deleted}))).into_response()
+    Ok(Json(json!({"deleted": deleted})))
 }

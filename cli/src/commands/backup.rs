@@ -8,16 +8,6 @@ use crate::ci::CiMode;
 use crate::config;
 use crate::out::{self, Out};
 
-/// Map 403s (embedded in api_* error text) to an admin-pairing hint.
-fn map_admin_err(e: anyhow::Error) -> anyhow::Error {
-    let msg = format!("{e:#}");
-    if msg.contains("(403") {
-        out::fail(msg, "admin scope required: l8b login --server <url> --pair (pick admin when approving)")
-    } else {
-        e
-    }
-}
-
 fn target(server_flag: Option<&str>, token_flag: Option<&str>) -> Result<(reqwest::Client, String)> {
     let cfg = config::CliConfig::load(server_flag, token_flag);
     let target = auth::resolve_target(&cfg, std::path::Path::new("."))?;
@@ -95,7 +85,7 @@ fn print_status(status: &serde_json::Value) {
 /// `l8b backup status`
 pub(crate) async fn status(server_flag: Option<&str>, token_flag: Option<&str>, out: &Out) -> Result<()> {
     let (client, server) = target(server_flag, token_flag)?;
-    let v = auth::api_get(&client, &server, "/backup/status").await.map_err(map_admin_err)?;
+    let v = auth::api_get(&client, &server, "/backup/status").await.map_err(auth::map_admin_err)?;
     out.ok(&v);
     if !out.json {
         print_status(&v);
@@ -107,8 +97,9 @@ pub(crate) async fn status(server_flag: Option<&str>, token_flag: Option<&str>, 
 pub(crate) async fn enable(server_flag: Option<&str>, token_flag: Option<&str>, out: &Out) -> Result<()> {
     let (client, server) = target(server_flag, token_flag)?;
     out.note("Enabling backup (pulls the litestream image on first run — may take ~30s)…");
-    let v =
-        auth::api_post_json(&client, &server, "/backup/enable", &serde_json::json!({})).await.map_err(map_admin_err)?;
+    let v = auth::api_post_json(&client, &server, "/backup/enable", &serde_json::json!({}))
+        .await
+        .map_err(auth::map_admin_err)?;
     out.ok(&v);
     if !out.json {
         print_status(&v["status"]);
@@ -141,7 +132,7 @@ pub(crate) async fn disable(
     let (client, server) = target(server_flag, token_flag)?;
     let v = auth::api_post_json(&client, &server, "/backup/disable", &serde_json::json!({}))
         .await
-        .map_err(map_admin_err)?;
+        .map_err(auth::map_admin_err)?;
     out.ok(&v);
     if !out.json {
         println!("Backup disabled.");
@@ -181,7 +172,7 @@ pub(crate) async fn add_s3(
         "access_key_id": args.access_key.trim(),
         "secret_access_key": args.secret_key.trim(),
     });
-    let mut v = auth::api_post_json(&client, &server, "/backup/s3", &body).await.map_err(map_admin_err)?;
+    let mut v = auth::api_post_json(&client, &server, "/backup/s3", &body).await.map_err(auth::map_admin_err)?;
     if v["existing_files"].as_bool().unwrap_or(false) {
         let label = "Destination already holds backup files; start a new backup alongside them?";
         if !args.yes && !confirm_or_yes(label, false, ci_mode, out)? {
@@ -202,7 +193,7 @@ pub(crate) async fn add_s3(
             }),
         )
         .await
-        .map_err(map_admin_err)?;
+        .map_err(auth::map_admin_err)?;
     }
     let result = AddS3Result {
         s3_configured: v["status"]["s3"]["configured"].as_bool().unwrap_or(false),
@@ -228,7 +219,7 @@ pub(crate) async fn remove_s3(
         return Ok(());
     }
     let (client, server) = target(server_flag, token_flag)?;
-    let v = auth::api_delete(&client, &server, "/backup/s3").await.map_err(map_admin_err)?;
+    let v = auth::api_delete(&client, &server, "/backup/s3").await.map_err(auth::map_admin_err)?;
     out.ok(&v);
     if !out.json {
         println!("S3 replica removed.");
@@ -261,7 +252,7 @@ pub(crate) async fn restore(
         }
         auth::api_post_json(&client, &server, "/backup/restore-point", &serde_json::json!({ "point_id": point_id }))
             .await
-            .map_err(map_admin_err)?;
+            .map_err(auth::map_admin_err)?;
         #[derive(Serialize)]
         struct PointRestoreResult {
             restarting: bool,
@@ -283,7 +274,7 @@ pub(crate) async fn restore(
         }
         auth::api_post_json(&client, &server, "/backup/restore-local", &serde_json::json!({ "date": date }))
             .await
-            .map_err(map_admin_err)?;
+            .map_err(auth::map_admin_err)?;
         #[derive(Serialize)]
         struct LocalRestoreResult {
             restarting: bool,
@@ -308,7 +299,7 @@ pub(crate) async fn restore(
 
     auth::api_post_json(&client, &server, "/backup/restore", &serde_json::json!({ "timestamp": when }))
         .await
-        .map_err(map_admin_err)?;
+        .map_err(auth::map_admin_err)?;
 
     #[derive(Serialize)]
     struct RestoreResult {
@@ -344,7 +335,7 @@ pub(crate) async fn revert(
     let (client, server) = target(server_flag, token_flag)?;
     auth::api_post_json(&client, &server, "/backup/revert-restore", &serde_json::json!({}))
         .await
-        .map_err(map_admin_err)?;
+        .map_err(auth::map_admin_err)?;
 
     #[derive(Serialize)]
     struct RevertResult {

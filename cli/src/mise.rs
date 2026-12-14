@@ -1,9 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
 
 use crate::config::MAX_RETRIES;
+use crate::fs::find_file;
 
 /// Fallback mise version if we can't fetch from Railpack source.
 /// As of Railpack v0.23.0 the actual version is 2026.3.17.
@@ -136,21 +137,4 @@ async fn download_and_install(version: &str, binary_name: &str, ci_mode: bool) -
     let _ = std::fs::remove_dir_all(&extract_dir);
 
     Ok(())
-}
-
-fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.file_name().map(|n| n == name).unwrap_or(false) {
-                return Some(path);
-            }
-            if path.is_dir()
-                && let Some(found) = find_file(&path, name)
-            {
-                return Some(found);
-            }
-        }
-    }
-    None
 }

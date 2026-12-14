@@ -2,16 +2,15 @@
 //! Project-scoped tokens are confined to their own project's paths.
 
 use axum::{
-    Json,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use axum_login::AuthSession;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use litebin_common::error::ApiError;
 use litebin_common::types::TokenScope;
 
 use crate::AppState;
@@ -25,14 +24,6 @@ pub struct TokenContext {
     pub project_id: Option<String>,
     pub token_id: String,
     pub token_name: Option<String>,
-}
-
-fn unauthorized(message: &str) -> Response {
-    (StatusCode::UNAUTHORIZED, Json(json!({"error": message}))).into_response()
-}
-
-fn forbidden(message: &str) -> Response {
-    (StatusCode::FORBIDDEN, Json(json!({"error": message}))).into_response()
 }
 
 /// Look up a Bearer token by hash. Validates expiry only; scope and project
@@ -88,9 +79,9 @@ async fn authorize(
     auth_session: &AuthSession<PasswordBackend>,
     state: &AppState,
     request: &mut axum::extract::Request,
-) -> Result<(), Response> {
+) -> Result<(), ApiError> {
     // Session always passes.
-    if auth_session.user.is_some() {
+    if auth_session.user().await.is_some() {
         return Ok(());
     }
 
@@ -103,15 +94,15 @@ async fn authorize(
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.starts_with("Bearer "));
             return Err(if has_bearer {
-                unauthorized("Invalid or expired deploy token")
+                ApiError::unauthorized("Invalid or expired deploy token")
             } else {
-                unauthorized("Authentication required. Use session login or provide a deploy token.")
+                ApiError::unauthorized("Authentication required. Use session login or provide a deploy token.")
             });
         }
     };
 
     if token.scope < required {
-        return Err(forbidden(&format!(
+        return Err(ApiError::forbidden(format!(
             "deploy token scope '{}' is insufficient; this endpoint requires '{}'",
             token.scope, required
         )));
@@ -120,7 +111,7 @@ async fn authorize(
     if let Some(bound) = &token.project_id {
         let path = request.uri().path();
         if !path_allows_project_token(path, bound) {
-            return Err(forbidden(&format!(
+            return Err(ApiError::forbidden(format!(
                 "deploy token is scoped to project '{bound}' and cannot access this endpoint"
             )));
         }
@@ -147,7 +138,7 @@ macro_rules! scope_guard {
         ) -> Response {
             match authorize($required, &auth_session, &state, &mut request).await {
                 Ok(()) => next.run(request).await,
-                Err(response) => response,
+                Err(error) => error.into_response(),
             }
         }
     };

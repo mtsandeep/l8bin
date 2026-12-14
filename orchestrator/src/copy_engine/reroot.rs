@@ -48,20 +48,20 @@ async fn reroot_inner(
     in_path: &Path,
     out_path: &Path,
 ) -> anyhow::Result<ByteStream> {
-    // 1. Spool the incoming stream.
+    // Spool the incoming stream.
     let mut reader = StreamReader::new(tar.map(std::io::Result::Ok));
     {
         let mut file = tokio::fs::File::create(in_path).await?;
         tokio::io::copy(&mut reader, &mut file).await?;
     }
 
-    // 2. Rewrite off the async runtime.
+    // Rewrite off the async runtime.
     let (old, new) = (old_id.to_string(), new_id.to_string());
     let (in_p, out_p) = (in_path.to_path_buf(), out_path.to_path_buf());
     tokio::task::spawn_blocking(move || rewrite_sync(&in_p, &out_p, &old, &new, include_env)).await??;
     let _ = tokio::fs::remove_file(in_path).await;
 
-    // 3. Stream the result, deleting the spool once consumed.
+    // Stream the result, deleting the spool once consumed.
     let file = tokio::fs::File::open(out_path).await?;
     let cleanup = out_path.to_path_buf();
     let stream = tokio_util::io::ReaderStream::new(file).map(|chunk| chunk.unwrap_or_default()).chain(

@@ -7,10 +7,10 @@ use axum::{
     Json,
     extract::{Query, State},
     http::StatusCode,
-    response::IntoResponse,
 };
 use axum_login::AuthSession;
 use litebin_common::{
+    error::ApiError,
     scan::{ScanGroup, ScanResult},
     types::Node,
 };
@@ -38,7 +38,10 @@ pub struct ScanQuery {
     tag = "scan",
     security(("session_auth" = []))
 )]
-pub async fn scan_containers(State(state): State<AppState>, Query(q): Query<ScanQuery>) -> impl IntoResponse {
+pub async fn scan_containers(
+    State(state): State<AppState>,
+    Query(q): Query<ScanQuery>,
+) -> Result<Json<ScanResult>, ApiError> {
     let node_id = q.node_id.as_deref().unwrap_or("all");
 
     // ── Local scan ──────────────────────────────────────────────────────────
@@ -62,12 +65,7 @@ pub async fn scan_containers(State(state): State<AppState>, Query(q): Query<Scan
             .unwrap_or_default()
     } else if node_id != "local" {
         // Specific agent node
-        match get_node_from_db(&state.db, node_id).await {
-            Ok(n) => vec![n],
-            Err((_, msg)) => {
-                return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": msg }))).into_response();
-            }
-        }
+        vec![get_node_from_db(&state.db, node_id).await?]
     } else {
         Vec::new()
     };
@@ -103,7 +101,7 @@ pub async fn scan_containers(State(state): State<AppState>, Query(q): Query<Scan
         nodes_map.insert(nid, groups);
     }
 
-    (StatusCode::OK, Json(ScanResult { local: local_groups, nodes: nodes_map })).into_response()
+    Ok(Json(ScanResult { local: local_groups, nodes: nodes_map }))
 }
 
 // ── Import ────────────────────────────────────────────────────────────────────
@@ -163,13 +161,10 @@ pub async fn import_containers(
     State(state): State<AppState>,
     auth_session: AuthSession<PasswordBackend>,
     Json(req): Json<ImportRequest>,
-) -> impl IntoResponse {
-    let user_id = match auth_session.user {
+) -> Result<(StatusCode, Json<ImportResponse>), ApiError> {
+    let user_id = match auth_session.user().await {
         Some(u) => u.id.clone(),
-        None => {
-            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "not authenticated" })))
-                .into_response();
-        }
+        None => return Err(ApiError::unauthorized("not authenticated")),
     };
     let mut imported = Vec::new();
     let mut global_errors = Vec::new();
@@ -183,7 +178,7 @@ pub async fn import_containers(
     }
     // If there were duplicates, return early — don't import any
     if !global_errors.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(ImportResponse { imported, errors: global_errors })).into_response();
+        return Ok((StatusCode::BAD_REQUEST, Json(ImportResponse { imported, errors: global_errors })));
     }
 
     for group in req.groups {
@@ -201,5 +196,5 @@ pub async fn import_containers(
         }
     }
 
-    (StatusCode::OK, Json(ImportResponse { imported, errors: global_errors })).into_response()
+    Ok((StatusCode::OK, Json(ImportResponse { imported, errors: global_errors })))
 }

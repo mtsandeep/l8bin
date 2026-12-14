@@ -1,10 +1,11 @@
-use axum::{Json, extract::Path, extract::Query, extract::State, http::StatusCode};
+use axum::{Json, extract::Path, extract::Query, extract::State};
 
 use super::super::manage::get_node_from_db;
 use super::helpers::logs_use_service_selection;
 use super::types::{DeployLogsResponse, LogsQuery, LogsResponse};
 use crate::AppState;
 use crate::nodes;
+use litebin_common::error::{ApiError, error_message};
 
 #[utoipa::path(
     get,
@@ -28,13 +29,12 @@ pub async fn project_logs(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Query(query): Query<LogsQuery>,
-) -> Result<Json<LogsResponse>, (StatusCode, String)> {
+) -> Result<Json<LogsResponse>, ApiError> {
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, format!("project '{}' not found", project_id)))?;
+        .await?
+        .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
 
     let tail = query.tail.unwrap_or(100);
 
@@ -47,11 +47,10 @@ pub async fn project_logs(
                     .bind(&project_id)
                     .bind(svc)
                     .fetch_optional(&state.db)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+                    .await?;
             match row.and_then(|(cid,)| cid) {
                 Some(cid) => (cid, Some(svc.clone())),
-                None => return Err((StatusCode::NOT_FOUND, format!("service '{}' not found", svc))),
+                None => return Err(ApiError::not_found(format!("service '{}' not found", svc))),
             }
         } else {
             // Default to public service
@@ -60,8 +59,7 @@ pub async fn project_logs(
             )
             .bind(&project_id)
             .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+            .await?;
             match row.and_then(|(cid, name)| cid.map(|c| (c, name))) {
                 Some((cid, name)) => (cid, name),
                 None => {
@@ -72,44 +70,41 @@ pub async fn project_logs(
                     .bind(&project_id)
                     .fetch_optional(&state.db)
                     .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
+                    ?;
                     match row2.and_then(|(cid, name)| cid.map(|c| (c, name))) {
                         Some((cid, name)) => (cid, name),
-                        None => return Err((StatusCode::BAD_REQUEST, "no running service containers".to_string())),
+                        None => return Err(ApiError::bad_request("no running service containers".to_string())),
                     }
                 }
             }
         }
     } else {
         // Single-service
-        let cid = project
-            .container_id
-            .as_deref()
-            .ok_or((StatusCode::BAD_REQUEST, "no container id".to_string()))?
-            .to_string();
+        let cid =
+            project.container_id.as_deref().ok_or(ApiError::bad_request("no container id".to_string()))?.to_string();
         (cid, None)
     };
 
     let is_remote = project.node_id.as_deref().map(|n| n != "local").unwrap_or(false);
 
     let lines = if is_remote {
-        let node_id = project.node_id.as_deref().unwrap();
+        let node_id = project.node_id.as_deref().unwrap_or("");
         // Offline node: fail fast instead of timing out on every poll.
         if !crate::routes::manage::node_is_online(&state.db, node_id).await {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, format!("node '{node_id}' is offline")));
+            return Err(ApiError::service_unavailable(format!("node '{node_id}' is offline")));
         }
         let client = nodes::client::get_node_client(&state.node_clients, node_id)
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, format!("node client unavailable: {e}")))?;
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
         let node = get_node_from_db(&state.db, node_id).await?;
         let agent = nodes::client::AgentClient::new(client, &node, &state.config);
 
         let body = match agent.container_logs(&container_id, Some(tail)).await {
             Ok(body) => body,
             Err(nodes::client::AgentClientError::Status { body, .. }) => {
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("agent logs failed: {body}")));
+                return Err(ApiError::internal(format!("agent logs failed: {}", error_message(&body))));
             }
             Err(e) => {
-                return Err((StatusCode::SERVICE_UNAVAILABLE, format!("agent unreachable: {e}")));
+                return Err(ApiError::service_unavailable(format!("agent unreachable: {e}")));
             }
         };
 
@@ -119,7 +114,7 @@ pub async fn project_logs(
             .docker
             .container_logs(&container_id, tail)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("logs error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("logs error: {e}")))?
     };
 
     Ok(Json(LogsResponse { project_id, service_name, lines }))

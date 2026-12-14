@@ -53,10 +53,9 @@ mod prop_tests {
         .unwrap();
     }
 
-    /// Simulate the janitor's filtering logic directly against the DB:
-    /// 1. Query running projects with auto_stop_enabled = 1
-    /// 2. Apply the per-project idle check
-    /// 3. Mark matching projects as stopped
+    /// Simulate the janitor's filtering logic directly against the DB: query
+    /// running projects with auto_stop_enabled = 1, apply the per-project idle
+    /// check, and mark matching projects as stopped.
     ///
     /// This mirrors the logic in `sweep()` without requiring Docker or Caddy.
     async fn run_sweep_logic(db: &SqlitePool) {

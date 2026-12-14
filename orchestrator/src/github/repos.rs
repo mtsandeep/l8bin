@@ -138,7 +138,7 @@ impl GitHubClient {
         let mut raw = first.repositories.unwrap_or_default();
 
         let pages = total_count
-            .map(|total| (total.max(0) as u64).div_ceil(PER_PAGE as u64) as u32)
+            .map(|total| u32::try_from((total.max(0) as u64).div_ceil(PER_PAGE as u64)).unwrap_or(MAX_PAGES))
             .unwrap_or(1)
             .clamp(1, MAX_PAGES);
         if pages > 1 {
@@ -259,7 +259,10 @@ impl GitHubClient {
             404 => Ok(None),
             status => {
                 let body = resp.text().await.unwrap_or_default();
-                Err(GitHubApiError::from_response(reqwest::StatusCode::from_u16(status).unwrap(), &body))
+                Err(GitHubApiError::from_response(
+                    reqwest::StatusCode::from_u16(status).unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+                    &body,
+                ))
             }
         }
     }

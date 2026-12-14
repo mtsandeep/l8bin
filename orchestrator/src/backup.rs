@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use serde::Serialize;
 
 use crate::routes::global_settings::get_setting;
+use litebin_common::sync;
 
 pub const SIDECAR_CONTAINER_NAME: &str = "litebin-backup";
 /// When the s3/r2 destination was first configured (RFC 3339) — restore-coverage
@@ -128,6 +129,7 @@ pub fn generate_litestream_yml(s3: &S3Config) -> String {
         }
     };
     let yml = LitestreamYml { dbs: vec![DbConfig { path: SIDECAR_DB_PATH.to_string(), replicas: vec![replica] }] };
+    #[allow(clippy::expect_used)] // plain strings and numbers; serialization cannot fail
     serde_yaml::to_string(&yml).expect("litestream yml serializes")
 }
 
@@ -291,7 +293,7 @@ pub fn spawn_destination_probes(
                         if last_error.elapsed() >= std::time::Duration::from_secs(60) {
                             last_error = std::time::Instant::now();
                             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                            let mut guard = health.write().expect("destination health lock");
+                            let mut guard = sync::write(&health);
                             let failing_since = guard.as_ref().and_then(|h| h.failing_since.clone()).unwrap_or(now);
                             *guard = Some(DestinationHealth {
                                 ok: false,
@@ -306,7 +308,7 @@ pub fn spawn_destination_probes(
                         && last_recover.elapsed() >= std::time::Duration::from_secs(60)
                     {
                         last_recover = std::time::Instant::now();
-                        let mut guard = health.write().expect("destination health lock");
+                        let mut guard = sync::write(&health);
                         if guard.as_ref().is_some_and(|h| !h.ok) {
                             *guard = Some(DestinationHealth {
                                 ok: true,
@@ -331,7 +333,7 @@ pub fn spawn_destination_probes(
                 secret_access_key: setting_or_default(&db, SETTING_S3_SECRET_KEY).await,
             };
             if !enabled || !s3.is_configured() {
-                *health.write().expect("destination health lock") = None;
+                *sync::write(&health) = None;
                 tokio::time::sleep(std::time::Duration::from_secs(900)).await;
                 continue;
             }
@@ -349,11 +351,10 @@ pub fn spawn_destination_probes(
                 tracing::warn!(detail = ?detail, "backup: destination health probe failed");
             }
             let failing_since = {
-                let guard = health.read().expect("destination health lock");
+                let guard = sync::read(&health);
                 if ok { None } else { guard.as_ref().and_then(|h| h.failing_since.clone()) }
             };
-            *health.write().expect("destination health lock") =
-                Some(DestinationHealth { ok, checked_at, failing_since, detail });
+            *sync::write(&health) = Some(DestinationHealth { ok, checked_at, failing_since, detail });
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(900)) => {}
                 _ = notify.notified() => {}
@@ -538,7 +539,9 @@ pub async fn take_named_point(
         .await?
         .last_insert_rowid();
     let file = point_file(data_dir, id);
-    std::fs::create_dir_all(file.parent().expect("point dir has a parent"))?;
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     if let Err(e) = sqlx::query("VACUUM INTO ?").bind(file.to_string_lossy().to_string()).execute(db).await {
         let _ = sqlx::query("DELETE FROM backup_points WHERE id = ?").bind(id).execute(db).await;
         anyhow::bail!("point snapshot failed: {e}");

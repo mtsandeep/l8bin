@@ -41,11 +41,12 @@ impl ComposeFile {
             order.push(current.clone());
             if let Some(deps) = dependents.get(&current) {
                 for dep in deps {
-                    let deg = in_degree.get_mut(dep).unwrap();
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push(dep.clone());
-                        queue.sort();
+                    if let Some(deg) = in_degree.get_mut(dep) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            queue.push(dep.clone());
+                            queue.sort();
+                        }
                     }
                 }
             }
@@ -95,10 +96,11 @@ impl ComposeFile {
             for svc in &current_level {
                 if let Some(deps) = dependents.get(svc) {
                     for dep in deps {
-                        let deg = in_degree.get_mut(dep).unwrap();
-                        *deg -= 1;
-                        if *deg == 0 {
-                            next_level.push(dep.clone());
+                        if let Some(deg) = in_degree.get_mut(dep) {
+                            *deg -= 1;
+                            if *deg == 0 {
+                                next_level.push(dep.clone());
+                            }
                         }
                     }
                 }
@@ -141,10 +143,10 @@ impl ComposeFile {
     }
 
     /// Detect the public service. Priority:
-    /// 1. Service with label `litebin.public=true`
-    /// 2. Service exposing port 80 or 443
-    /// 3. Service exposing any port (first one with a port)
-    /// 4. None (error)
+    /// 1. Service with label `litebin.public=true` (more than one is an error)
+    /// 2. The only service exposing port 80 or 443
+    /// 3. The only service exposing any port
+    /// 4. None of these: `Ok(None)` (internal-only projects)
     pub fn detect_public_service(&self) -> Result<Option<String>> {
         // Priority 1: explicit label
         let labeled: Vec<&String> =

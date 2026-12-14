@@ -2,6 +2,7 @@ use axum::{Json, extract::State, http::StatusCode};
 use serde_json::Value;
 
 use crate::AgentState;
+use litebin_common::sync;
 
 /// POST /caddy/sync
 /// Receives a full Caddy JSON config from the orchestrator, persists it to disk,
@@ -18,7 +19,7 @@ pub async fn sync_caddy(State(state): State<AgentState>, Json(config): Json<Valu
     // Persist the orchestrator-pushed base (raw) to state + file, so
     // rebuild_local_caddy can use it as a base later.
     {
-        let mut guard = state.last_caddy_config.write().unwrap();
+        let mut guard = sync::write(&state.last_caddy_config);
         *guard = Some(config.clone());
     }
     crate::save_caddy_config_to_file(&config);

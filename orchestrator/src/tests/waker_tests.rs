@@ -154,7 +154,7 @@ async fn wake_wait_endpoint_reports_guard_outcome() {
     guard.finish(true);
     state.wake_guards.insert("guarded-proj".to_string(), guard);
 
-    let server = TestServer::new(super::helpers::build_router(state)).unwrap();
+    let server = TestServer::new(super::helpers::build_router(state));
     let resp = server
         .get("/__l8b_wake_wait")
         .add_header(axum::http::header::HOST, "guarded-proj.localhost")

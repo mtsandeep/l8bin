@@ -90,8 +90,10 @@ pub fn pick_server(
                     let auth = raw_token.map(bearer).or_else(|| cred.auth_header()).unwrap_or_default();
                     return Ok((server, auth));
                 }
-                None if raw_token.is_some() => return Ok((server, bearer(raw_token.unwrap()))),
                 None => {
+                    if let Some(token) = raw_token {
+                        return Ok((server, bearer(token)));
+                    }
                     return Err(crate::out::fail(
                         login_msg.replace("{server}", &server),
                         login_hint_env(Some(&server)),
@@ -155,7 +157,7 @@ pub async fn login_password(server: &str) -> Result<()> {
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("login failed ({}): {}", status, body);
+        anyhow::bail!("login failed ({}): {}", status, litebin_common::error::error_message(&body));
     }
 
     let cookie =
@@ -196,7 +198,7 @@ pub async fn start_pairing(server: &str, scope: &str, client_name: &str) -> Resu
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("failed to start pairing ({}): {}", status, body);
+        anyhow::bail!("failed to start pairing ({}): {}", status, litebin_common::error::error_message(&body));
     }
     let start: serde_json::Value = resp.json().await.context("invalid pairing response")?;
     let device_code = start["device_code"].as_str().context("missing device_code")?.to_string();
@@ -264,7 +266,7 @@ pub async fn login(server: &str, suggested_scope: &str) -> Result<()> {
     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         let open_browser = dialoguer::Select::new()
             .with_prompt("How do you want to open it?")
-            .items(&["Open in my browser", "I'll copy the link myself"])
+            .items(["Open in my browser", "I'll copy the link myself"])
             .default(0)
             .interact()?
             == 0;
@@ -314,7 +316,7 @@ pub async fn login_interactive(server: &str, suggested_scope: &str) -> Result<()
     let methods = ["Approve from the dashboard (recommended)", "Username and password"];
     let use_password = dialoguer::Select::new()
         .with_prompt("How do you want to authenticate?")
-        .items(&methods)
+        .items(methods)
         .default(0)
         .interact()?
         == 1;
@@ -370,6 +372,16 @@ pub async fn session_get(client: &reqwest::Client, server: &str, path: &str) -> 
     }
 
     Ok(json)
+}
+
+/// Map 403s (embedded in the api_* error text) to an admin-pairing hint.
+pub fn map_admin_err(e: anyhow::Error) -> anyhow::Error {
+    let msg = format!("{e:#}");
+    if msg.contains("(403") {
+        crate::out::fail(msg, "admin scope required: l8b login --server <url> --pair (pick admin when approving)")
+    } else {
+        e
+    }
 }
 
 /// GET from the API using the client's baked-in auth (token or session).

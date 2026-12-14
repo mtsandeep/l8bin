@@ -177,16 +177,16 @@ impl DockerManager {
         let mut exposed_ports = Vec::new();
         for port in &spec.ports {
             let key = format!("{}/{}", port.container_port, port.protocol);
-            port_bindings.entry(key.clone()).or_insert_with(|| {
+            let bindings = port_bindings.entry(key.clone()).or_insert_with(|| {
                 exposed_ports.push(key.clone());
                 Some(Vec::new())
             });
-            port_bindings.get_mut(&key).expect("just inserted").as_mut().expect("just initialized").push(
-                bollard::models::PortBinding {
+            if let Some(bindings) = bindings.as_mut() {
+                bindings.push(bollard::models::PortBinding {
                     host_ip: Some(port.host_ip.clone()),
                     host_port: Some(port.host_port.to_string()),
-                },
-            );
+                });
+            }
         }
 
         let create_body = ContainerCreateBody {
@@ -295,7 +295,7 @@ impl DockerManager {
             loop {
                 let since = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i32)
+                    .map(|d| i32::try_from(d.as_secs()).unwrap_or(i32::MAX))
                     .unwrap_or(0);
                 let options = bollard::query_parameters::LogsOptions {
                     follow: true,
