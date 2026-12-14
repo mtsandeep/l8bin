@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.39] - 2026-12-14
+
 ### Added
 
 - **Read-only compose viewer** — the App settings popover shows the master's stored `compose.yaml` (comments and formatting preserved) with `environment`, `build.args`, and sensitive `labels` values redacted, plus the host path for SSH edits. Also available to read-scoped tokens via `GET /projects/{id}/compose`.
