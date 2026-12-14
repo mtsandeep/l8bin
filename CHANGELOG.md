@@ -29,6 +29,8 @@ All notable changes to this project will be documented in this file.
 - **Server errors are no longer silent** — every 5xx from the orchestrator or an agent is logged with its request, status and message. Errors passed on from an agent or printed by the CLI now show the server's reason instead of raw JSON.
 - **A database failure answered 404 or 400** — on the container-scan and registry endpoints it is now a 500, and a duplicate registry name gets a message that says so.
 - **A failed multi-service start cleans up after a panicked service** — the rollback now still sees the containers a panicked task started.
+- **Remote node volume stats queries used relative paths** — `AgentClient` volume-usage and anonymous-volume lookups now prepend the agent base URL, fixing silent failures when polling remote node stats.
+- **CLI `--json` leaked human output** — `l8b env push --json` (including MCP `env_push`) and `l8b status --json` (without `--project`) now emit a single JSON object on stdout, and `env push --apply` formats the project ID in its pending-start message.
 
 ## [0.4.38] - 2026-12-10
 

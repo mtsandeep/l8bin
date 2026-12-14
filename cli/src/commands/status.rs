@@ -20,8 +20,8 @@ pub(crate) async fn run(
     out: &Out,
 ) -> Result<()> {
     let Some(project_id) = args.project else {
-        // No project: CLI/server info (human-oriented)
-        show_server_status(server_flag, token_flag).await?;
+        // No project: CLI/server info
+        show_server_status(server_flag, token_flag, out).await?;
         return Ok(());
     };
 
@@ -89,18 +89,43 @@ fn finish(result: &status::StatusResult, healthy_ok: Option<bool>, wait: bool, o
     std::process::exit(1);
 }
 
+#[derive(serde::Serialize)]
+struct ServerStatusPayload {
+    cli_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cli_latest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
+    logged_in_servers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update_available: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes: Option<Vec<serde_json::Value>>,
+}
+
 /// `l8b status` without a project — CLI/server configuration overview.
-async fn show_server_status(server_flag: Option<&str>, token_flag: Option<&str>) -> Result<()> {
+async fn show_server_status(server_flag: Option<&str>, token_flag: Option<&str>, out: &Out) -> Result<()> {
     use colored::Colorize;
 
     let cli_ver = env!("CARGO_PKG_VERSION");
     let cli_latest = super::update::latest_stable_within(2).await;
-    if let Some(ref rel) = cli_latest
-        && litebin_common::version::is_newer_stable(cli_ver, &rel.version)
-    {
-        println!("l8b v{}  {}", cli_ver, format!("(update available: v{} — run 'l8b update')", rel.version).yellow());
-    } else {
-        println!("l8b v{}", cli_ver);
+    let cli_update = cli_latest
+        .as_ref()
+        .filter(|rel| litebin_common::version::is_newer_stable(cli_ver, &rel.version))
+        .map(|rel| rel.version.clone());
+
+    if !out.json {
+        if let Some(ref latest) = cli_update {
+            println!("l8b v{}  {}", cli_ver, format!("(update available: v{} — run 'l8b update')", latest).yellow());
+        } else {
+            println!("l8b v{}", cli_ver);
+        }
     }
 
     let cfg = config::CliConfig::load(server_flag, token_flag);
@@ -108,11 +133,25 @@ async fn show_server_status(server_flag: Option<&str>, token_flag: Option<&str>)
     let logged_in = store.logged_in_servers();
 
     if logged_in.is_empty() && cfg.server.is_none() {
-        println!();
-        println!("  {}", "Not logged in.".dimmed());
-        println!();
-        println!("  Log in with:");
-        println!("    {}", "l8b login --server <url>".cyan());
+        if out.json {
+            out.ok(&ServerStatusPayload {
+                cli_version: cli_ver.to_string(),
+                cli_latest: cli_update,
+                server: None,
+                logged_in_servers: vec![],
+                auth: None,
+                server_version: None,
+                update_available: None,
+                project_count: None,
+                nodes: None,
+            });
+        } else {
+            println!();
+            println!("  {}", "Not logged in.".dimmed());
+            println!();
+            println!("  Log in with:");
+            println!("    {}", "l8b login --server <url>".cyan());
+        }
         return Ok(());
     }
 
@@ -124,27 +163,46 @@ async fn show_server_status(server_flag: Option<&str>, token_flag: Option<&str>)
         .or_else(|| store.default.clone())
         .or_else(|| logged_in.first().map(|s| s.to_string()))
     else {
-        println!();
-        println!("  {}", "Logged into multiple servers — no default:".dimmed());
-        for s in &logged_in {
-            println!("    {}", s.cyan());
+        if out.json {
+            out.ok(&ServerStatusPayload {
+                cli_version: cli_ver.to_string(),
+                cli_latest: cli_update,
+                server: None,
+                logged_in_servers: logged_in.iter().map(|s| s.to_string()).collect(),
+                auth: None,
+                server_version: None,
+                update_available: None,
+                project_count: None,
+                nodes: None,
+            });
+        } else {
+            println!();
+            println!("  {}", "Logged into multiple servers — no default:".dimmed());
+            for s in &logged_in {
+                println!("    {}", s.cyan());
+            }
+            println!("  Pass {} to pick one.", "--server <url>".cyan());
         }
-        println!("  Pass {} to pick one.", "--server <url>".cyan());
         return Ok(());
     };
 
-    println!();
-    println!("  {} {}", "Server:".dimmed(), current.cyan());
+    if !out.json {
+        println!();
+        println!("  {} {}", "Server:".dimmed(), current.cyan());
+    }
 
     let cred = store.get(&current);
     let has_session = cred.and_then(|c| c.cookie.clone()).is_some();
 
+    let mut auth_json: Option<serde_json::Value> = None;
     if let Some(cred) = cred
         && let Some(auth) = cred.auth_header()
     {
         match auth::api_get(&auth::client_for(auth)?, &current, "/whoami").await {
             Ok(me) => {
-                if me["kind"].as_str() == Some("token") {
+                if out.json {
+                    auth_json = Some(me);
+                } else if me["kind"].as_str() == Some("token") {
                     let name = me["name"].as_str().unwrap_or("unnamed");
                     let scope = me["scope"].as_str().unwrap_or("?");
                     let label = match me["project_id"].as_str() {
@@ -159,60 +217,102 @@ async fn show_server_status(server_flag: Option<&str>, token_flag: Option<&str>)
             }
             Err(_) => {
                 let kind = if cred.token.is_some() { "token" } else { "session" };
-                println!("  {} {}", "Auth:".dimmed(), kind.green());
+                if out.json {
+                    auth_json = Some(serde_json::json!({ "kind": kind }));
+                } else {
+                    println!("  {} {}", "Auth:".dimmed(), kind.green());
+                }
             }
         }
     } else if cfg.token.is_some() {
-        println!("  {} {}", "Auth:".dimmed(), "token (--token/L8B_TOKEN)".green());
-    } else {
+        if out.json {
+            auth_json = Some(serde_json::json!({ "kind": "token", "source": "flag_or_env" }));
+        } else {
+            println!("  {} {}", "Auth:".dimmed(), "token (--token/L8B_TOKEN)".green());
+        }
+    } else if !out.json {
         println!("  {} {}", "Auth:".dimmed(), "(not logged in to this server)".dimmed());
     }
+
+    let mut server_version: Option<String> = None;
+    let mut update_available: Option<String> = None;
+    let mut project_count: Option<i64> = None;
+    let mut nodes_json: Option<Vec<serde_json::Value>> = None;
 
     if has_session {
         let client = auth::client_for(store.get(&current).and_then(|c| c.cookie.clone()).unwrap_or_default())?;
         if let Ok(resp) = auth::session_get(&client, &current, "/status").await {
             let updates = auth::session_get(&client, &current, "/updates").await.ok();
-            if let Some(ver) = resp["version"].as_str() {
-                if let Some(ref u) = updates
-                    && u["update_available"].as_bool().unwrap_or(false)
-                    && let Some(lv) = u["latest_version"].as_str()
-                {
-                    println!(
-                        "  {} {}  {}",
-                        "Server version:".dimmed(),
-                        ver.cyan(),
-                        format!("(update available: v{})", lv).yellow()
-                    );
-                } else {
-                    println!("  {} {}", "Server version:".dimmed(), ver.cyan());
+            server_version = resp["version"].as_str().map(str::to_string);
+            update_available = updates
+                .as_ref()
+                .filter(|u| u["update_available"].as_bool().unwrap_or(false))
+                .and_then(|u| u["latest_version"].as_str())
+                .map(str::to_string);
+            project_count = resp["project_count"].as_i64();
+            nodes_json = resp["nodes"].as_array().cloned();
+
+            if !out.json {
+                if let Some(ref ver) = server_version {
+                    if let Some(ref lv) = update_available {
+                        println!(
+                            "  {} {}  {}",
+                            "Server version:".dimmed(),
+                            ver.cyan(),
+                            format!("(update available: v{})", lv).yellow()
+                        );
+                    } else {
+                        println!("  {} {}", "Server version:".dimmed(), ver.cyan());
+                    }
                 }
-            }
 
-            let user = &resp["user"];
-            let username = user["username"].as_str().unwrap_or("unknown");
-            let email = user["email"].as_str();
-            let is_admin = user["is_admin"].as_bool().unwrap_or(false);
-            let user_label =
-                if let Some(email) = email { format!("{} ({})", username, email) } else { username.to_string() };
-            let admin_tag = if is_admin { " [admin]" } else { "" };
-            println!("  {} {}{}", "User:".dimmed(), user_label.cyan(), admin_tag.yellow());
+                let user = &resp["user"];
+                let username = user["username"].as_str().unwrap_or("unknown");
+                let email = user["email"].as_str();
+                let is_admin = user["is_admin"].as_bool().unwrap_or(false);
+                let user_label =
+                    if let Some(email) = email { format!("{} ({})", username, email) } else { username.to_string() };
+                let admin_tag = if is_admin { " [admin]" } else { "" };
+                println!("  {} {}{}", "User:".dimmed(), user_label.cyan(), admin_tag.yellow());
 
-            if let Some(nodes) = resp["nodes"].as_array() {
-                println!("  {} {}", "Nodes:".dimmed(), nodes.len().to_string().cyan());
-                for node in nodes {
-                    let name = node["name"].as_str().unwrap_or("?");
-                    let node_status = node["status"].as_str().unwrap_or("?");
-                    let version = node["version"].as_str().unwrap_or("?");
-                    let arch = node["architecture"].as_str().unwrap_or("?");
-                    let status_color = if node_status == "online" { node_status.green() } else { node_status.dimmed() };
-                    println!("    {}  {}  {}", name.cyan(), status_color, format!("v{} ({})", version, arch).dimmed());
+                if let Some(ref nodes) = nodes_json {
+                    println!("  {} {}", "Nodes:".dimmed(), nodes.len().to_string().cyan());
+                    for node in nodes {
+                        let name = node["name"].as_str().unwrap_or("?");
+                        let node_status = node["status"].as_str().unwrap_or("?");
+                        let version = node["version"].as_str().unwrap_or("?");
+                        let arch = node["architecture"].as_str().unwrap_or("?");
+                        let status_color =
+                            if node_status == "online" { node_status.green() } else { node_status.dimmed() };
+                        println!(
+                            "    {}  {}  {}",
+                            name.cyan(),
+                            status_color,
+                            format!("v{} ({})", version, arch).dimmed()
+                        );
+                    }
                 }
-            }
 
-            if let Some(count) = resp["project_count"].as_i64() {
-                println!("  {} {}", "Projects:".dimmed(), count.to_string().cyan());
+                if let Some(count) = project_count {
+                    println!("  {} {}", "Projects:".dimmed(), count.to_string().cyan());
+                }
             }
         }
+    }
+
+    if out.json {
+        out.ok(&ServerStatusPayload {
+            cli_version: cli_ver.to_string(),
+            cli_latest: cli_update,
+            server: Some(current),
+            logged_in_servers: logged_in.iter().map(|s| s.to_string()).collect(),
+            auth: auth_json,
+            server_version,
+            update_available,
+            project_count,
+            nodes: nodes_json,
+        });
+        return Ok(());
     }
 
     // Other known servers.

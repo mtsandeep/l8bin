@@ -255,10 +255,10 @@ impl AgentClient {
 
     async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
-        url: String,
+        path: &str,
         timeout: std::time::Duration,
     ) -> Result<T, AgentClientError> {
-        let resp = self.client.get(url).timeout(timeout).send().await.map_err(Self::map_transport)?;
+        let resp = self.client.get(self.url(path)).timeout(timeout).send().await.map_err(Self::map_transport)?;
         Self::decode(resp).await
     }
 
@@ -328,7 +328,7 @@ impl AgentClient {
 
     /// GET /health — agent liveness + host capability report.
     pub async fn health(&self) -> Result<litebin_common::types::HealthReport, AgentClientError> {
-        self.get_json(self.url("/health"), CONTROL_PLANE_TIMEOUT).await
+        self.get_json("/health", CONTROL_PLANE_TIMEOUT).await
     }
 
     /// GET /health with a per-request timeout (used by fan-out calls that must not hang).
@@ -378,7 +378,7 @@ impl AgentClient {
         &self,
         container_id: &str,
     ) -> Result<litebin_common::types::ContainerStatus, AgentClientError> {
-        self.get_json(self.url(&format!("/containers/{container_id}/status")), DEFAULT_AGENT_TIMEOUT).await
+        self.get_json(&format!("/containers/{container_id}/status"), DEFAULT_AGENT_TIMEOUT).await
     }
 
     /// GET /containers/{id}/logs — plain-text log tail.
@@ -413,7 +413,7 @@ impl AgentClient {
             bytes: u64,
         }
         let resp: UsageResponse =
-            self.get_json(format!("{}?name={volume}", litebin_common::agent_api::VOLUME_USAGE_PATH), timeout).await?;
+            self.get_json(&format!("{}?name={volume}", litebin_common::agent_api::VOLUME_USAGE_PATH), timeout).await?;
         Ok(resp.bytes)
     }
 
@@ -447,7 +447,7 @@ impl AgentClient {
         }
         let resp: Response = self
             .get_json(
-                format!("{}?container_id={container_id}", litebin_common::agent_api::ANONYMOUS_VOLUMES_PATH),
+                &format!("{}?container_id={container_id}", litebin_common::agent_api::ANONYMOUS_VOLUMES_PATH),
                 timeout,
             )
             .await?;
@@ -464,7 +464,7 @@ impl AgentClient {
         container_id: &str,
         timeout: std::time::Duration,
     ) -> Result<litebin_common::docker::DiskUsage, AgentClientError> {
-        self.get_json(self.url(&format!("/containers/{container_id}/disk-usage")), timeout).await
+        self.get_json(&format!("/containers/{container_id}/disk-usage"), timeout).await
     }
 
     /// POST /containers/stats — batch stats for the given container IDs.
@@ -491,7 +491,7 @@ impl AgentClient {
 
     /// GET /containers/scan — foreign container groups present on the node.
     pub async fn scan(&self) -> Result<Vec<litebin_common::scan::ScanGroup>, AgentClientError> {
-        self.get_json(self.url(litebin_common::agent_api::CONTAINER_SCAN_PATH), DEFAULT_AGENT_TIMEOUT).await
+        self.get_json(litebin_common::agent_api::CONTAINER_SCAN_PATH, DEFAULT_AGENT_TIMEOUT).await
     }
 
     /// POST /containers/import — adopt foreign containers into a project.

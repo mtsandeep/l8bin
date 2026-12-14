@@ -98,23 +98,22 @@ pub(crate) async fn push(
     let body = json!({"env": parsed, "mode": mode});
     let resp = auth::api_put_json(&client, &server, &format!("/projects/{}/env", args.project), &body).await?;
 
-    out.ok(&EnvPayload {
-        project_id: args.project.clone(),
-        vars: resp["vars"].clone(),
-        pending_apply: resp["pending_apply"].as_bool().unwrap_or(false),
-    });
+    let mut pending_apply = resp["pending_apply"].as_bool().unwrap_or(false);
 
-    if ci_mode.enabled {
-        println!("Updated {count} variable(s) (mode: {mode}).");
-    } else {
-        println!("{} Updated {count} variable(s) (mode: {mode}).", "✓".green());
-        print_env(&args.project, &resp);
+    if !out.json {
+        if ci_mode.enabled {
+            println!("Updated {count} variable(s) (mode: {mode}).");
+        } else {
+            println!("{} Updated {count} variable(s) (mode: {mode}).", "✓".green());
+            print_env(&args.project, &resp);
+        }
     }
 
-    if resp["pending_apply"].as_bool().unwrap_or(false) {
+    if pending_apply {
         if args.apply {
-            apply(&client, &server, &args.project).await?;
-        } else {
+            apply(&client, &server, &args.project, out).await?;
+            pending_apply = false;
+        } else if !out.json {
             println!();
             println!(
                 "  {} Changes apply on the next container start. Apply now with {}.",
@@ -123,23 +122,31 @@ pub(crate) async fn push(
             );
         }
     }
+
+    out.ok(&EnvPayload { project_id: args.project.clone(), vars: resp["vars"].clone(), pending_apply });
     Ok(())
 }
 
-async fn apply(client: &reqwest::Client, server: &str, project: &str) -> Result<()> {
-    println!("{} Recreating container to apply changes…", "→".yellow());
+async fn apply(client: &reqwest::Client, server: &str, project: &str, out: &Out) -> Result<()> {
+    if !out.json {
+        println!("{} Recreating container to apply changes…", "→".yellow());
+    }
     auth::api_post_json(client, server, &format!("/projects/{project}/recreate"), &json!({})).await?;
-    let final_status = status::poll_project_status(client, server, project, 120, false).await?;
+    let final_status = status::poll_project_status(client, server, project, 120, out.json).await?;
     match final_status {
         Some(litebin_common::types::ProjectStatus::Running) | Some(litebin_common::types::ProjectStatus::Completed) => {
-            println!("{} Applied — project is running.", "✓".green());
+            if !out.json {
+                println!("{} Applied — project is running.", "✓".green());
+            }
             Ok(())
         }
         Some(litebin_common::types::ProjectStatus::Error) => {
             bail!("recreate failed; check `l8b status --project {project}`")
         }
         _ => {
-            println!("{}", "Still starting. Check `l8b status --project {project}`.".yellow());
+            if !out.json {
+                println!("{}", format!("Still starting. Check `l8b status --project {project}`.").yellow());
+            }
             Ok(())
         }
     }
