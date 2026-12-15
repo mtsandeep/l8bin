@@ -206,7 +206,7 @@ function slugify(text) {
     .toLowerCase()
     .replace(/[^\w\s-]/g, '') // drop non-word chars except spaces/hyphens
     .trim()
-    .replace(/\s+/g, '-');
+    .replace(/\s/g, '-');
 }
 
 // Sidebar navigation click handler

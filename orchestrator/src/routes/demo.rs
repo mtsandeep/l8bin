@@ -26,10 +26,11 @@ async fn load_project(state: &AppState, id: &str) -> Result<Project, ApiError> {
         .ok_or_else(|| ApiError::not_found(format!("project '{id}' not found")))
 }
 
-/// GET /projects/:id/demo — demo config + live state (baseline, sessions).
+// GET /projects/:id/demo — demo config + live state (baseline, sessions).
 #[utoipa::path(
     get,
     path = "/projects/{id}/demo",
+    description = "Get demo mode configuration and live state (baseline and active sessions).",
     params(("id" = String, Path, description = "Project ID")),
     responses((status = 200, body = serde_json::Value)),
     tag = "manage",
@@ -79,10 +80,11 @@ pub struct DemoConfigRequest {
     pub bar_enabled: Option<bool>,
 }
 
-/// PUT /projects/:id/demo — enable/update/disable demo mode.
+// PUT /projects/:id/demo — enable/update/disable demo mode.
 #[utoipa::path(
     put,
     path = "/projects/{id}/demo",
+    description = "Enable, update, or disable demo mode for a project.",
     request_body = DemoConfigRequest,
     params(("id" = String, Path, description = "Project ID")),
     responses(
@@ -181,10 +183,11 @@ pub async fn put_demo(
     Ok(Json(json!({ "enabled": true, "mode": mode })))
 }
 
-/// POST /projects/:id/demo/reset — reset the shared demo now (Mode A).
+// POST /projects/:id/demo/reset — reset the shared demo now (Mode A).
 #[utoipa::path(
     post,
     path = "/projects/{id}/demo/reset",
+    description = "Reset the shared demo instance to its baseline state immediately.",
     params(("id" = String, Path, description = "Project ID")),
     responses((status = 202, body = serde_json::Value), (status = 409, description = "Mid-operation")),
     tag = "manage",
@@ -211,10 +214,11 @@ pub async fn reset_demo(
     ))
 }
 
-/// POST /projects/:id/demo/baseline — freeze the base's current state.
+// POST /projects/:id/demo/baseline — freeze the base's current state.
 #[utoipa::path(
     post,
     path = "/projects/{id}/demo/baseline",
+    description = "Snapshot and freeze the demo base container's current state as the reset baseline.",
     params(("id" = String, Path, description = "Project ID")),
     responses((status = 202, body = serde_json::Value), (status = 409, description = "Mid-operation")),
     tag = "manage",
@@ -245,10 +249,11 @@ pub async fn capture_baseline(
     Ok((StatusCode::ACCEPTED, Json(json!({ "status": "capturing" }))))
 }
 
-/// DELETE /projects/:id/demo/baseline — remove the seed (revert to image-only).
+// DELETE /projects/:id/demo/baseline — remove the seed (revert to image-only).
 #[utoipa::path(
     delete,
     path = "/projects/{id}/demo/baseline",
+    description = "Remove the saved demo baseline snapshot and revert to image-only resets.",
     params(("id" = String, Path, description = "Project ID")),
     responses((status = 200, body = serde_json::Value)),
     tag = "manage",
@@ -272,10 +277,11 @@ pub async fn delete_baseline(
     Ok(Json(json!({ "status": "removed" })))
 }
 
-/// GET /projects/:id/demo/sessions — live + ended sessions with instance state.
+// GET /projects/:id/demo/sessions — live + ended sessions with instance state.
 #[utoipa::path(
     get,
     path = "/projects/{id}/demo/sessions",
+    description = "List live and ended demo sessions along with their instance state.",
     params(("id" = String, Path, description = "Project ID")),
     responses((status = 200, body = serde_json::Value)),
     tag = "manage",
@@ -424,10 +430,11 @@ pub async fn list_sessions(State(state): State<AppState>, Path(project_id): Path
         .into_response()
 }
 
-/// DELETE /projects/:id/demo/sessions/:sid — kill one session + its instance.
+// DELETE /projects/:id/demo/sessions/:sid — kill one session + its instance.
 #[utoipa::path(
     delete,
     path = "/projects/{id}/demo/sessions/{sid}",
+    description = "Terminate a demo session and clean up its instance.",
     params(("id" = String, Path), ("sid" = String, Path, description = "Session ID")),
     responses((status = 200, body = serde_json::Value), (status = 404, description = "Session not found")),
     tag = "manage",

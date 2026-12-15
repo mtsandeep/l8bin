@@ -157,8 +157,8 @@ pub async fn delete_import_archive(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// POST /imports/upload?name=foo.l8b.tar.gz — raw streamed body into the
-/// imports folder. Giant bundles should go via scp instead.
+// POST /imports/upload?name=foo.l8b.tar.gz — raw streamed body into the
+// imports folder. Giant bundles should go via scp instead.
 #[utoipa::path(
     post,
     path = "/imports/upload",
