@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.40] - 2026-12-15
+
 ### Added
 
 - **Custom access token labels** — tokens now support an optional `label` alongside their `name` (set during creation or edited inline in **Settings → Access Tokens** via `PATCH /deploy-tokens/{id}`), making it easy to tell tokens apart without renaming them.
