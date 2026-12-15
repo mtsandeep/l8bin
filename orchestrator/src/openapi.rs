@@ -386,6 +386,7 @@ pub(crate) const SESSION_ONLY: &[&str] = &[
     "POST /auth/device/approve",
     "POST /deploy-tokens",
     "GET /deploy-tokens",
+    "PATCH /deploy-tokens/{id}",
     "DELETE /deploy-tokens/{id}",
     "GET /registries",
     "POST /registries",
