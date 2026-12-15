@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Custom access token labels** — tokens now support an optional `label` alongside their `name` (set during creation or edited inline in **Settings → Access Tokens** via `PATCH /deploy-tokens/{id}`), making it easy to tell tokens apart without renaming them.
+
 ### Fixed
 
 - **`l8b ship` failed after re-pairing with a project-scoped token** — when expired credentials were replaced inline with a project-bound deploy token, `l8b ship` still requested `GET /projects` (`403 Forbidden`) instead of switching to the scoped project flow.

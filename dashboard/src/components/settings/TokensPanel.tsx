@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, Copy, Key, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, Copy, Key, Plus, Tag, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import {
   createDeployToken,
@@ -9,6 +9,7 @@ import {
   revokeDeployToken,
   type TokenScopeId,
   timeAgo,
+  updateDeployTokenLabel,
 } from '../../api';
 import { useToast } from '../ToastContext';
 import SettingsCard from './SettingsCard';
@@ -55,9 +56,13 @@ export default function TokensPanel() {
   const [selectedProject, setSelectedProject] = useState('');
   const [newProjectId, setNewProjectId] = useState('');
   const [newTokenName, setNewTokenName] = useState('');
+  const [newTokenLabel, setNewTokenLabel] = useState('');
   const [creating, setCreating] = useState(false);
   const [createdToken, setCreatedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [editingLabelValue, setEditingLabelValue] = useState('');
+  const [savingLabel, setSavingLabel] = useState(false);
   const { showToast } = useToast();
 
   const loadTokens = useCallback(() => {
@@ -113,9 +118,15 @@ export default function TokensPanel() {
     setError(null);
     setCreatedToken(null);
     try {
-      const resp = await createDeployToken(projectId, newTokenName || undefined, tokenLevel);
+      const resp = await createDeployToken(
+        projectId,
+        newTokenName || undefined,
+        tokenLevel,
+        newTokenLabel.trim() || undefined,
+      );
       setCreatedToken(resp.token);
       setNewTokenName('');
+      setNewTokenLabel('');
       setTokens((prev) => [resp.token_info, ...prev]);
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'Failed to create token';
@@ -147,6 +158,33 @@ export default function TokensPanel() {
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const startEditLabel = (token: DeployTokenInfo) => {
+    setEditingLabelId(token.id);
+    setEditingLabelValue(token.label ?? '');
+  };
+
+  const cancelEditLabel = () => {
+    setEditingLabelId(null);
+    setEditingLabelValue('');
+  };
+
+  const handleSaveLabel = async (tokenId: string) => {
+    setSavingLabel(true);
+    try {
+      const trimmed = editingLabelValue.trim();
+      const updated = await updateDeployTokenLabel(tokenId, trimmed || null);
+      setTokens((prev) => prev.map((t) => (t.id === tokenId ? updated : t)));
+      setEditingLabelId(null);
+      setEditingLabelValue('');
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to update label';
+      setError(msg);
+      showToast(msg);
+    } finally {
+      setSavingLabel(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {error && (
@@ -160,19 +198,34 @@ export default function TokensPanel() {
         description="Authenticates the l8b CLI, CI/CD pipelines, and the GitHub Action. Shown once — copy it now."
       >
         <div className="space-y-3">
-          {/* Name */}
-          <div>
-            <label htmlFor="new-token-name" className="block text-xs text-slate-400 mb-1">
-              Name (optional)
-            </label>
-            <input
-              id="new-token-name"
-              type="text"
-              placeholder="ci-deploy, laptop-cli, …"
-              value={newTokenName}
-              onChange={(e) => setNewTokenName(e.target.value)}
-              className="w-full bg-slate-900 border border-slate-700/50 rounded-md px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500"
-            />
+          {/* Name & Label */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="new-token-name" className="block text-xs text-slate-400 mb-1">
+                Name (optional)
+              </label>
+              <input
+                id="new-token-name"
+                type="text"
+                placeholder="ci-deploy, laptop-cli, …"
+                value={newTokenName}
+                onChange={(e) => setNewTokenName(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-700/50 rounded-md px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="new-token-label" className="block text-xs text-slate-400 mb-1">
+                Label (optional)
+              </label>
+              <input
+                id="new-token-label"
+                type="text"
+                placeholder="work laptop, prod-ci, …"
+                value={newTokenLabel}
+                onChange={(e) => setNewTokenLabel(e.target.value)}
+                className="w-full bg-slate-900 border border-slate-700/50 rounded-md px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500"
+              />
+            </div>
           </div>
 
           {/* Access level */}
@@ -336,8 +389,19 @@ export default function TokensPanel() {
                 className="flex items-center justify-between bg-slate-900/50 border border-slate-700/30 rounded-md px-3 py-2"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-xs text-slate-200 truncate">{token.name || 'Unnamed'}</span>
+                    {token.label && editingLabelId !== token.id && (
+                      <button
+                        type="button"
+                        onClick={() => startEditLabel(token)}
+                        title="Edit label"
+                        className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-slate-800 text-slate-300 border border-slate-700/60 hover:border-slate-500 transition-colors cursor-pointer"
+                      >
+                        <Tag size={10} className="text-slate-400" />
+                        <span>{token.label}</span>
+                      </button>
+                    )}
                     <span
                       className={`shrink-0 px-1.5 py-0.5 rounded text-xs font-medium ${
                         token.project_id ? 'bg-slate-700/50 text-slate-400' : 'bg-violet-500/15 text-violet-400'
@@ -352,20 +416,65 @@ export default function TokensPanel() {
                       {token.scope}
                     </span>
                   </div>
+                  {editingLabelId === token.id && (
+                    <div className="flex items-center gap-1.5 mt-1.5">
+                      <input
+                        type="text"
+                        value={editingLabelValue}
+                        onChange={(e) => setEditingLabelValue(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleSaveLabel(token.id);
+                          if (e.key === 'Escape') cancelEditLabel();
+                        }}
+                        placeholder="Add label (leave empty to clear)"
+                        className="flex-1 min-w-0 bg-slate-900 border border-slate-700/50 rounded px-2 py-1 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSaveLabel(token.id)}
+                        disabled={savingLabel}
+                        className="p-1 rounded text-emerald-400 hover:bg-emerald-500/10 transition-colors cursor-pointer disabled:opacity-50"
+                        title="Save label"
+                      >
+                        <Check size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cancelEditLabel}
+                        disabled={savingLabel}
+                        className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-700/50 transition-colors cursor-pointer disabled:opacity-50"
+                        title="Cancel"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  )}
                   <div className="text-xs text-slate-500">
                     Created {timeAgo(token.created_at)}
                     {token.last_used_at && ` · Used ${timeAgo(token.last_used_at)}`}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleRevoke(token.id)}
-                  disabled={revokingId === token.id}
-                  className="ml-3 p-1 rounded text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-50"
-                  title="Revoke token"
-                >
-                  <Trash2 size={13} />
-                </button>
+                <div className="ml-3 flex items-center gap-1">
+                  {editingLabelId !== token.id && (
+                    <button
+                      type="button"
+                      onClick={() => startEditLabel(token)}
+                      className="p-1 rounded text-slate-500 hover:text-slate-200 hover:bg-slate-700/50 transition-colors cursor-pointer"
+                      title={token.label ? 'Edit label' : 'Add label'}
+                    >
+                      <Tag size={13} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleRevoke(token.id)}
+                    disabled={revokingId === token.id}
+                    className="p-1 rounded text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-50"
+                    title="Revoke token"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
               </div>
             ))}
           </div>

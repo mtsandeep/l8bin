@@ -24,6 +24,7 @@ pub struct DeployToken {
     #[allow(dead_code)]
     pub token_hash: String,
     pub name: Option<String>,
+    pub label: Option<String>,
     pub last_used_at: Option<i64>,
     pub expires_at: Option<i64>,
     pub created_at: i64,
@@ -34,6 +35,7 @@ pub struct DeployToken {
 pub struct DeployTokenResponse {
     pub id: String,
     pub name: Option<String>,
+    pub label: Option<String>,
     pub project_id: Option<String>,
     pub scope: litebin_common::types::TokenScope,
     pub last_used_at: Option<i64>,
@@ -46,6 +48,7 @@ impl From<DeployToken> for DeployTokenResponse {
         Self {
             id: t.id,
             name: t.name,
+            label: t.label,
             project_id: t.project_id,
             scope: t.scope,
             last_used_at: t.last_used_at,

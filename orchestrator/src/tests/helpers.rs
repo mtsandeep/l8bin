@@ -244,7 +244,10 @@ pub fn build_router(state: AppState) -> Router {
     let token_routes = Router::new()
         .route("/deploy-tokens", post(routes::deploy_tokens::create_token))
         .route("/deploy-tokens", get(routes::deploy_tokens::list_tokens))
-        .route("/deploy-tokens/{id}", delete(routes::deploy_tokens::revoke_token))
+        .route(
+            "/deploy-tokens/{id}",
+            patch(routes::deploy_tokens::update_token).delete(routes::deploy_tokens::revoke_token),
+        )
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_auth_or_401));
 
     // Registry management (session auth)

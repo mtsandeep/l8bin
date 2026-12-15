@@ -9,6 +9,11 @@ async fn token_endpoints_require_auth() {
 
     server.post("/deploy-tokens").json(&json!({})).await.assert_status(StatusCode::UNAUTHORIZED);
     server.get("/deploy-tokens").await.assert_status(StatusCode::UNAUTHORIZED);
+    server
+        .patch("/deploy-tokens/some-id")
+        .json(&json!({"label": "prod"}))
+        .await
+        .assert_status(StatusCode::UNAUTHORIZED);
     server.delete("/deploy-tokens/some-id").await.assert_status(StatusCode::UNAUTHORIZED);
 }
 
@@ -86,4 +91,34 @@ async fn revoke_token_returns_204_then_404() {
     let list: Value = server.get("/deploy-tokens").await.json();
     assert!(list.as_array().expect("token list").iter().all(|t| t["id"] != body["token_info"]["id"]));
     server.delete(&format!("/deploy-tokens/{token_id}")).await.assert_status(StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn create_and_update_token_label_preserves_name() {
+    let server = test_server().await;
+    login(&server, "label-user").await;
+
+    let body: Value =
+        server.post("/deploy-tokens").json(&json!({"name": "l8b-cli", "label": "  work laptop  "})).await.json();
+    let token_id = body["token_info"]["id"].as_str().expect("token id").to_string();
+    assert_eq!(body["token_info"]["name"], "l8b-cli");
+    assert_eq!(body["token_info"]["label"], "work laptop");
+
+    // Update label without changing name
+    let updated: Value =
+        server.patch(&format!("/deploy-tokens/{token_id}")).json(&json!({"label": "home desktop"})).await.json();
+    assert_eq!(updated["name"], "l8b-cli");
+    assert_eq!(updated["label"], "home desktop");
+
+    // Clearing with empty/whitespace string sets label back to null
+    let cleared: Value =
+        server.patch(&format!("/deploy-tokens/{token_id}")).json(&json!({"label": "   "})).await.json();
+    assert!(cleared["label"].is_null());
+
+    // Unknown token returns 404
+    server
+        .patch("/deploy-tokens/does-not-exist")
+        .json(&json!({"label": "nope"}))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
 }

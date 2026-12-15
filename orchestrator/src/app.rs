@@ -188,7 +188,10 @@ pub(crate) fn build_app(state: AppState) -> Router {
     let token_routes = Router::new()
         .route("/deploy-tokens", post(crate::routes::deploy_tokens::create_token))
         .route("/deploy-tokens", get(crate::routes::deploy_tokens::list_tokens))
-        .route("/deploy-tokens/{id}", delete(crate::routes::deploy_tokens::revoke_token))
+        .route(
+            "/deploy-tokens/{id}",
+            patch(crate::routes::deploy_tokens::update_token).delete(crate::routes::deploy_tokens::revoke_token),
+        )
         .route_layer(login_required!(auth::backend::PasswordBackend, login_url = "/auth/login"));
 
     // Routes - Registry management (session only — instance-level credentials)

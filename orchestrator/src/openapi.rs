@@ -104,6 +104,7 @@ use utoipa::OpenApi;
         // Deploy tokens
         crate::routes::deploy_tokens::create_token,
         crate::routes::deploy_tokens::list_tokens,
+        crate::routes::deploy_tokens::update_token,
         crate::routes::deploy_tokens::revoke_token,
         // Registries
         crate::routes::registries::list_registries,

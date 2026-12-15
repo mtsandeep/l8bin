@@ -17,9 +17,20 @@ use litebin_common::types::TokenScope;
 pub struct CreateTokenRequest {
     pub project_id: Option<String>,
     pub name: Option<String>,
+    pub label: Option<String>,
     pub expires_at: Option<i64>,
     /// Cumulative access level: read, deploy (default), manage, or admin.
     pub scope: Option<TokenScope>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct UpdateTokenRequest {
+    /// Custom label for the token; send null or empty string to clear it.
+    pub label: Option<String>,
+}
+
+fn normalize_label(label: Option<String>) -> Option<String> {
+    label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -84,15 +95,17 @@ pub async fn create_token(
     let now = chrono::Utc::now().timestamp();
     let token_id = uuid::Uuid::new_v4().to_string();
     let scope = payload.scope.unwrap_or_default();
+    let label = normalize_label(payload.label);
 
     sqlx::query(
-        "INSERT INTO deploy_tokens (id, user_id, project_id, token_hash, name, created_at, expires_at, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO deploy_tokens (id, user_id, project_id, token_hash, name, label, created_at, expires_at, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&token_id)
     .bind(&user_id)
     .bind(&payload.project_id)
     .bind(&token_hash)
     .bind(&payload.name)
+    .bind(&label)
     .bind(now)
     .bind(payload.expires_at)
     .bind(scope)
@@ -106,6 +119,7 @@ pub async fn create_token(
     let token_info = DeployTokenResponse {
         id: token_id,
         name: payload.name,
+        label,
         project_id: payload.project_id,
         scope,
         last_used_at: None,
@@ -204,4 +218,51 @@ pub async fn revoke_token(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    patch,
+    path = "/deploy-tokens/{id}",
+    request_body = UpdateTokenRequest,
+    description = "Update a deploy token's label without changing its name or secret.",
+    params(
+        ("id" = String, Path, description = "Token ID"),
+    ),
+    responses(
+        (status = 200, description = "Token updated", body = crate::db::models::DeployTokenResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 404, description = "Token not found"),
+        (status = 500, description = "Internal server error"),
+    ),
+    tag = "deploy-tokens",
+    security(("session_auth" = [])),
+)]
+pub async fn update_token(
+    auth_session: AuthSession<PasswordBackend>,
+    State(state): State<AppState>,
+    axum::extract::Path(token_id): axum::extract::Path<String>,
+    Json(payload): Json<UpdateTokenRequest>,
+) -> Result<Json<DeployTokenResponse>, ApiError> {
+    let user_id = match auth_session.user().await {
+        Some(u) => u.id,
+        None => return Err(ApiError::unauthorized("Authentication required")),
+    };
+
+    let label = normalize_label(payload.label);
+    let updated: Option<DeployToken> =
+        sqlx::query_as("UPDATE deploy_tokens SET label = ? WHERE id = ? AND user_id = ? RETURNING *")
+            .bind(&label)
+            .bind(&token_id)
+            .bind(&user_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| {
+                tracing::warn!(token_id = %token_id, error = %e, "failed to update deploy token label");
+                ApiError::from(e)
+            })?;
+
+    match updated {
+        Some(token) => Ok(Json(token.into())),
+        None => Err(ApiError::not_found("Token not found")),
+    }
 }
