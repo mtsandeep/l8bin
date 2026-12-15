@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`l8b ship` failed after re-pairing with a project-scoped token** — when expired credentials were replaced inline with a project-bound deploy token, `l8b ship` still requested `GET /projects` (`403 Forbidden`) instead of switching to the scoped project flow.
+
 ## [0.4.39] - 2026-12-14
 
 ### Added

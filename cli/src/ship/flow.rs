@@ -85,15 +85,24 @@ pub async fn run(
     let project_dir = Path::new(path_override.unwrap_or("."));
     let env_source = super::env::EnvSource::from_flags(secret_override, no_env);
 
-    // Project-bound token: one destination, no New/Existing menu.
-    if let Some((project_id, scope)) = bound_token(client, server).await {
-        return scoped_flow(client, server, project_dir, port_override, compose_file, &env_source, scope, &project_id)
-            .await;
-    }
-
     let mut server = server.to_string();
     let mut client = client.clone();
     let projects_json = loop {
+        // Project-bound token: one destination, no New/Existing menu.
+        if let Some((project_id, scope)) = bound_token(&client, &server).await {
+            return scoped_flow(
+                &client,
+                &server,
+                project_dir,
+                port_override,
+                compose_file,
+                &env_source,
+                scope,
+                &project_id,
+            )
+            .await;
+        }
+
         match auth::api_get(&client, &server, "/projects").await {
             Ok(json) => break json,
             Err(e) if is_auth_rejected(&e) => {
