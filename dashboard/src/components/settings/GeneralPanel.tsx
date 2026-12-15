@@ -341,7 +341,7 @@ export default function GeneralPanel() {
   };
 
   const openDomainChange = () => {
-    setDomainDraft(domain);
+    setDomainDraft(settings?.tryout ? '' : domain);
     setDomainConfirmTyped('');
     setDomainAck(false);
     setDomainPreflightResult(null);
@@ -988,29 +988,31 @@ export default function GeneralPanel() {
                   <span className="font-mono text-slate-400">{settings.domain}</span> keeps working for 24h after the
                   change.
                 </p>
-                <div className="flex items-center justify-between rounded-md border border-slate-700/50 bg-slate-900/60 px-3 py-2">
-                  <div>
-                    <p className="text-xs text-slate-300">Temporary mode</p>
-                    <p className="text-[10px] text-slate-500">
-                      runs on an auto-assigned sslip.io domain — no domain needed
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={sslipMode}
-                    onClick={() => toggleSslipMode(!sslipMode)}
-                    className={`relative w-9 h-5 rounded-full transition-colors cursor-pointer shrink-0 ${
-                      sslipMode ? 'bg-amber-500/80' : 'bg-slate-700'
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white transition-transform ${
-                        sslipMode ? 'translate-x-4' : ''
+                {!settings.tryout && (
+                  <div className="flex items-center justify-between rounded-md border border-slate-700/50 bg-slate-900/60 px-3 py-2">
+                    <div>
+                      <p className="text-xs text-slate-300">Temporary mode</p>
+                      <p className="text-[10px] text-slate-500">
+                        runs on an auto-assigned sslip.io domain — no domain needed
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={sslipMode}
+                      onClick={() => toggleSslipMode(!sslipMode)}
+                      className={`relative w-9 h-5 rounded-full transition-colors cursor-pointer shrink-0 ${
+                        sslipMode ? 'bg-amber-500/80' : 'bg-slate-700'
                       }`}
-                    />
-                  </button>
-                </div>
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white transition-transform ${
+                          sslipMode ? 'translate-x-4' : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
+                )}
 
                 <div>
                   <label htmlFor="domain-draft" className="block text-xs text-slate-300 mb-1.5">
