@@ -40,6 +40,42 @@ Docker socket mounts are always stripped, even when declared read-only. Approved
 
 `network_mode: host` is available only to background projects using a Linux Docker engine in rootful mode and requires `host-network`. Such services cannot declare Compose `ports` or custom networks. Their listeners bind directly on the Docker host network. When combined with `docker-observe`, LiteBin keeps HAProxy bridged and exposes it only through a Docker-assigned `127.0.0.1` port.
 
+### Compose field support
+
+Top-level keys recognized by LiteBin: `version`, `name`, `services`, `volumes`, `networks`, `configs`, `secrets`, `x-litebin`. Unknown top-level keys or unknown service fields fail validation (`unsupported`).
+
+#### Supported service fields
+
+`image`, `build`, `command`, `entrypoint`, `working_dir`, `user`, `environment`, `labels`, `ports`, `depends_on`, `volumes`, `healthcheck`, `shm_size`, `tmpfs`, `read_only`, `extra_hosts`, `memory`, `cpus`, `cap_add`, `cap_drop`, `stdin_open`, `tty`, `restart`.
+
+#### Unsupported (blocks deploy)
+
+| Field | Why it's blocked | Future / alternative |
+|---|---|---|
+| `devices` | Device mounts (e.g. `/dev/fuse`, `/dev/kvm`) are not mapped to Docker `HostConfig.devices` | Remove if optional (e.g. non-FUSE backups); future support requires capability gating |
+| `privileged` | Privileged containers bypass sandbox isolation | Use targeted `cap_add` where possible |
+| `pid`, `ipc`, `uts` | Host/shared namespace options are not exposed | — |
+| `runtime`, `cgroup_parent`, `sysctls` | Custom runtimes, cgroups, and kernel sysctls are not mapped | — |
+| `networks` (service-level) | LiteBin always creates a per-project bridge network (`litebin-<project_id>`) | Services reach each other by service name automatically |
+| `network_mode` (other than `host`) | Only `host` (for background apps with `host-network`) is implemented | — |
+| Direct `docker.sock` bind mount | Raw Docker socket access is blocked | Use a declared `docker.sock` mount and grant `docker-observe` |
+| Service named `litebin-docker-proxy` | Reserved for LiteBin's managed Docker observation sidecar | Rename the service |
+
+#### Overridden or ignored (non-blocking)
+
+| Field | Behavior |
+|---|---|
+| `container_name` | Overridden to `litebin-<project>.<service>` |
+| `env_file` | Not loaded from Compose; provide runtime env via LiteBin secrets or `.env.l8bin` |
+| `logging` | Overridden to `json-file` (`10m × 3`) |
+| `deploy` | Swarm `deploy.*` is ignored; use top-level `memory` / `cpus` |
+| `profiles` | Ignored; all services in the file are deployed |
+| `security_opt` | Overridden with `no-new-privileges` |
+| `dns` | Overridden by LiteBin's split-horizon resolver when enabled; otherwise ignored |
+| `expose` | Ignored for routing; use `ports` (or LiteBin public service selection) for HTTP ingress |
+| `platform` | Ignored; builds/pulls use the target node's architecture |
+| `hostname`, `domainname`, `ulimits`, `init`, `stop_grace_period`, `stop_signal` | Ignored (LiteBin manages stop timeouts) |
+
 ---
 
 ## Per-Project Networks

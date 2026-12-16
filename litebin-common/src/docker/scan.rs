@@ -7,6 +7,18 @@ use crate::types::COMPOSE_FILE_NAMES;
 
 use super::DockerManager;
 
+/// True when a container is managed by LiteBin (project workload, stack container,
+/// `l8b-*` helper/updater/probe/transfer container, or `litebin.sidecar`).
+fn is_litebin_managed_container(names: &[String], labels: Option<&HashMap<String, String>>) -> bool {
+    let is_litebin_name = names.iter().any(|n| {
+        let bare = n.trim_start_matches('/');
+        bare.starts_with("litebin-") || bare.starts_with("l8b-")
+    });
+    let is_litebin_label =
+        labels.is_some_and(|l| l.contains_key("litebin.project_id") || l.contains_key("litebin.sidecar"));
+    is_litebin_name || is_litebin_label
+}
+
 impl DockerManager {
     /// Rename a running container to a new name (zero-downtime, container keeps running).
     pub async fn rename_container(&self, container_id: &str, new_name: &str) -> anyhow::Result<()> {
@@ -18,7 +30,8 @@ impl DockerManager {
     /// Scan all Docker containers on this host and return groups of foreign
     /// (non-LiteBin-managed) containers, ready to be imported.
     ///
-    /// Containers are excluded if their name starts with `litebin-`.
+    /// Containers are excluded if their name starts with `litebin-` or `l8b-`,
+    /// or if they carry `litebin.project_id` / `litebin.sidecar` labels.
     /// Remaining containers are grouped by the `com.docker.compose.project` label;
     /// standalone containers (no label) each form their own single-container group.
     pub async fn scan_foreign_containers(&self) -> anyhow::Result<Vec<crate::scan::ScanGroup>> {
@@ -31,15 +44,7 @@ impl DockerManager {
         // Collect container IDs that are not LiteBin-managed
         let foreign_ids: Vec<String> = all
             .into_iter()
-            .filter(|c| {
-                let names = c.names.as_deref().unwrap_or_default();
-                let labels = c.labels.as_ref();
-                // Exclude if any name starts with /litebin-
-                let is_litebin_name = names.iter().any(|n| n.trim_start_matches('/').starts_with("litebin-"));
-                // Exclude if has a litebin label (future-proofing)
-                let is_litebin_label = labels.and_then(|l| l.get("litebin.project_id")).is_some();
-                !is_litebin_name && !is_litebin_label
-            })
+            .filter(|c| !is_litebin_managed_container(c.names.as_deref().unwrap_or_default(), c.labels.as_ref()))
             .filter_map(|c| c.id)
             .collect();
 
@@ -211,5 +216,30 @@ impl DockerManager {
         });
 
         Ok(scan_groups)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::is_litebin_managed_container;
+
+    #[test]
+    fn excludes_litebin_and_l8b_helpers_and_sidecar_labels() {
+        assert!(is_litebin_managed_container(&["/litebin-orchestrator".into()], None));
+        assert!(is_litebin_managed_container(&["/l8b-updater-master".into()], None));
+        assert!(is_litebin_managed_container(&["/l8b-updater-agent".into()], None));
+        assert!(is_litebin_managed_container(&["/l8b-du-1a2b3c".into()], None));
+        assert!(is_litebin_managed_container(&["/l8b-transfer-1a2b3c".into()], None));
+
+        let sidecar = HashMap::from([("litebin.sidecar".to_string(), "1".to_string())]);
+        assert!(is_litebin_managed_container(&["/custom-sidecar".into()], Some(&sidecar)));
+
+        let project = HashMap::from([("litebin.project_id".to_string(), "myapp".to_string())]);
+        assert!(is_litebin_managed_container(&["/custom-name".into()], Some(&project)));
+
+        assert!(!is_litebin_managed_container(&["/postgres".into()], None));
+        assert!(!is_litebin_managed_container(&["/zerobyte".into()], None));
     }
 }

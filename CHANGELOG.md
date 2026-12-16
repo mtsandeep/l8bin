@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Container scan showed LiteBin's own `l8b-*` helper containers** — `scan_foreign_containers` now excludes `l8b-*` containers (`l8b-updater-master`, `l8b-updater-agent`, `l8b-du-*`, `l8b-transfer-*`) and `litebin.sidecar`-labeled containers alongside `litebin-*` containers.
+
 ## [0.4.40] - 2026-12-15
 
 ### Added
