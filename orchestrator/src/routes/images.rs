@@ -291,18 +291,10 @@ pub async fn upload_target(
     }
 
     // Relay: stage on master, stream assembled tar to the agent at commit.
-    let s = match &layered {
-        Some((artifacts, config_digest, manifest_digest)) => state.upload_store.mint_layers(
-            &req.project_id,
-            &req.image_id,
-            &node_id,
-            DEFAULT_TTL_SECS,
-            artifacts.clone(),
-            config_digest.clone().unwrap_or_default(),
-            manifest_digest.clone().unwrap_or_default(),
-        )?,
-        None => state.upload_store.mint(&req.project_id, &req.image_id, &node_id, DEFAULT_TTL_SECS)?,
-    };
+    // Master cannot hydrate layers from a remote agent's Docker store, so relay uses
+    // full-tar upload unless the exact image is already present on the agent.
+    let relay_plan = plan.filter(|p| p.image_present);
+    let s = state.upload_store.mint(&req.project_id, &req.image_id, &node_id, DEFAULT_TTL_SECS)?;
     Ok(Json(UploadTargetResponse {
         mode: "relay".into(),
         node_id: node_id.clone(),
@@ -311,7 +303,7 @@ pub async fn upload_target(
         expires_at: s.expires_at,
         base_url: None,
         ca_pem: None,
-        layers: plan,
+        layers: relay_plan,
     }))
 }
 
@@ -516,9 +508,13 @@ pub async fn blob_commit(
     Ok(Json(ArtifactCommitResponse { digest: verified }))
 }
 
-/// Assemble the partial image tar (uploaded blobs + references to layers already in
-/// Docker's store) and load it into this master's Docker.
+/// Hydrate any cached layers from local Docker, assemble the tar, and load it.
 async fn commit_layers_local(state: &AppState, prep: &upload::PreparedLayersCommit) -> Result<String, ApiError> {
+    state
+        .docker
+        .hydrate_layers_to_blobstore(&prep.blobstore, &prep.config_digest)
+        .await
+        .map_err(|e| ApiError::internal(format!("layer hydration failed: {e}")))?;
     let tar_path = prep.blobstore.join(format!("load-{}.tar", uuid::Uuid::new_v4().simple()));
     let blobstore = prep.blobstore.clone();
     let manifest_digest = prep.manifest_digest.clone();

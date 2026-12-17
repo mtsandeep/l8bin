@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Hydrate cached layers from the node's Docker store on incremental deploys** — before `docker load`, the node extracts any already-present layers from its local Docker store into the upload blobstore (fixing `404: No such image` on config/env-only rebuilds), and `l8b` prints `Skipping layers (0 needed)` when all layers are already on the node.
+
 ## [0.4.41] - 2026-12-17
 
 ### Added

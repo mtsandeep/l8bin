@@ -157,13 +157,14 @@ pub async fn upload_image(
                 total_layers,
                 needed
             );
-            println!("  🗜️  Compressed required layers — {}", HumanBytes(artifacts_size(assets, &plan.artifacts)));
-            let what = if needed == 0 {
-                "Uploading config + manifest".to_string()
+            let total_bytes = artifacts_size(assets, &plan.artifacts);
+            if needed == 0 {
+                println!("  ⏭️  Skipping layers (0 needed)");
+                println!("  ↑  Updating image config + manifest ({})", HumanBytes(total_bytes));
             } else {
-                format!("Uploading {needed} layers + config + manifest")
-            };
-            println!("  ↑  {what}");
+                println!("  🗜️  Compressed required layers — {}", HumanBytes(total_bytes));
+                println!("  ↑  Uploading {needed} layers + config + manifest");
+            }
         }
         match upload_artifacts(&upload_client, &base, &target, assets, &plan.artifacts, ci_mode).await {
             Ok(resolved) => {
@@ -302,18 +303,20 @@ async fn chunked_upload(
 
     loop {
         // Seed the bar from the server-confirmed received set (never falsely 0).
-        let received = fetch_status(client, base, &target.token, scope).await.unwrap_or_default();
+        let (received, server_knows_total) = fetch_status(client, base, &target.token, scope).await.unwrap_or_default();
         let mut received_bytes: u64 = received.iter().map(|&i| chunk_bytes(i, chunk_size, file_size)).sum();
         if let Some(pb) = &pb {
             pb.set_position(received_bytes);
         }
 
         let mut last_err: Option<anyhow::Error> = None;
+        let mut sent_any = server_knows_total;
 
         for index in 0..total_chunks {
-            if received.contains(&index) {
+            if received.contains(&index) && sent_any {
                 continue;
             }
+            sent_any = true;
             match post_chunk_with_retry(client, base, &target.token, scope, index, total_chunks, tar_path, chunk_size)
                 .await
             {
@@ -397,7 +400,12 @@ fn chunk_bytes(index: u64, chunk_size: usize, file_size: u64) -> u64 {
     std::cmp::min(chunk_size as u64, file_size - start)
 }
 
-async fn fetch_status(client: &reqwest::Client, base: &str, token: &str, scope: Scope<'_>) -> Result<HashSet<u64>> {
+async fn fetch_status(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    scope: Scope<'_>,
+) -> Result<(HashSet<u64>, bool)> {
     let url = status_url_for(base, token, scope);
     let resp = client.get(&url).send().await.context("status request failed")?;
     if !resp.status().is_success() {
@@ -405,7 +413,8 @@ async fn fetch_status(client: &reqwest::Client, base: &str, token: &str, scope: 
     }
     let v: serde_json::Value = resp.json().await.context("status response parse failed")?;
     let set = v["received"].as_array().map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
-    Ok(set)
+    let knows_total = v["total"].is_u64();
+    Ok((set, knows_total))
 }
 
 /// POST one chunk with up to 3 automatic attempts. Returns the byte count on success.

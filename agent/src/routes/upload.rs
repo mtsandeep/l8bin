@@ -150,8 +150,13 @@ pub async fn blob_commit(
     Ok(Json(ArtifactCommitResponse { digest: verified }))
 }
 
-/// Assemble the partial image tar from the verified blobs and load it into Docker.
+/// Hydrate any cached layers from the local Docker store, assemble the tar, and load it.
 async fn commit_layers(state: &AgentState, prep: &PreparedLayersCommit) -> Result<String, ApiError> {
+    state
+        .docker
+        .hydrate_layers_to_blobstore(&prep.blobstore, &prep.config_digest)
+        .await
+        .map_err(|e| ApiError::internal(format!("layer hydration failed: {e}")))?;
     let tar_path = prep.blobstore.join(format!("load-{:016x}.tar", rand::random::<u64>()));
     let blobstore = prep.blobstore.clone();
     let manifest_digest = prep.manifest_digest.clone();

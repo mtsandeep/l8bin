@@ -673,6 +673,85 @@ impl DockerManager {
         Ok(set.into_iter().collect())
     }
 
+    /// Populate `blobstore` with any layer `diffID`s required by `config_digest` that were
+    /// not uploaded (because they already exist in this node's Docker image store).
+    pub async fn hydrate_layers_to_blobstore(
+        &self,
+        blobstore: &std::path::Path,
+        config_digest: &str,
+    ) -> anyhow::Result<()> {
+        use std::collections::HashSet;
+        use tokio::io::AsyncWriteExt;
+
+        let missing = crate::image_layout::missing_layer_diff_ids(blobstore, config_digest)?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut remaining: HashSet<String> = missing.into_iter().collect();
+
+        let images = self.docker.list_images(Some(ListImagesOptions::default())).await?;
+        let mut candidates: Vec<(String, HashSet<String>)> = Vec::new();
+        for img in &images {
+            if let Ok(info) = self.docker.inspect_image(&img.id).await
+                && let Some(layers) = info.root_fs.and_then(|r| r.layers)
+            {
+                let matching: HashSet<String> = layers.into_iter().filter(|l| remaining.contains(l)).collect();
+                if !matching.is_empty() {
+                    candidates.push((img.id.clone(), matching));
+                }
+            }
+        }
+
+        // Greedy set cover: pull the fewest local images needed to cover all cached layers.
+        let mut plan: Vec<(String, HashSet<String>)> = Vec::new();
+        while !remaining.is_empty() {
+            let best_idx = candidates
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, (_, set))| set.intersection(&remaining).count())
+                .map(|(i, _)| i);
+            let Some(idx) = best_idx else {
+                break;
+            };
+            let (image_id, set) = candidates.swap_remove(idx);
+            let covered: HashSet<String> = set.intersection(&remaining).cloned().collect();
+            if covered.is_empty() {
+                break;
+            }
+            for layer in &covered {
+                remaining.remove(layer);
+            }
+            plan.push((image_id, covered));
+        }
+
+        if !remaining.is_empty() {
+            anyhow::bail!("cached layer(s) no longer present on node: {:?}", remaining);
+        }
+
+        tokio::fs::create_dir_all(blobstore).await?;
+        for (image_id, wanted) in plan {
+            let tmp_tar = blobstore.join(format!("hydrate-{:016x}.tar", rand::random::<u64>()));
+            let mut file = tokio::fs::File::create(&tmp_tar).await?;
+            let mut stream = self.docker.export_image(&image_id);
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(|e| anyhow::anyhow!("export image {image_id} failed: {e}"))?;
+                file.write_all(&bytes).await?;
+            }
+            file.flush().await?;
+            drop(file);
+
+            let tar_c = tmp_tar.clone();
+            let store_c = blobstore.to_path_buf();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::image_layout::extract_layers_from_save_tar(&tar_c, &wanted, &store_c)
+            })
+            .await;
+            let _ = tokio::fs::remove_file(&tmp_tar).await;
+            res??;
+        }
+        Ok(())
+    }
+
     /// Compute image statistics: dangling count/size, in-use count/size, total.
     /// A "dangling" image is one with no repo tags (untagged).
     pub async fn image_stats(&self) -> crate::types::ImageStats {

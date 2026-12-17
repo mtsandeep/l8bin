@@ -246,9 +246,9 @@ pub fn write_image_bundle_tar(images_root: &Path, manifest_digest: &str, out_pat
     Ok(())
 }
 
-/// Build a `docker load`-able tar from a blob store that only holds the missing layer
-/// blobs plus the config and OCI manifest blobs; layers already present in the node's
-/// Docker store are referenced by digest but left out of the archive.
+/// Build a `docker load`-able tar from `blobs_dir` (either an OCI layout root or a flat
+/// blobstore) holding the config, OCI manifest, and available layer blobs. Callers
+/// targeting `docker load` hydrate any cached layers from the node's Docker store first.
 pub fn write_partial_image_tar(blobs_dir: &Path, manifest_digest: &str, out_path: &Path) -> anyhow::Result<()> {
     let oci_blobs = blobs_dir.join(OCI_BLOBS_DIR);
     let blobs = if oci_blobs.is_dir() { oci_blobs } else { blobs_dir.to_path_buf() };
@@ -393,6 +393,121 @@ fn copy_tar_member_to_blob(tar_path: &Path, member: &str, blobs: &Path) -> anyho
         return Ok((hex, size, gzip));
     }
     anyhow::bail!("docker save archive is missing member '{member}'")
+}
+
+/// Return any layer `diffID`s from `config_digest` that are not yet present in `blobstore`.
+pub fn missing_layer_diff_ids(blobstore: &Path, config_digest: &str) -> anyhow::Result<Vec<String>> {
+    let config_hex =
+        config_digest.strip_prefix("sha256:").ok_or_else(|| anyhow::anyhow!("config digest is not sha256"))?;
+    let bytes = std::fs::read(blobstore.join(config_hex))?;
+    let config: ImageConfig = serde_json::from_slice(&bytes)?;
+    Ok(config
+        .rootfs
+        .diff_ids
+        .into_iter()
+        .filter(|id| id.strip_prefix("sha256:").is_some_and(|hex| !blobstore.join(hex).exists()))
+        .collect())
+}
+
+/// Extract the requested layer `diffID`s from a `docker save` tar into `blobstore/<diff_hex>`,
+/// decompressing gzipped layers so each stored blob matches its `diffID`.
+pub fn extract_layers_from_save_tar(
+    save_tar: &Path,
+    needed_diff_ids: &std::collections::HashSet<String>,
+    blobstore: &Path,
+) -> anyhow::Result<()> {
+    if needed_diff_ids.is_empty() {
+        return Ok(());
+    }
+    let manifest_bytes = read_tar_member(save_tar, OCI_MANIFEST_FILE)?
+        .ok_or_else(|| anyhow::anyhow!("docker save archive has no {OCI_MANIFEST_FILE}"))?;
+    let entries: Vec<DockerSaveEntry> = serde_json::from_slice(&manifest_bytes)?;
+    let entry = entries.into_iter().next().ok_or_else(|| anyhow::anyhow!("empty {OCI_MANIFEST_FILE}"))?;
+    let config_bytes = read_tar_member(save_tar, &entry.config)?
+        .ok_or_else(|| anyhow::anyhow!("docker save archive is missing config member '{}'", entry.config))?;
+    let config: ImageConfig = serde_json::from_slice(&config_bytes)?;
+    if config.rootfs.diff_ids.len() != entry.layers.len() {
+        anyhow::bail!(
+            "config lists {} diffIDs but the archive has {} layers",
+            config.rootfs.diff_ids.len(),
+            entry.layers.len()
+        );
+    }
+
+    let mut member_to_diff: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (i, diff_id) in config.rootfs.diff_ids.iter().enumerate() {
+        if needed_diff_ids.contains(diff_id)
+            && let Some(hex) = diff_id.strip_prefix("sha256:")
+        {
+            let norm = entry.layers[i].strip_prefix("./").unwrap_or(&entry.layers[i]).to_string();
+            member_to_diff.insert(norm, hex.to_string());
+        }
+    }
+    if member_to_diff.is_empty() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(blobstore)?;
+    let mut archive = tar::Archive::new(std::fs::File::open(save_tar)?);
+    for entry_res in archive.entries()? {
+        let mut tar_entry = entry_res?;
+        let path = tar_entry.path()?.into_owned();
+        let raw = path.to_string_lossy();
+        let norm = raw.strip_prefix("./").unwrap_or(&raw);
+        let Some(diff_hex) = member_to_diff.get(norm) else {
+            continue;
+        };
+        let fin = blobstore.join(diff_hex);
+        if fin.exists() {
+            continue;
+        }
+        let tmp = blobstore.join(format!(".tmp-{}", unique_suffix()));
+        let mut head = [0u8; 2];
+        let head_n = tar_entry.read(&mut head)?;
+        let is_gzip = head_n >= 2 && head[0] == 0x1f && head[1] == 0x8b;
+        let chained = std::io::Read::chain(std::io::Cursor::new(&head[..head_n]), tar_entry);
+        let copy_res = (|| -> anyhow::Result<String> {
+            let mut out = std::fs::File::create(&tmp)?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 128 * 1024];
+            if is_gzip {
+                let mut dec = flate2::read::GzDecoder::new(chained);
+                loop {
+                    let n = dec.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    out.write_all(&buf[..n])?;
+                }
+            } else {
+                let mut r = chained;
+                loop {
+                    let n = r.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    out.write_all(&buf[..n])?;
+                }
+            }
+            Ok(hex::encode(hasher.finalize()))
+        })();
+        match copy_res {
+            Ok(got) if got == *diff_hex => {
+                std::fs::rename(&tmp, &fin)?;
+            }
+            Ok(got) => {
+                let _ = std::fs::remove_file(&tmp);
+                anyhow::bail!("extracted layer digest mismatch: expected {diff_hex}, got {got}");
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verified, gzip-normalized upload assets carved out of a built image.
