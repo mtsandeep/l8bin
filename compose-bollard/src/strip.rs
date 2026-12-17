@@ -62,10 +62,11 @@ fn container_only_spec(spec: &str) -> Option<String> {
         Some((p, proto)) => (p, Some(proto)),
         None => (spec, None),
     };
-    if !port_part.contains(':') {
+    let parts = port_segments(port_part);
+    if parts.len() < 2 {
         return None;
     }
-    let container = port_part.rsplit(':').next()?.trim();
+    let container = parts.last()?.trim();
     if container.is_empty() {
         return None;
     }
@@ -73,6 +74,32 @@ fn container_only_spec(spec: &str) -> Option<String> {
         Some(proto) => format!("{container}/{proto}"),
         None => container.to_string(),
     })
+}
+
+/// Split on `:` outside `${...}` interpolation braces.
+fn port_segments(spec: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut chars = spec.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '$' && chars.peek() == Some(&'{') {
+            depth += 1;
+            current.push(ch);
+            if let Some(next) = chars.next() {
+                current.push(next);
+            }
+        } else if ch == '}' && depth > 0 {
+            depth -= 1;
+            current.push(ch);
+        } else if ch == ':' && depth == 0 {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    parts.push(current);
+    parts
 }
 
 #[cfg(test)]
@@ -117,6 +144,14 @@ mod tests {
         assert_eq!(strip.removed, vec![("a".to_string(), "published:8080".to_string())]);
         assert!(!strip.yaml.contains("published"));
         assert!(!strip.yaml.contains("18080"));
+    }
+
+    #[test]
+    fn env_template_port_is_not_treated_as_host_mapping() {
+        let yaml = "services:\n  a:\n    image: nginx\n    ports:\n      - \"${BACKUP_PORT:-8787}\"\n";
+        let strip = strip_host_port_bindings(yaml).unwrap();
+        assert!(strip.removed.is_empty());
+        assert_eq!(strip.yaml, yaml);
     }
 
     #[test]

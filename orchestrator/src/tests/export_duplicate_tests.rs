@@ -8,44 +8,10 @@ use axum_test::{TestServer, TestServerConfig};
 use sqlx::SqlitePool;
 use tokio::sync::Semaphore;
 
-use crate::tests::helpers::{build_router, build_test_state, login, test_config, test_server_with_db};
+use crate::tests::helpers::{ExportsDir, build_router, build_test_state, login, test_config, test_server_with_db};
 
 // Env-var-backed folders are process-global; tests that repoint them serialize.
-static EXPORTS_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static IMPORTS_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Points `EXPORTS_DIR` at a fresh temp dir for the duration of a test, to the
-/// exclusion of the other tests that repoint it. A poisoned lock is taken over
-/// — it only excludes, it guards no invariant — and the env var is restored on
-/// drop, so a failed assertion can neither fail the next test nor leak the
-/// folder into it.
-struct ExportsDir {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    dir: std::path::PathBuf,
-}
-
-impl ExportsDir {
-    fn new(tag: &str) -> Self {
-        let lock = EXPORTS_DIR_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // SAFETY: EXPORTS_DIR is process-global; this test holds EXPORTS_DIR_LOCK.
-        unsafe {
-            std::env::set_var("EXPORTS_DIR", &dir);
-        }
-        Self { _lock: lock, dir }
-    }
-}
-
-impl Drop for ExportsDir {
-    fn drop(&mut self) {
-        // SAFETY: EXPORTS_DIR is process-global; this test holds EXPORTS_DIR_LOCK.
-        unsafe {
-            std::env::remove_var("EXPORTS_DIR");
-        }
-        std::fs::remove_dir_all(&self.dir).ok();
-    }
-}
 
 async fn insert_project(db: &SqlitePool, id: &str, name: Option<&str>, status: &str, deploy_type: Option<&str>) {
     let user_id: String = sqlx::query_scalar("SELECT id FROM users LIMIT 1")

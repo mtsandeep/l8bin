@@ -206,10 +206,9 @@ pub(super) async fn cleanup_and_prepare(
     mutations: &PlanMutations,
     proxy_injected: bool,
 ) -> Result<Vec<String>, axum::response::Response> {
-    // Clean up existing containers from a previous deploy (by name prefix)
+    // Clean up existing containers from a previous deploy (by project workload name)
     // On partial redeploy, only remove targeted service containers
-    let prefix = format!("litebin-{}.", req.project_id);
-    let all_containers = match state.docker.list_containers_by_prefix(&prefix).await {
+    let all_containers = match state.docker.list_project_workload_containers(&req.project_id).await {
         Ok(containers) => containers,
         Err(e) => {
             return Err(ApiError::internal(format!("failed to list existing project containers: {e}")).into_response());
@@ -231,9 +230,7 @@ pub(super) async fn cleanup_and_prepare(
         let service_name = inspect
             .name
             .as_deref()
-            .map(|name| name.trim_start_matches('/'))
-            .and_then(|name| name.strip_prefix(&prefix))
-            .map(str::to_owned);
+            .and_then(|name| litebin_common::docker::workload_container_service_name(&req.project_id, name));
         let should_remove = mutations
             .target_set
             .as_ref()

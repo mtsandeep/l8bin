@@ -147,12 +147,13 @@ pub(super) async fn build_and_upload_services(
                 node_id,
                 mode,
                 ci_mode,
+                saved_image.assets.as_ref(),
             )
             .await?;
             resolved_node = resolved_node.or(uploaded.node_id);
             uploaded.image_id
         };
-        let _ = std::fs::remove_file(&saved_image.path);
+        saved_image.cleanup();
 
         for info in &group {
             resolved_images.insert(info.svc_name.clone(), resolved_id.clone());

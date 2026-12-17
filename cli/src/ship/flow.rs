@@ -124,10 +124,12 @@ pub async fn run(
     // that project by default.
     let stored = crate::project_config::resolve_stored_project_for_server(project_dir, &server);
     let mut choices: Vec<String> = Vec::new();
+    let mut stored_project: Option<&ProjectInfo> = None;
     let mut stored_idx: Option<usize> = None;
-    if let Some(id) = stored.as_deref().filter(|id| projects.iter().any(|p| p.id == *id)) {
+    if let Some(project) = stored.as_deref().and_then(|id| projects.iter().find(|p| p.id == id)) {
         stored_idx = Some(choices.len());
-        choices.push(format!("{} (from {})", id.cyan(), crate::project_config::FILE_NAME));
+        stored_project = Some(project);
+        choices.push(format!("{} (from {})", project.id.cyan(), crate::project_config::FILE_NAME));
     } else if let Some(id) = &stored {
         println!(
             "  {} {} names project '{}' but it is not on this server.",
@@ -141,7 +143,7 @@ pub async fn run(
     choices.push("Existing project".to_string());
     let selection = Select::new().with_prompt("Deploy to").items(&choices).default(0).interact()?;
 
-    if let Some(project) = stored_idx.filter(|idx| *idx == selection).and_then(|idx| projects.get(idx)) {
+    if let Some(project) = stored_project.filter(|_| stored_idx == Some(selection)) {
         choose_action(&client, &server, project_dir, port_override, compose_file, &env_source, project, Access::Full)
             .await
     } else if selection == new_idx {
@@ -214,6 +216,7 @@ async fn deploy_existing(
     } else {
         Some(resolve_app_port(project_dir, port_override)?)
     };
+    let current_public = project.public_stats.as_ref().map(|s| s.service_name.as_str());
     let url = super::deploy::build_and_deploy(
         client,
         server,
@@ -225,6 +228,7 @@ async fn deploy_existing(
         env_source.clone(),
         is_first,
         existing_node,
+        current_public,
     )
     .await?;
     print_deploy_result(url.as_deref(), project.is_background);
@@ -330,6 +334,7 @@ async fn new_project_flow(
         is_background,
         env_source.clone(),
         true,
+        None,
         None,
     )
     .await?;

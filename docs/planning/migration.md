@@ -299,6 +299,10 @@ connectivity or trust between the two masters. The user carries the file.
   `GET /exports` (folder), `POST /imports` (folder file or uploaded bundle;
   auto-suffix `-2`… on id collision; arch mismatch with embedded images
   rejected), `POST /imports/upload` (streamed raw body), `GET /imports`.
+- **Directory layout (optional, for the backup flow)**: `layout: "dir" | "both"` on the same
+  export call writes a stable directory `exports/{id}/` (manifest + `project/` + `volumes/` +
+  `images/` as an OCI layout, `LAST_OK` last) and, for `both`, packs the tar from it. The
+  dashboard stays tar-only. See [image-layers.md](../topics/image-layers.md#directory-exports).
 - **Folders**: `data/exports` and `data/imports` are host-bind mounted
   (`./exports`, `./imports` next to `projects/` in the compose file) so
   bundles can be scp'd in/out: `scp app.l8b.tar.gz server:~/litebin/imports/`.

@@ -42,18 +42,24 @@ async fn resolve_deploy_settings(
 
     // Requests that omit workload type or port keep the project's current
     // settings — both are set once and sticky afterwards.
-    let (existing_background, existing_port): (Option<bool>, Option<i64>) = if is_update {
-        sqlx::query_as("SELECT is_background, internal_port FROM projects WHERE id = ?")
+    let (existing_background, existing_port, existing_type): (Option<bool>, Option<i64>, Option<String>) = if is_update
+    {
+        sqlx::query_as("SELECT is_background, internal_port, deploy_type FROM projects WHERE id = ?")
             .bind(&payload.project_id)
             .fetch_optional(&state.db)
             .await
             .ok()
             .flatten()
-            .map(|(b, p)| (Some(b), p))
-            .unwrap_or((None, None))
+            .map(|(b, p, t)| (Some(b), p, t))
+            .unwrap_or((None, None, None))
     } else {
-        (None, None)
+        (None, None, None)
     };
+    if existing_type.as_deref() == Some("compose") {
+        return Err(ApiError::conflict(
+            "compose projects cannot be redeployed as a single image; deploy the compose file instead",
+        ));
+    }
     let is_background = resolve_background(payload.is_background, existing_background);
     let port = resolve_port(payload.port, existing_port);
 

@@ -87,8 +87,19 @@ pub fn analyze_compose_yaml_for_workload(
     project_id: Option<&str>,
     is_background: bool,
 ) -> Result<(ComposeFile, CompatibilityReport)> {
+    analyze_compose_yaml_for_workload_with_env(yaml, public_service, project_id, is_background, &[])
+}
+
+/// Compatibility analysis with runtime env used to resolve `${VAR}` port values.
+pub fn analyze_compose_yaml_for_workload_with_env(
+    yaml: &str,
+    public_service: Option<&str>,
+    project_id: Option<&str>,
+    is_background: bool,
+    extra_env: &[String],
+) -> Result<(ComposeFile, CompatibilityReport)> {
     let root: serde_yaml::Value = serde_yaml::from_str(yaml)?;
-    let compose = ComposeParser::parse(yaml)?;
+    let compose = ComposeParser::parse_with_interpolation(yaml, extra_env, false)?;
     let report = analyze_compose_for_workload(&root, &compose, public_service, project_id, is_background)?;
     Ok((compose, report))
 }

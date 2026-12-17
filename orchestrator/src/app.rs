@@ -49,6 +49,9 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/projects/{id}/compose", get(crate::routes::projects::get_project_compose))
         .route("/nodes", get(crate::routes::nodes::list_nodes))
         .route("/nodes/image-stats", get(crate::routes::nodes::node_image_stats))
+        .route("/nodes/{id}/layers", get(crate::routes::nodes::node_layers))
+        .route("/nodes/{id}/layers/check", post(crate::routes::nodes::check_node_layers))
+        .route("/images/layers", get(crate::routes::images::image_layers))
         .route("/meta", get(crate::routes::meta::get_meta))
         .route("/whoami", get(crate::routes::meta::whoami))
         .route("/github/status", get(crate::routes::github::runs::bulk_status))
@@ -65,6 +68,8 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/projects/{id}/duplicate", post(crate::routes::manage::handlers::duplicate_project))
         .route("/projects/{id}/export", post(crate::routes::manage::handlers::export_project))
         .route("/exports", get(crate::routes::exports::list_exports))
+        .route("/exports/dirs/{dir}", get(crate::routes::exports::export_dir_listing))
+        .route("/exports/dirs/{dir}/file", get(crate::routes::exports::export_dir_file))
         .route(
             "/exports/{file}",
             get(crate::routes::exports::download_export).delete(crate::routes::exports::delete_export),
@@ -181,6 +186,9 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route(&litebin_common::upload::master_status_route(), get(crate::routes::images::chunk_status))
         .route(&litebin_common::upload::master_chunk_route(), post(crate::routes::images::chunk_upload))
         .route(&litebin_common::upload::master_commit_route(), post(crate::routes::images::chunk_commit))
+        .route(&litebin_common::upload::master_blob_status_route(), get(crate::routes::images::blob_status))
+        .route(&litebin_common::upload::master_blob_chunk_route(), post(crate::routes::images::blob_chunk))
+        .route(&litebin_common::upload::master_blob_commit_route(), post(crate::routes::images::blob_commit))
         // Chunk bodies can be up to ~the chunk size; raise axum's default 2 MiB limit.
         .layer(axum::extract::DefaultBodyLimit::max(litebin_common::upload::MAX_UPLOAD_BODY));
 

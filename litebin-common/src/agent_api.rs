@@ -43,6 +43,8 @@ pub const IMAGES_INSPECT_PATH: &str = "/images/inspect";
 pub const IMAGES_EXPORT_PATH: &str = "/images/export";
 pub const IMAGES_REMOVE_UNUSED_PATH: &str = "/images/remove-unused";
 pub const IMAGES_PRUNE_PATH: &str = "/images/prune";
+pub const IMAGES_LAYERS_PATH: &str = "/images/layers";
+pub const IMAGES_LAYERS_ALL_PATH: &str = "/images/layers/all";
 pub const VOLUME_EXPORT_PATH: &str = "/volumes/export";
 pub const VOLUME_IMPORT_PATH: &str = "/volumes/import";
 pub const VOLUME_REMOVE_PATH: &str = "/volumes/remove";
@@ -354,6 +356,24 @@ pub struct InspectQueryParams {
 #[derive(Serialize, Deserialize)]
 pub struct InspectResponse {
     pub image_id: String,
+}
+
+/// GET /images/layers?image=… — image ID + ordered layer diffIDs.
+#[derive(Serialize, Deserialize)]
+pub struct ImageLayersQueryParams {
+    pub image: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ImageLayersResponse {
+    pub image_id: String,
+    pub layers: Vec<String>,
+}
+
+/// GET /images/layers/all — union of layer diffIDs on the node.
+#[derive(Serialize, Deserialize)]
+pub struct AllLayersResponse {
+    pub layers: Vec<String>,
 }
 
 // ── Runtime env file (/internal/env) ─────────────────────────────────────────

@@ -158,6 +158,9 @@ pub(super) async fn remote_deploy_path(
         )
             .into_response());
     }
+    if v.target_services.is_none() {
+        super::persist::remove_stale_services(&state.db, project_id, &v.start_order).await;
+    }
     status::derive_and_set_project_status(&state.db, project_id).await;
 
     // Trigger route sync

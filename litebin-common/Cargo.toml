@@ -29,6 +29,8 @@ rand = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
 async-stream = { workspace = true }
 urlencoding = { workspace = true }
 shlex = { workspace = true }

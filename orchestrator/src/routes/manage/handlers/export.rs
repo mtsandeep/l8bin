@@ -1,21 +1,20 @@
-//! Project export — write a self-contained `.l8b.tar.gz` bundle (manifest +
-//! project dir + volumes + uploaded images) into the exports folder and make
-//! it downloadable. The source stops briefly for consistent volume tars and
-//! restarts afterwards. Doubles as a full (cold) project backup.
+//! Project export — build a stable export directory (manifest, project tree, volume
+//! trees, OCI image layout) and, when requested, a `.l8b.tar.gz` bundle packed from it.
+//! The source stops briefly for the file/volume snapshot and restarts before the
+//! (stop-free) image capture. Doubles as a full (cold) project backup.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path as AxumPath, State},
     http::StatusCode,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::AppState;
-use crate::copy_engine::{self, NodeRef, bundle, manifest};
+use crate::copy_engine::{self, NodeRef, export_dir, manifest, oci, tree};
 use crate::routes::exports::ExportJob;
 use crate::status::{self, ProjectUpdateFields};
 use litebin_common::docker::TransferKind;
@@ -24,17 +23,42 @@ use litebin_common::types::{Project, ProjectStatus};
 
 use super::stop_start::start_project;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportLayout {
+    /// `.l8b.tar.gz` bundle only (default).
+    #[default]
+    Tar,
+    /// Stable export directory only.
+    Dir,
+    /// Export directory plus the bundle packed from it.
+    Both,
+}
+
+impl ExportLayout {
+    fn keeps_dir(self) -> bool {
+        matches!(self, Self::Dir | Self::Both)
+    }
+
+    fn packs_tar(self) -> bool {
+        matches!(self, Self::Tar | Self::Both)
+    }
+}
+
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct ExportRequest {
-    /// Include `.env` secrets in the bundle (default true).
+    /// Include `.env` secrets in the export (default true).
     #[serde(default = "default_true")]
     pub include_env: bool,
-    /// Include volume data tars in the bundle (default true).
+    /// Include volume data (default true).
     #[serde(default = "default_true")]
     pub include_volumes: bool,
-    /// Bundle uploaded (sha256) images; off = the target node must already have them.
+    /// Capture uploaded (sha256) images; off = the target node must already have them.
     #[serde(default = "default_true")]
     pub include_images: bool,
+    /// `tar` (default), `dir`, or `both`.
+    #[serde(default)]
+    pub layout: ExportLayout,
 }
 
 fn default_true() -> bool {
@@ -45,7 +69,7 @@ fn default_true() -> bool {
     post,
     path = "/projects/{id}/export",
     request_body = ExportRequest,
-    description = "Export a project as a downloadable/scp-able bundle: stop briefly for a consistent snapshot, write manifest + project files + volumes + uploaded images to the exports folder, restart. The bundle imports on any LiteBin master (POST /imports) and doubles as a full project backup.",
+    description = "Export a project: stop briefly for a consistent snapshot, write a directory (manifest, project files, volume trees, OCI image layout) and/or a .l8b.tar.gz bundle packed from it, restart. The bundle imports on any LiteBin master (POST /imports).",
     params(("id" = String, Path, description = "Project ID")),
     responses(
         (status = 202, description = "Export started in background", body = serde_json::Value),
@@ -57,7 +81,7 @@ fn default_true() -> bool {
 )]
 pub async fn export_project(
     State(state): State<AppState>,
-    Path(project_id): Path<String>,
+    AxumPath(project_id): AxumPath<String>,
     Json(payload): Json<ExportRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
@@ -108,6 +132,7 @@ pub async fn export_project(
             status: "running".into(),
             error: None,
             artifact: None,
+            directory: None,
             size_bytes: None,
             created_at: now,
             finished_at: None,
@@ -123,14 +148,16 @@ pub async fn export_project(
     }
 
     let state_bg = state.clone();
-    let include_env = payload.include_env;
-    let include_volumes = payload.include_volumes;
+    let opts = ExportOptions {
+        include_env: payload.include_env,
+        include_volumes: payload.include_volumes,
+        include_images: payload.include_images,
+        layout: payload.layout,
+    };
     let pid = project.id.clone();
     let job_id_bg = job_id.clone();
     tokio::spawn(async move {
-        if let Err(e) =
-            run_export(&state_bg, &pid, was_running, include_env, include_volumes, include_images, &job_id_bg).await
-        {
+        if let Err(e) = run_export(&state_bg, &pid, was_running, opts, &job_id_bg).await {
             tracing::error!(project = %pid, error = %e, "export failed");
             crate::routes::deploy::logs::push_deploy_log(&state_bg, &pid, &format!("export failed: {e}"));
             if let Some(mut job) = state_bg.export_jobs.get_mut(&job_id_bg) {
@@ -161,19 +188,42 @@ pub async fn export_project(
             "job_id": job_id,
             "project_id": project.id,
             "status": "exporting",
+            "layout": opts.layout,
             "warnings": warnings,
         })),
     ))
+}
+
+#[derive(Clone, Copy)]
+struct ExportOptions {
+    include_env: bool,
+    include_volumes: bool,
+    include_images: bool,
+    layout: ExportLayout,
 }
 
 async fn run_export(
     state: &AppState,
     project_id: &str,
     was_running: bool,
-    include_env: bool,
-    include_volumes: bool,
-    include_images: bool,
+    opts: ExportOptions,
     job_id: &str,
+) -> anyhow::Result<()> {
+    let stage = export_dir::stage_dir(&copy_engine::exports_dir(), project_id);
+    let result = run_export_inner(state, project_id, was_running, opts, job_id, &stage).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_dir_all(&stage).await;
+    }
+    result
+}
+
+async fn run_export_inner(
+    state: &AppState,
+    project_id: &str,
+    was_running: bool,
+    opts: ExportOptions,
+    job_id: &str,
+    stage: &Path,
 ) -> anyhow::Result<()> {
     let logs = crate::routes::deploy::logs::push_deploy_log;
     let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
@@ -186,95 +236,81 @@ async fn run_export(
     };
     let tmp = copy_engine::spool_dir(state);
     tokio::fs::create_dir_all(&tmp).await?;
-    tokio::fs::create_dir_all(copy_engine::exports_dir()).await?;
+    let exports = copy_engine::exports_dir();
+    tokio::fs::create_dir_all(&exports).await?;
 
-    // Stop for a consistent snapshot; the hold lasts until the bundle is written.
-    logs(state, project_id, "stopping for export snapshot");
-    let source_hold = copy_engine::stop_on_source(state, project_id, &source).await?;
-
-    // Manifest.
     let export_source = manifest::ExportSource {
         master_version: env!("CARGO_PKG_VERSION").to_string(),
         node_id: source.node_id().to_string(),
         architecture: source.architecture(state).await,
     };
-    let m = manifest::build_from_db(&state.db, &project, export_source, include_env, include_volumes, include_images)
-        .await?;
-    let manifest_json = serde_json::to_vec(&m)?;
+    let mut m = manifest::build_from_db(
+        &state.db,
+        &project,
+        export_source,
+        opts.include_env,
+        opts.include_volumes,
+        opts.include_images,
+    )
+    .await?;
 
-    // Bundle: manifest + project dir + volumes + uploaded images.
-    let out = copy_engine::exports_dir().join(format!(
-        "{}-{}.l8b.tar.gz",
-        project.id,
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-    ));
-
-    let mut kinds: Vec<(String, TransferKind)> =
-        vec![(bundle::PROJECT_ENTRY.to_string(), TransferKind::ProjectDir(project_id.to_string()))];
-    if include_volumes {
-        for volume in super::volume_list(&state.db, &project).await {
-            kinds.push((format!("volumes/{volume}.tar"), TransferKind::Volume(volume)));
-        }
-    }
-    if include_images {
-        for image in copy_engine::project_image_refs(&state.db, &project).await {
-            if image.starts_with("sha256:") {
-                kinds.push((manifest::image_entry_name(&image), TransferKind::Image(image)));
-            }
-        }
-    }
-    let total = kinds.len();
-    logs(state, project_id, &format!("writing bundle ({total} payloads)"));
-
-    let queue = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::from(kinds)));
-    let state_for_closure = state.clone();
-    let source_for_closure = source.clone();
-    let project_id_for_filter = project_id.to_string();
-    let include_env_filter = include_env;
-    let next = move || {
-        let queue = queue.clone();
-        let state_for_closure = state_for_closure.clone();
-        let source_for_closure = source_for_closure.clone();
-        let tmp = tmp.clone();
-        let project_id_for_filter = project_id_for_filter.clone();
-        async move {
-            let next_item = queue.lock().map(|mut q| q.pop_front()).unwrap_or(None);
-            match next_item {
-                Some((name, kind)) => {
-                    let stream = source_for_closure.transfer_out(&state_for_closure, &kind).await?;
-                    // Strip .env* at write time when excluded so secrets never
-                    // touch disk inside the bundle.
-                    let stream = if matches!(kind, TransferKind::ProjectDir(_)) && !include_env_filter {
-                        copy_engine::reroot::reroot(stream, &project_id_for_filter, &project_id_for_filter, false, &tmp)
-                            .await?
-                    } else {
-                        stream
-                    };
-                    let spool = spool_stream(stream, &tmp, "export").await?;
-                    Ok::<_, anyhow::Error>(Some((name, spool)))
-                }
-                None => Ok(None),
-            }
-        }
-    };
-    bundle::write_bundle(&out, manifest_json, next).await?;
+    // Stop for a consistent snapshot; the hold lasts until files and volumes are captured.
+    logs(state, project_id, "stopping for export snapshot");
+    let source_hold = copy_engine::stop_on_source(state, project_id, &source).await?;
     let stopped_any = source_hold.stopped_any;
-    // Before the restart: `start_project` takes the same operation lock.
-    drop(source_hold);
 
-    // Publish the job result before the project status moves: pollers must never
-    // see the project settled while its export job still claims to be running.
-    let size = std::fs::metadata(&out).map(|m| m.len()).ok();
-    let artifact = out.file_name().map(|n| n.to_string_lossy().into_owned());
-    logs(state, project_id, &format!("export complete: {}", artifact.as_deref().unwrap_or_default()));
-    if let Some(mut job) = state.export_jobs.get_mut(job_id) {
-        job.status = "completed".into();
-        job.artifact = artifact;
-        job.size_bytes = size;
-        job.finished_at = Some(chrono::Utc::now().timestamp());
+    // Project tree.
+    logs(state, project_id, "capturing project files");
+    let project_dest = stage.join(export_dir::PROJECT_DIR);
+    tokio::fs::create_dir_all(&project_dest).await?;
+    let raw = source.transfer_out(state, &TransferKind::ProjectDir(project_id.to_string())).await?;
+    let spool = spool_stream(raw, &tmp, "project").await?;
+    let (spool_c, dest_c, pid) = (spool.clone(), project_dest, project_id.to_string());
+    let include_env = opts.include_env;
+    let unpack_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, u64)> {
+        tree::unpack_tar_file(&spool_c, &dest_c, &pid, Some(include_env))?;
+        tree::tree_hash(&dest_c)
+    })
+    .await;
+    let _ = tokio::fs::remove_file(&spool).await;
+    let (project_hash, project_size) = unpack_res??;
+
+    let mut payloads = vec![manifest::ExportPayload {
+        name: "project.tar".to_string(),
+        kind: "project".to_string(),
+        dir: Some(export_dir::PROJECT_DIR.to_string()),
+        sha256: project_hash,
+        size_bytes: project_size,
+    }];
+
+    // Volume trees.
+    if opts.include_volumes {
+        for volume in super::volume_list(&state.db, &project).await {
+            let dir_rel = format!("{}/{}", export_dir::VOLUMES_DIR, tree::slug(&volume));
+            let dest = stage.join(&dir_rel);
+            tokio::fs::create_dir_all(&dest).await?;
+            let raw = source.transfer_out(state, &TransferKind::Volume(volume.clone())).await?;
+            let spool = spool_stream(raw, &tmp, "volume").await?;
+            let (spool_c, dest_c) = (spool.clone(), dest.clone());
+            let unpack_res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, u64)> {
+                tree::unpack_tar_file(&spool_c, &dest_c, "volume", None)?;
+                tree::tree_hash(&dest_c)
+            })
+            .await;
+            let _ = tokio::fs::remove_file(&spool).await;
+            let (hash, size) = unpack_res??;
+            payloads.push(manifest::ExportPayload {
+                name: format!("volumes/{volume}.tar"),
+                kind: "volume".to_string(),
+                dir: Some(dir_rel),
+                sha256: hash,
+                size_bytes: size,
+            });
+        }
     }
 
-    // Restart the source if it was running.
+    // Release the snapshot hold and bring the source back before the stop-free image capture.
+    drop(source_hold);
     if was_running || stopped_any {
         logs(state, project_id, "restarting source");
         let _ = start_project(axum::extract::State(state.clone()), axum::extract::Path(project_id.to_string()))
@@ -284,6 +320,79 @@ async fn run_export(
         status::transition(&state.db, project_id, ProjectStatus::Stopped, &ProjectUpdateFields::default(), None)
             .await?;
     }
+
+    // Images: layer-addressed capture into the export's OCI layout (no stop needed).
+    let mut captured_images: Vec<oci::CapturedImage> = Vec::new();
+    if opts.include_images {
+        let refs: Vec<String> = copy_engine::project_image_refs(&state.db, &project)
+            .await
+            .into_iter()
+            .filter(|r| r.starts_with("sha256:"))
+            .collect();
+        if !refs.is_empty() {
+            logs(state, project_id, &format!("capturing {} uploaded image(s)", refs.len()));
+            let images_root = stage.join(export_dir::IMAGES_DIR);
+            for image_ref in &refs {
+                let raw = source.transfer_out(state, &TransferKind::Image(image_ref.clone())).await?;
+                let spool = spool_stream(raw, &tmp, "image").await?;
+                let (spool_c, root_c, ref_c) = (spool.clone(), images_root.clone(), image_ref.clone());
+                let captured =
+                    tokio::task::spawn_blocking(move || oci::capture_image_sync(&spool_c, &ref_c, &root_c)).await??;
+                let _ = tokio::fs::remove_file(&spool).await;
+                captured_images.push(captured);
+            }
+        }
+    }
+    for img in m.images.iter_mut() {
+        if let Some(cap) = captured_images.iter().find(|c| c.image_ref == img.r#ref) {
+            img.layers = cap.layers.clone();
+            img.manifest_digest = Some(cap.manifest_digest.clone());
+        }
+    }
+    m.payloads = payloads;
+    let manifest_json = serde_json::to_vec(&m)?;
+
+    export_dir::write_manifest_files(stage, &manifest_json)?;
+    export_dir::write_last_ok(stage)?;
+
+    // Pack the bundle from the directory, then publish the directory itself.
+    let tar_out = if opts.layout.packs_tar() {
+        let out = exports.join(format!("{}-{}.l8b.tar.gz", project_id, chrono::Utc::now().format("%Y%m%d-%H%M%S")));
+        logs(state, project_id, "packing bundle from export directory");
+        export_dir::pack_bundle_from_dir(stage, &m, &manifest_json, &out, &tmp).await?;
+        Some(out)
+    } else {
+        None
+    };
+    let final_dir = exports.join(project_id);
+    if opts.layout.keeps_dir() {
+        if let Err(e) = export_dir::commit_dir(stage, &final_dir).await {
+            if let Some(out) = &tar_out {
+                let _ = tokio::fs::remove_file(out).await;
+            }
+            return Err(e);
+        }
+    } else {
+        let _ = tokio::fs::remove_dir_all(stage).await;
+    }
+
+    // Publish the job result: pollers must see it completed once the project is settled.
+    let artifact = tar_out.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+    let directory = opts.layout.keeps_dir().then(|| project_id.to_string());
+    let size = match &tar_out {
+        Some(out) => std::fs::metadata(out).map(|meta| meta.len()).ok(),
+        None => Some(tree::dir_size(&final_dir)),
+    };
+    let summary = artifact.clone().or_else(|| directory.clone()).unwrap_or_default();
+    logs(state, project_id, &format!("export complete: {summary}"));
+    if let Some(mut job) = state.export_jobs.get_mut(job_id) {
+        job.status = "completed".into();
+        job.artifact = artifact;
+        job.directory = directory;
+        job.size_bytes = size;
+        job.finished_at = Some(chrono::Utc::now().timestamp());
+    }
+
     if source != NodeRef::Local {
         crate::cloudflare_router::push_project_meta_to_agent(
             source.node_id(),
@@ -297,7 +406,7 @@ async fn run_export(
     Ok(())
 }
 
-/// Spool a transfer stream to a temp file (bundle entries need sizes up front).
+/// Spool a transfer stream to a temp file (payload entries need sizes up front).
 async fn spool_stream(
     stream: std::pin::Pin<Box<dyn futures_util::Stream<Item = bytes::Bytes> + Send>>,
     tmp_dir: &std::path::Path,

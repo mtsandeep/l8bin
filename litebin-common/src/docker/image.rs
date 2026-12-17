@@ -647,6 +647,32 @@ impl DockerManager {
         info.config?.user
     }
 
+    /// Image ID and ordered layer diffIDs (`RootFS.Layers`, bottom → top).
+    pub async fn inspect_image_layers(&self, image_ref: &str) -> anyhow::Result<(String, Vec<String>)> {
+        let info =
+            self.docker.inspect_image(image_ref).await.map_err(|e| anyhow::anyhow!("image inspect failed: {e}"))?;
+        let id = info.id.ok_or_else(|| anyhow::anyhow!("image inspect returned no id"))?;
+        let layers = info.root_fs.and_then(|r| r.layers).unwrap_or_default();
+        Ok((id, layers))
+    }
+
+    /// Union of layer diffIDs across every image in the local Docker store, sorted.
+    pub async fn node_layer_inventory(&self) -> anyhow::Result<Vec<String>> {
+        let images = self.docker.list_images(Some(ListImagesOptions::default())).await?;
+        let mut set = std::collections::BTreeSet::new();
+        for img in &images {
+            match self.docker.inspect_image(&img.id).await {
+                Ok(info) => {
+                    if let Some(layers) = info.root_fs.and_then(|r| r.layers) {
+                        set.extend(layers);
+                    }
+                }
+                Err(e) => tracing::debug!(image = %img.id, error = %e, "layer inventory: inspect failed"),
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
     /// Compute image statistics: dangling count/size, in-use count/size, total.
     /// A "dangling" image is one with no repo tags (untagged).
     pub async fn image_stats(&self) -> crate::types::ImageStats {

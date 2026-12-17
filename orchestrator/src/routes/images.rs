@@ -142,6 +142,13 @@ pub struct UploadTargetRequest {
     /// `"direct"` or `"relay"`. Defaults to direct when the node supports it.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Ordered layer diffIDs for the incremental (layer) upload path. Omitted by old CLIs.
+    #[serde(default)]
+    pub layers: Option<Vec<String>>,
+    #[serde(default)]
+    pub config_digest: Option<String>,
+    #[serde(default)]
+    pub manifest_digest: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -158,6 +165,20 @@ pub struct UploadTargetResponse {
     /// Present only for direct uploads (agent CA PEM for the client to trust).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_pem: Option<String>,
+    /// Present when the broker accepted the layer path; absent = upload the full tar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<LayerUploadPlan>,
+}
+
+/// Broker's incremental-upload decision for one image on one node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerUploadPlan {
+    /// Image already present on the node — upload nothing.
+    pub image_present: bool,
+    /// Layer diffIDs the node lacks, in stack order.
+    pub missing_layers: Vec<String>,
+    /// Artifact digests this token accepts (missing layers + config + manifest).
+    pub artifacts: Vec<String>,
 }
 
 pub async fn upload_target(
@@ -186,9 +207,34 @@ pub async fn upload_target(
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
+    // Optional incremental path: ask the target node what it already has.
+    let plan = match (req.layers.as_deref(), req.config_digest.as_deref(), req.manifest_digest.as_deref()) {
+        (Some(layers), Some(config_digest), Some(manifest_digest)) => {
+            plan_layer_upload(&state, &node_id, config_digest, layers, manifest_digest).await
+        }
+        _ => None,
+    };
+    // Mint a layer session only when there is something for it to gate; an already-present
+    // image still gets a plain (unused) session so the response shape stays uniform.
+    let layered = plan
+        .as_ref()
+        .filter(|p| !p.image_present)
+        .map(|p| (p.artifacts.clone(), req.config_digest.clone(), req.manifest_digest.clone()));
+
     // Local node: stage on master, load to master Docker at commit.
     if node_id == nodes::selector::LOCAL_NODE {
-        let s = state.upload_store.mint(&req.project_id, &req.image_id, "local", DEFAULT_TTL_SECS)?;
+        let s = match &layered {
+            Some((artifacts, config_digest, manifest_digest)) => state.upload_store.mint_layers(
+                &req.project_id,
+                &req.image_id,
+                "local",
+                DEFAULT_TTL_SECS,
+                artifacts.clone(),
+                config_digest.clone().unwrap_or_default(),
+                manifest_digest.clone().unwrap_or_default(),
+            )?,
+            None => state.upload_store.mint(&req.project_id, &req.image_id, "local", DEFAULT_TTL_SECS)?,
+        };
         return Ok(Json(UploadTargetResponse {
             mode: "local".into(),
             node_id: nodes::selector::LOCAL_NODE.to_string(),
@@ -197,6 +243,7 @@ pub async fn upload_target(
             expires_at: s.expires_at,
             base_url: None,
             ca_pem: None,
+            layers: plan,
         }));
     }
 
@@ -217,6 +264,9 @@ pub async fn upload_target(
             image_id: req.image_id.clone(),
             node_id: node_id.clone(),
             ttl_secs: Some(DEFAULT_TTL_SECS),
+            artifacts: layered.as_ref().map(|(a, _, _)| a.clone()),
+            config_digest: req.config_digest.clone(),
+            manifest_digest: req.manifest_digest.clone(),
         };
         let mint_resp = match agent.mint_upload_token(&mint_req).await {
             Ok(v) => v,
@@ -235,11 +285,23 @@ pub async fn upload_target(
             expires_at: mint_resp.expires_at,
             base_url: Some(format!("https://{public_ip}{AGENT_UPLOAD_PREFIX}")),
             ca_pem,
+            layers: plan,
         }));
     }
 
     // Relay: stage on master, stream assembled tar to the agent at commit.
-    let s = state.upload_store.mint(&req.project_id, &req.image_id, &node_id, DEFAULT_TTL_SECS)?;
+    let s = match &layered {
+        Some((artifacts, config_digest, manifest_digest)) => state.upload_store.mint_layers(
+            &req.project_id,
+            &req.image_id,
+            &node_id,
+            DEFAULT_TTL_SECS,
+            artifacts.clone(),
+            config_digest.clone().unwrap_or_default(),
+            manifest_digest.clone().unwrap_or_default(),
+        )?,
+        None => state.upload_store.mint(&req.project_id, &req.image_id, &node_id, DEFAULT_TTL_SECS)?,
+    };
     Ok(Json(UploadTargetResponse {
         mode: "relay".into(),
         node_id: node_id.clone(),
@@ -248,7 +310,59 @@ pub async fn upload_target(
         expires_at: s.expires_at,
         base_url: None,
         ca_pem: None,
+        layers: plan,
     }))
+}
+
+/// Decide the incremental-upload plan by asking the target node's inventory.
+/// Presence is matched on the exact image config digest, never the tag — a node
+/// can still hold an older build under the same tag. `None` = inventory
+/// unavailable (old agent, unreachable) → caller falls back to full tar.
+async fn plan_layer_upload(
+    state: &AppState,
+    node_id: &str,
+    config_digest: &str,
+    layers: &[String],
+    manifest_digest: &str,
+) -> Option<LayerUploadPlan> {
+    let is_local = node_id == nodes::selector::LOCAL_NODE;
+    let image_present = if is_local {
+        matches!(state.docker.inspect_image_id(config_digest).await, Ok(id) if id == config_digest)
+    } else {
+        match remote_agent(state, node_id).await {
+            Ok(agent) => match agent.inspect_image(config_digest).await {
+                Ok(info) => info.image_id == config_digest,
+                Err(nodes::client::AgentClientError::Status { code, .. }) if code.as_u16() == 404 => false,
+                Err(_) => return None,
+            },
+            Err(_) => return None,
+        }
+    };
+    if image_present {
+        return Some(LayerUploadPlan { image_present: true, missing_layers: Vec::new(), artifacts: Vec::new() });
+    }
+    let inventory = crate::routes::nodes::node_layer_inventory(state, node_id).await.ok()?;
+    let have: std::collections::HashSet<&str> = inventory.iter().map(String::as_str).collect();
+    let missing_layers: Vec<String> = layers.iter().filter(|l| !have.contains(l.as_str())).cloned().collect();
+    let mut artifacts: Vec<String> = missing_layers.clone();
+    for digest in [config_digest, manifest_digest] {
+        if !artifacts.iter().any(|a| a == digest) {
+            artifacts.push(digest.to_string());
+        }
+    }
+    Some(LayerUploadPlan { image_present: false, missing_layers, artifacts })
+}
+
+async fn remote_agent(state: &AppState, node_id: &str) -> Result<nodes::client::AgentClient, ApiError> {
+    use litebin_common::types::Node;
+    let node = sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
+        .bind(node_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::service_unavailable(format!("node '{node_id}' not found")))?;
+    let client = nodes::client::get_node_client(&state.node_clients, node_id)
+        .map_err(|e| ApiError::service_unavailable(format!("node client not available: {e}")))?;
+    Ok(nodes::client::AgentClient::new(client, &node, &state.config))
 }
 
 /// `GET /images/upload/{token}/status` — which chunks the server already has.
@@ -282,6 +396,17 @@ pub async fn chunk_commit(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Result<Json<UploadCommitResponse>, ApiError> {
+    if state.upload_store.session_is_layered(&token)? {
+        let prep = state.upload_store.prepare_layers_commit(&token)?;
+        let resolved = if prep.node_id == "local" {
+            commit_layers_local(&state, &prep).await?
+        } else {
+            commit_layers_relay(&state, &prep).await?
+        };
+        state.upload_store.mark_committed(&token);
+        state.upload_store.purge(&token).await;
+        return Ok(Json(UploadCommitResponse { image_id: resolved }));
+    }
     let prep = state.upload_store.prepare_commit(&token)?;
 
     let resolved = if prep.node_id == "local" {
@@ -331,4 +456,215 @@ async fn relay_load_to_agent(
         Err(e) => return Err(e.into()),
     };
     Ok(if agent_resp.image_id.is_empty() { image_id.to_string() } else { agent_resp.image_id })
+}
+
+// ── Layer-mode upload endpoints (incremental deploy) ─────────────────────────
+
+/// `GET /images/upload/{token}/blob/{digest}/status` — chunks the server has for one artifact.
+pub async fn blob_status(
+    State(state): State<AppState>,
+    Path((token, digest)): Path<(String, String)>,
+) -> Result<Json<UploadStatusResponse>, ApiError> {
+    let (received, total, expires_at) = state.upload_store.layer_status(&token, &digest)?;
+    Ok(Json(UploadStatusResponse {
+        received: upload::sorted_indices(received),
+        total,
+        expires_at,
+        chunk_size: state.upload_store.chunk_size(),
+    }))
+}
+
+/// `POST /images/upload/{token}/blob/{digest}/chunk/{index}` — one artifact chunk.
+pub async fn blob_chunk(
+    State(state): State<AppState>,
+    Path((token, digest, index)): Path<(String, String, u64)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<UploadChunkResponse>, ApiError> {
+    let total = upload::total_chunks_header(&headers);
+    let (received, total) = state.upload_store.write_layer_chunk(&token, &digest, index, total, body).await?;
+    Ok(Json(UploadChunkResponse { received: upload::sorted_indices(received), total }))
+}
+
+#[derive(Serialize)]
+pub struct ArtifactCommitResponse {
+    pub digest: String,
+}
+
+/// `POST /images/upload/{token}/blob/{digest}/commit` — verify a staged artifact into
+/// the blob store (layers gunzipped + checked against their diffID).
+pub async fn blob_commit(
+    State(state): State<AppState>,
+    Path((token, digest)): Path<(String, String)>,
+) -> Result<Json<ArtifactCommitResponse>, ApiError> {
+    let prep = state.upload_store.prepare_layer_commit(&token, &digest)?;
+    let verified = digest.clone();
+    tokio::task::spawn_blocking(move || {
+        litebin_common::image_layout::verify_store_artifact_sync(
+            &prep.chunks_dir,
+            prep.total,
+            &prep.digest,
+            prep.compressed,
+            &prep.blobstore,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("artifact verify task failed: {e}")))?
+    .map_err(|e| ApiError::bad_request(format!("artifact verification failed: {e}")))?;
+    state.upload_store.mark_artifact_done(&token, &verified);
+    Ok(Json(ArtifactCommitResponse { digest: verified }))
+}
+
+/// Assemble the partial image tar (uploaded blobs + references to layers already in
+/// Docker's store) and load it into this master's Docker.
+async fn commit_layers_local(state: &AppState, prep: &upload::PreparedLayersCommit) -> Result<String, ApiError> {
+    let tar_path = prep.blobstore.join(format!("load-{}.tar", uuid::Uuid::new_v4().simple()));
+    let blobstore = prep.blobstore.clone();
+    let manifest_digest = prep.manifest_digest.clone();
+    let out = tar_path.clone();
+    tokio::task::spawn_blocking(move || {
+        litebin_common::image_layout::write_partial_image_tar(&blobstore, &manifest_digest, &out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("assemble task failed: {e}")))?
+    .map_err(|e| ApiError::internal(format!("image assemble failed: {e}")))?;
+
+    let load = state.docker.load_image(upload::file_stream(tar_path.clone())).await;
+    let _ = tokio::fs::remove_file(&tar_path).await;
+    if let Err(e) = load {
+        return Err(ApiError::internal(format!("image load failed: {e}")));
+    }
+    state
+        .docker
+        .inspect_image_id(&prep.config_digest)
+        .await
+        .map_err(|e| ApiError::internal(format!("loaded image could not be resolved: {e}")))
+}
+
+/// Assemble the partial image tar and stream it to the target agent's `/images/load`.
+async fn commit_layers_relay(state: &AppState, prep: &upload::PreparedLayersCommit) -> Result<String, ApiError> {
+    let tar_path = prep.blobstore.join(format!("load-{}.tar", uuid::Uuid::new_v4().simple()));
+    let blobstore = prep.blobstore.clone();
+    let manifest_digest = prep.manifest_digest.clone();
+    let out = tar_path.clone();
+    tokio::task::spawn_blocking(move || {
+        litebin_common::image_layout::write_partial_image_tar(&blobstore, &manifest_digest, &out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("assemble task failed: {e}")))?
+    .map_err(|e| ApiError::internal(format!("image assemble failed: {e}")))?;
+
+    let agent = remote_agent(state, &prep.node_id).await?;
+    let body = reqwest::Body::wrap_stream(upload::file_stream(tar_path.clone()));
+    let resp = agent.load_image_stream(&prep.config_digest, body).await;
+    let _ = tokio::fs::remove_file(&tar_path).await;
+    let resp = match resp {
+        Ok(resp) => resp,
+        Err(nodes::client::AgentClientError::Status { body, .. }) => {
+            return Err(ApiError::internal(format!("agent image load failed: {}", error_message(&body))));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(if resp.image_id.is_empty() { prep.config_digest.clone() } else { resp.image_id })
+}
+
+// ── Image layers ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct ImageLayersParams {
+    /// Image ID, tag, or repo digest.
+    pub image: String,
+    /// Node ID (default `local`).
+    pub node_id: Option<String>,
+    /// Skip the cache fallback.
+    pub refresh: Option<bool>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ImageLayersBody {
+    pub image_id: String,
+    /// Ordered layer diffIDs (bottom → top).
+    pub layers: Vec<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/images/layers",
+    description = "Image ID and ordered layer diffIDs for an image on a node.",
+    params(ImageLayersParams),
+    responses(
+        (status = 200, description = "Image ID and ordered layer diffIDs", body = ImageLayersBody),
+        (status = 404, description = "Image or node not found"),
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Node unavailable"),
+    ),
+    tag = "deploy",
+    security(("session_auth" = []), ("bearer_token" = [])),
+)]
+pub async fn image_layers(
+    State(state): State<AppState>,
+    Query(params): Query<ImageLayersParams>,
+) -> Result<Json<ImageLayersBody>, ApiError> {
+    let node_id = params.node_id.clone().unwrap_or_else(|| "local".to_string());
+    let refresh = params.refresh.unwrap_or(false);
+
+    // Unknown node is a 404, never a cache hit.
+    let remote_node = if node_id == "local" {
+        None
+    } else {
+        let node = sqlx::query_as::<_, litebin_common::types::Node>("SELECT * FROM nodes WHERE id = ?")
+            .bind(&node_id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("node '{node_id}' not found")))?;
+        Some(node)
+    };
+
+    let fetched: Result<(String, Vec<String>), ApiError> =
+        match &remote_node {
+            None => state
+                .docker
+                .inspect_image_layers(&params.image)
+                .await
+                .map_err(|e| ApiError::not_found(format!("image not found: {e}"))),
+            Some(node) => match nodes::client::get_node_client(&state.node_clients, &node_id) {
+                Err(e) => Err(ApiError::service_unavailable(format!("node client not available: {e}"))),
+                Ok(client) => {
+                    let agent = nodes::client::AgentClient::new(client, node, &state.config);
+                    agent.image_layers(&params.image).await.map(|r| (r.image_id, r.layers)).map_err(|e| {
+                        ApiError::service_unavailable(format!("failed to resolve image layers on agent: {e}"))
+                    })
+                }
+            },
+        };
+
+    match fetched {
+        Ok((image_id, layers)) => {
+            let layers_json = serde_json::to_string(&layers).unwrap_or_else(|_| "[]".to_string());
+            sqlx::query(
+                "INSERT INTO image_layers (image_id, layers) VALUES (?, ?) \
+                 ON CONFLICT(image_id) DO UPDATE SET layers = excluded.layers, created_at = datetime('now')",
+            )
+            .bind(&image_id)
+            .bind(&layers_json)
+            .execute(&state.db)
+            .await?;
+            Ok(Json(ImageLayersBody { image_id, layers }))
+        }
+        Err(e) => {
+            // Fall back to the recorded manifest for image-ID refs.
+            if !refresh && params.image.starts_with("sha256:") {
+                let cached = sqlx::query_scalar::<_, String>("SELECT layers FROM image_layers WHERE image_id = ?")
+                    .bind(&params.image)
+                    .fetch_optional(&state.db)
+                    .await?;
+                if let Some(layers_json) = cached
+                    && let Ok(layers) = serde_json::from_str::<Vec<String>>(&layers_json)
+                {
+                    return Ok(Json(ImageLayersBody { image_id: params.image.clone(), layers }));
+                }
+            }
+            Err(e)
+        }
+    }
 }

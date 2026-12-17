@@ -21,9 +21,14 @@ use tokio_util::io::StreamReader;
 use crate::AppState;
 
 pub mod bundle;
+pub mod export_dir;
 pub mod ids;
 pub mod manifest;
 pub mod reroot;
+pub mod tree;
+
+/// OCI image layout helpers shared with the CLI.
+pub use litebin_common::image_layout as oci;
 
 pub use ids::allocate_project_id;
 

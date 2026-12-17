@@ -8,6 +8,7 @@ mod wait;
 
 pub(crate) use lifecycle::*;
 pub use observe::*;
+pub use query::workload_container_service_name;
 #[allow(unused_imports)]
 pub(crate) use query::*;
 #[allow(unused_imports)]

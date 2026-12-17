@@ -860,6 +860,7 @@ export interface ExportJobInfo {
   status: 'running' | 'completed' | 'failed';
   error?: string | null;
   artifact?: string | null;
+  directory?: string | null;
   size_bytes?: number | null;
   created_at: number;
   finished_at?: number | null;
@@ -867,6 +868,7 @@ export interface ExportJobInfo {
 
 export interface ExportSummary {
   file: string;
+  kind?: 'tar' | 'dir';
   size_bytes: number;
   created_at: number;
 }

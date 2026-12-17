@@ -68,16 +68,12 @@ pub(super) async fn run_local_compose_deploy(
         }
     } else {
         // Full deploy: clean up existing containers, pull images, start all services
-        let prefix = format!("litebin-{}.", project_id_clone);
-        if let Ok(all_containers) = state_clone.docker.list_containers_by_prefix(&prefix).await {
+        if let Ok(all_containers) = state_clone.docker.list_project_workload_containers(&project_id_clone).await {
             for cid in &all_containers {
-                let service_name = state_clone
-                    .docker
-                    .inspect_container(cid)
-                    .await
-                    .ok()
-                    .and_then(|inspect| inspect.name)
-                    .and_then(|name| name.trim_start_matches('/').strip_prefix(&prefix).map(str::to_owned));
+                let service_name =
+                    state_clone.docker.inspect_container(cid).await.ok().and_then(|inspect| inspect.name).and_then(
+                        |name| litebin_common::docker::workload_container_service_name(&project_id_clone, &name),
+                    );
                 let _ = state_clone.docker.stop_container(cid).await;
                 if state_clone.docker.remove_container(cid).await.is_ok()
                     && let Some(service_name) = service_name
@@ -127,6 +123,8 @@ pub(super) async fn run_local_compose_deploy(
         {
             anyhow::bail!("start_services failed: {}", e.message());
         }
+
+        super::persist::remove_stale_services(&state_clone.db, &project_id_clone, &start_order_clone).await;
     }
 
     // Persist node_id for sticky scheduling on redeploys

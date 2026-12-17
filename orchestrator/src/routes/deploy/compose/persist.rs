@@ -345,3 +345,65 @@ pub(super) async fn persist_compose_deploy(
         existing_node_id,
     })
 }
+
+/// Remove service rows for services no longer present in the deployed compose.
+/// Called after a full deploy succeeds; partial and staged deploys skip it.
+pub(super) async fn remove_stale_services(db: &sqlx::SqlitePool, project_id: &str, keep: &[String]) {
+    let existing: Vec<String> = match sqlx::query_scalar(
+        "SELECT service_name FROM project_services WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+    {
+        Ok(names) => names,
+        Err(e) => {
+            tracing::warn!(project_id = %project_id, error = %e, "compose deploy: failed to list services for cleanup");
+            return;
+        }
+    };
+    for name in existing {
+        if keep.iter().any(|kept| kept == &name) {
+            continue;
+        }
+        if let Err(e) = sqlx::query("DELETE FROM project_services WHERE project_id = ? AND service_name = ?")
+            .bind(project_id)
+            .bind(&name)
+            .execute(db)
+            .await
+        {
+            tracing::warn!(project_id = %project_id, service = %name, error = %e, "compose deploy: failed to remove stale service row");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remove_stale_services;
+
+    #[tokio::test]
+    async fn removes_services_missing_from_compose() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE project_services (project_id TEXT, service_name TEXT, PRIMARY KEY(project_id, service_name))",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for name in ["exporter", "manager", "zerobyte"] {
+            sqlx::query("INSERT INTO project_services (project_id, service_name) VALUES ('backup', ?)")
+                .bind(name)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        remove_stale_services(&db, "backup", &["manager".to_string(), "zerobyte".to_string()]).await;
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT service_name FROM project_services WHERE project_id = 'backup' ORDER BY service_name",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(names, vec!["manager", "zerobyte"]);
+    }
+}

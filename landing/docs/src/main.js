@@ -12,6 +12,7 @@ const DOC_MAP = {
   'import-containers': '/docs/guides/import-containers.md',
   'volumes': '/docs/guides/volumes.md',
   'registries': '/docs/guides/registries.md',
+  'image-layers': '/docs/guides/image-layers.md',
   'env-secrets': '/docs/guides/env-secrets.md',
   'configuration': '/docs/guides/configuration.md',
   'security': '/docs/guides/security.md',

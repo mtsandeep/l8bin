@@ -389,6 +389,7 @@ pub(crate) async fn run(
                     effective_node.as_deref(),
                     upload,
                     ci_mode.enabled,
+                    built.assets.as_ref(),
                 )
                 .await?;
                 // Echo the broker's node so the deploy lands where the image did.

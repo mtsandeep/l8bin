@@ -184,6 +184,33 @@ services:
 }
 
 #[test]
+fn env_port_template_is_resolved_for_port_analysis() {
+    let yaml = r#"
+services:
+  manager:
+    image: nginx
+    ports:
+      - "${BACKUP_PORT:-8787}"
+  zerobyte:
+    image: nginx
+    ports:
+      - "4096"
+"#;
+    let (compose, r) = analyze_compose_yaml_for_workload_with_env(yaml, None, Some("backup"), false, &[]).unwrap();
+    assert_eq!(compose.services["manager"].ports.as_deref(), Some(&["8787".to_string()][..]));
+    assert!(!r.required_capabilities.contains(&"raw-ports".to_string()));
+    let (compose2, _) = analyze_compose_yaml_for_workload_with_env(
+        yaml,
+        None,
+        Some("backup"),
+        false,
+        &["BACKUP_PORT=9000".to_string()],
+    )
+    .unwrap();
+    assert_eq!(compose2.services["manager"].ports.as_deref(), Some(&["9000".to_string()][..]));
+}
+
+#[test]
 fn repo_relative_bind_source_is_flagged() {
     let r = report(
         r#"

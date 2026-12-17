@@ -26,9 +26,22 @@ use railpack::{build_with_railpack_docker, build_with_railpack_native};
 /// Result of building a Docker image.
 pub struct SavedImage {
     pub path: String,
+    /// Tag the image was saved under (the whole-tar path resolves the id from it).
     pub image_id: String,
     pub image_size: u64,
     pub compressed_size: u64,
+    /// Incremental-upload assets carved from the save tar; `None` = full-tar only.
+    pub assets: Option<litebin_common::image_layout::UploadAssets>,
+}
+
+impl SavedImage {
+    /// Remove the temp files (full tar + upload assets).
+    pub fn cleanup(&self) {
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(assets) = &self.assets {
+            assets.cleanup();
+        }
+    }
 }
 
 /// Build-time env selection for one image build.

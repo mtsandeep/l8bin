@@ -4,8 +4,8 @@ use axum::{
     extract::{Query, State},
 };
 use litebin_common::agent_api::{
-    InspectQueryParams, InspectResponse, LoadImageQueryParams, LoadImageResponse, PruneResponse, RemoveImageRequest,
-    RemoveImageResponse,
+    AllLayersResponse, ImageLayersQueryParams, ImageLayersResponse, InspectQueryParams, InspectResponse,
+    LoadImageQueryParams, LoadImageResponse, PruneResponse, RemoveImageRequest, RemoveImageResponse,
 };
 use litebin_common::error::ApiError;
 
@@ -55,6 +55,28 @@ pub async fn inspect_image(
         ApiError::not_found(format!("image not found: {e}"))
     })?;
     Ok(Json(InspectResponse { image_id }))
+}
+
+/// GET /images/layers?image= — image ID + ordered layer diffIDs.
+pub async fn image_layers(
+    State(state): State<AgentState>,
+    Query(params): Query<ImageLayersQueryParams>,
+) -> Result<Json<ImageLayersResponse>, ApiError> {
+    let (image_id, layers) = state.docker.inspect_image_layers(&params.image).await.map_err(|e| {
+        tracing::debug!(error = %e, image = %params.image, "image layers inspect failed");
+        ApiError::not_found(format!("image not found: {e}"))
+    })?;
+    Ok(Json(ImageLayersResponse { image_id, layers }))
+}
+
+/// GET /images/layers/all — union of layer diffIDs on this node.
+pub async fn image_layers_all(State(state): State<AgentState>) -> Result<Json<AllLayersResponse>, ApiError> {
+    let layers = state
+        .docker
+        .node_layer_inventory()
+        .await
+        .map_err(|e| ApiError::internal(format!("layer inventory failed: {e}")))?;
+    Ok(Json(AllLayersResponse { layers }))
 }
 
 /// POST /images/prune

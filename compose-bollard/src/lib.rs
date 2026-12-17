@@ -11,7 +11,7 @@ pub mod validate;
 
 pub use compat::{
     CompatibilityFinding, CompatibilityReport, FindingDisposition, analyze_compose, analyze_compose_for_workload,
-    analyze_compose_yaml, analyze_compose_yaml_for_workload,
+    analyze_compose_yaml, analyze_compose_yaml_for_workload, analyze_compose_yaml_for_workload_with_env,
 };
 pub use error::{ComposeError, Result};
 pub use mapping::{BollardMappingOptions, ComposeBollardConfig};

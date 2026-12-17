@@ -627,9 +627,26 @@ pub struct UploadTarget {
     /// Present only for direct: agent CA PEM the client must trust.
     #[serde(default)]
     pub ca_pem: Option<String>,
+    /// Incremental-upload plan; absent = upload the full tar (old server / unavailable inventory).
+    #[serde(default)]
+    pub layers: Option<LayerPlanClient>,
+}
+
+/// Server's answer to "which artifacts do I need to send?" for the layer path.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LayerPlanClient {
+    /// Image already present on the target node — nothing to upload.
+    pub image_present: bool,
+    #[serde(default)]
+    pub missing_layers: Vec<String>,
+    /// Artifact digests this token accepts (missing layers + config + manifest).
+    #[serde(default)]
+    pub artifacts: Vec<String>,
 }
 
 /// Ask the master where to upload. `mode_hint` is "direct" or "relay" (None = auto).
+/// When `assets` is supplied the request also carries the diffID list so the server can
+/// answer with a layer plan (and fall back to a full tar otherwise).
 pub async fn request_upload_target(
     client: &reqwest::Client,
     server: &str,
@@ -637,6 +654,7 @@ pub async fn request_upload_target(
     image_id: &str,
     node_id: Option<&str>,
     mode_hint: Option<&str>,
+    assets: Option<&litebin_common::image_layout::UploadAssets>,
 ) -> Result<UploadTarget> {
     let mut body = serde_json::json!({
         "project_id": project_id,
@@ -647,6 +665,11 @@ pub async fn request_upload_target(
     }
     if let Some(m) = mode_hint {
         body["mode"] = serde_json::Value::String(m.to_string());
+    }
+    if let Some(a) = assets {
+        body["layers"] = serde_json::json!(a.layers);
+        body["config_digest"] = serde_json::Value::String(a.image_id.clone());
+        body["manifest_digest"] = serde_json::Value::String(a.manifest_digest.clone());
     }
 
     let url = format!("{}/images/upload-target", server.trim_end_matches('/'));

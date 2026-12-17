@@ -74,7 +74,8 @@ pub(super) async fn validate_compose_request(
     // Parse compose file with variable interpolation for validation.
     // The original YAML (with ${VAR} references) is stored to disk so env changes
     // take effect on restart; interpolation happens again at container start time.
-    let compose = compose_bollard::ComposeParser::parse_with_interpolation(&compose_yaml, &[], false)
+    let project_env = crate::routes::manage::helpers::read_local_project_env(project_id);
+    let compose = compose_bollard::ComposeParser::parse_with_interpolation(&compose_yaml, &project_env, false)
         .map_err(|e| ApiError::bad_request(format!("invalid compose YAML: {e}")))?;
 
     if compose.services.is_empty() {
@@ -116,11 +117,12 @@ pub(super) async fn validate_compose_request(
     };
 
     // Compatibility report — reject unsupported fields; require capability grants
-    let (_, compat_report) = compose_bollard::analyze_compose_yaml_for_workload(
+    let (_, compat_report) = compose_bollard::analyze_compose_yaml_for_workload_with_env(
         &compose_yaml,
         public_service.as_deref(),
         Some(project_id),
         is_background,
+        &project_env,
     )
     .map_err(|e| ApiError::bad_request(format!("compose compatibility error: {e}")))?;
     if !compat_report.ok {

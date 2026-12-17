@@ -213,3 +213,20 @@ async fn stage_only_ignored_for_already_configured_project() {
 
     cleanup_project_dir(project_id);
 }
+
+#[tokio::test]
+async fn compose_project_rejects_single_image_redeploy() {
+    let (server, db) = logged_in_server_with_db("stageuser").await;
+    let project_id = "stage-compose-guard-1";
+    cleanup_project_dir(project_id);
+    server.post("/projects").json(&json!({"id": project_id})).await.assert_status(StatusCode::CREATED);
+    sqlx::query("UPDATE projects SET deploy_type = 'compose' WHERE id = ?")
+        .bind(project_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let resp =
+        server.put("/deploy").json(&json!({"project_id": project_id, "image": "nginx:alpine", "port": 80})).await;
+    resp.assert_status(StatusCode::CONFLICT);
+    cleanup_project_dir(project_id);
+}

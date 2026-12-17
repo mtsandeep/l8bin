@@ -53,6 +53,20 @@ pub(crate) fn is_project_workload_container(
     })
 }
 
+/// Extract the service name from a project workload container name:
+/// `litebin-<project>.<service>` → `Some(service)`, `litebin-<project>` → `Some("web")`.
+pub fn workload_container_service_name(project_id: &str, container_name: &str) -> Option<String> {
+    let bare = container_name.trim_start_matches('/');
+    let prefix = format!("litebin-{project_id}.");
+    if let Some(service) = bare.strip_prefix(&prefix) {
+        Some(service.to_owned())
+    } else if bare == format!("litebin-{project_id}") {
+        Some("web".to_owned())
+    } else {
+        None
+    }
+}
+
 impl DockerManager {
     pub async fn ping(&self) -> anyhow::Result<()> {
         self.docker.ping().await?;

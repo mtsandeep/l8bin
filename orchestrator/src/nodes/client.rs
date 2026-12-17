@@ -655,6 +655,34 @@ impl AgentClient {
         Self::decode(resp).await
     }
 
+    /// GET /images/layers?image= — image ID + ordered layer diffIDs.
+    pub async fn image_layers(
+        &self,
+        image: &str,
+    ) -> Result<litebin_common::agent_api::ImageLayersResponse, AgentClientError> {
+        let resp = self
+            .client
+            .get(self.url(litebin_common::agent_api::IMAGES_LAYERS_PATH))
+            .query(&[("image", image)])
+            .timeout(DEFAULT_AGENT_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::map_transport)?;
+        Self::decode(resp).await
+    }
+
+    /// GET /images/layers/all — layer diffIDs on the agent.
+    pub async fn image_layers_all(&self) -> Result<litebin_common::agent_api::AllLayersResponse, AgentClientError> {
+        let resp = self
+            .client
+            .get(self.url(litebin_common::agent_api::IMAGES_LAYERS_ALL_PATH))
+            .timeout(DEFAULT_AGENT_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::map_transport)?;
+        Self::decode(resp).await
+    }
+
     /// POST /images/remove-unused — delete an image by digest if no container uses it.
     pub async fn remove_unused_image(
         &self,

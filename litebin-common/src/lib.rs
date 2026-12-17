@@ -11,6 +11,7 @@ pub mod docker;
 pub mod env_files;
 pub mod error;
 pub mod heartbeat;
+pub mod image_layout;
 pub mod net;
 pub mod proxy;
 pub mod registry;

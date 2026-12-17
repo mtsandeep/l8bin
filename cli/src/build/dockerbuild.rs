@@ -151,10 +151,23 @@ pub(super) fn save_tar(image_tag: &str) -> Result<SavedImage> {
 
     let compressed_size = std::fs::metadata(&gz_path)?.len();
 
+    // Carve layer/config/manifest assets for the incremental upload path.
+    // Unsupported save layouts just mean full-tar upload.
+    let assets_dir = std::env::temp_dir().join(format!("l8b-{}-assets", safe_name));
+    let _ = std::fs::remove_dir_all(&assets_dir);
+    let assets = match litebin_common::image_layout::prepare_upload_assets(&tar_path, &assets_dir) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&assets_dir);
+            tracing::debug!(error = %e, "layer upload assets unavailable; full tar only");
+            None
+        }
+    };
+
     // Remove uncompressed tar
     let _ = std::fs::remove_file(&tar_path);
 
-    Ok(SavedImage { path: gz_path.to_string_lossy().to_string(), image_id, image_size, compressed_size })
+    Ok(SavedImage { path: gz_path.to_string_lossy().to_string(), image_id, image_size, compressed_size, assets })
 }
 
 pub(super) fn ensure_buildkit(quiet: bool, ci_mode: bool) -> Result<String> {

@@ -325,7 +325,14 @@ export default function TransferPanel() {
               {exports.map((exp) => (
                 <div key={exp.file} className="flex items-center justify-between gap-2 px-3 py-2">
                   <div className="min-w-0">
-                    <p className="text-[11px] text-slate-300 font-mono truncate">{exp.file}</p>
+                    <p className="text-[11px] text-slate-300 font-mono truncate">
+                      {exp.file}
+                      {exp.kind === 'dir' && (
+                        <span className="ml-1.5 px-1 py-0.5 rounded bg-slate-800 text-[9px] text-slate-400 align-middle">
+                          dir
+                        </span>
+                      )}
+                    </p>
                     <p className="text-[10px] text-slate-500">
                       {formatSize(exp.size_bytes)} · {new Date(exp.created_at * 1000).toLocaleString()}
                     </p>
@@ -347,14 +354,16 @@ export default function TransferPanel() {
                     >
                       <Copy size={12} />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => downloadExport(exp.file).catch((e) => showToast(String(e)))}
-                      className="p-1.5 rounded text-slate-500 hover:text-teal-400 hover:bg-slate-800 transition-colors cursor-pointer"
-                      title="Download"
-                    >
-                      <Download size={12} />
-                    </button>
+                    {exp.kind !== 'dir' && (
+                      <button
+                        type="button"
+                        onClick={() => downloadExport(exp.file).catch((e) => showToast(String(e)))}
+                        className="p-1.5 rounded text-slate-500 hover:text-teal-400 hover:bg-slate-800 transition-colors cursor-pointer"
+                        title="Download"
+                      >
+                        <Download size={12} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={async () => {
@@ -373,9 +382,7 @@ export default function TransferPanel() {
                   </div>
                 </div>
               ))}
-              {exports.length === 0 && (
-                <p className="text-xs text-slate-600 px-3 py-4 text-center">No export bundles yet</p>
-              )}
+              {exports.length === 0 && <p className="text-xs text-slate-600 px-3 py-4 text-center">No exports yet</p>}
             </div>
           </div>
         </div>

@@ -730,6 +730,7 @@ LiteBin today              LiteBin + WireGuard mesh       Graduate → K8s / Clo
 | 17 | Auto-update Docker images | — | Medium | Planned ([auto-update.md](auto-update.md)) |
 | 18 | Notifications (event outbox + router) | — | Low | Planned ([notifications.md](notifications.md)) |
 | 19 | Multi-subdomain routing (per-service subdomains) | — | Low | Planned (from the old post-MVP plan) |
+| 20 | Image layer manifest (layer inventory + diffID digests) | — | Low | **Done** ([image-layers.md](../topics/image-layers.md)) |
 
 ---
 

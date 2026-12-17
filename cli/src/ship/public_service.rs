@@ -2,9 +2,32 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use dialoguer::Select;
 
+fn expand_port_templates(port: &str) -> String {
+    let mut out = String::new();
+    let mut rest = port;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let Some(end_rel) = rest[start + 2..].find('}') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let end = start + 2 + end_rel;
+        let expr = &rest[start + 2..end];
+        if let Some((_, default)) = expr.split_once(":-") {
+            out.push_str(default);
+        } else {
+            out.push_str(&rest[start..=end]);
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn parse_container_port(port_str: &str) -> Option<u16> {
-    let port_part = port_str.split('/').next().unwrap_or(port_str);
-    let container_port = port_part.rsplit(':').next().unwrap_or(port_str);
+    let expanded = expand_port_templates(port_str);
+    let port_part = expanded.split('/').next().unwrap_or(expanded.as_str());
+    let container_port = port_part.rsplit(':').next().unwrap_or(port_part);
     container_port.parse().ok()
 }
 
@@ -52,14 +75,36 @@ fn public_service_candidates(compose: &serde_yaml::Value) -> (Vec<(String, u16)>
     (candidates, has_well_known, has_public_label)
 }
 
-/// Interactive public-service picker. Returns Some(name) when a label must be injected.
-pub(super) fn pick_public_service(compose: &serde_yaml::Value) -> Result<Option<String>> {
-    let (candidates, has_well_known, has_public_label) = public_service_candidates(compose);
+fn ordered_candidates(compose: &serde_yaml::Value, current_public: Option<&str>) -> Option<Vec<(String, u16)>> {
+    let (mut candidates, has_well_known, has_public_label) = public_service_candidates(compose);
     if has_public_label || has_well_known || candidates.len() <= 1 {
-        return Ok(None);
+        return None;
     }
+    if let Some(curr) = current_public
+        && let Some(pos) = candidates.iter().position(|(name, _)| name == curr)
+    {
+        let current = candidates.remove(pos);
+        candidates.insert(0, current);
+    }
+    Some(candidates)
+}
 
-    let items: Vec<String> = candidates.iter().map(|(name, port)| format!("{} (port {})", name, port)).collect();
+fn format_candidate_label(name: &str, port: u16, current_public: Option<&str>) -> String {
+    if current_public == Some(name) {
+        format!("{name} (port {port}, current)")
+    } else {
+        format!("{name} (port {port})")
+    }
+}
+
+/// Interactive public-service picker. Returns Some(name) when a label must be injected.
+pub(super) fn pick_public_service(compose: &serde_yaml::Value, current_public: Option<&str>) -> Result<Option<String>> {
+    let Some(candidates) = ordered_candidates(compose, current_public) else {
+        return Ok(None);
+    };
+
+    let items: Vec<String> =
+        candidates.iter().map(|(name, port)| format_candidate_label(name, *port, current_public)).collect();
 
     println!("  {} Multiple services expose ports — select the public service", "!".yellow());
     let selection =
@@ -105,4 +150,37 @@ pub(super) fn inject_public_label(yaml: &str, service_name: &str) -> Result<Stri
     }
 
     serde_yaml::to_string(&doc).with_context(|| "failed to serialize compose YAML after label injection")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_candidate_label, ordered_candidates, parse_container_port};
+
+    #[test]
+    fn parses_container_port_with_env_default() {
+        assert_eq!(parse_container_port("${BACKUP_PORT:-8787}"), Some(8787));
+        assert_eq!(parse_container_port("127.0.0.1:${BACKUP_PORT:-8787}:8787/tcp"), Some(8787));
+        assert_eq!(parse_container_port("4096"), Some(4096));
+    }
+
+    #[test]
+    fn places_current_public_service_first_and_marks_it() {
+        let yaml = r#"
+services:
+  manager:
+    image: m
+    ports: ["8787"]
+  zerobyte:
+    image: z
+    ports: ["4096"]
+"#;
+        let doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let ordered = ordered_candidates(&doc, Some("zerobyte")).unwrap();
+        assert_eq!(ordered[0].0, "zerobyte");
+        assert_eq!(
+            format_candidate_label(&ordered[0].0, ordered[0].1, Some("zerobyte")),
+            "zerobyte (port 4096, current)"
+        );
+        assert_eq!(format_candidate_label(&ordered[1].0, ordered[1].1, Some("zerobyte")), "manager (port 8787)");
+    }
 }

@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -20,6 +22,42 @@ use litebin_common::routing::{MasterProxyRouter, RoutingProvider};
 
 /// Registration demands a setup code until the first user exists; tests share a fixed one.
 pub(crate) const TEST_SETUP_CODE: &str = "TESTSETUPCODE2345";
+
+// Env-var-backed folders are process-global; tests that repoint them serialize.
+pub(crate) static EXPORTS_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Points `EXPORTS_DIR` at a fresh temp dir for the duration of a test, to the
+/// exclusion of the other tests that repoint it. A poisoned lock is taken over
+/// — it only excludes, it guards no invariant — and the env var is restored on
+/// drop, so a failed assertion can neither fail the next test nor leak the
+/// folder into it.
+pub(crate) struct ExportsDir {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    pub(crate) dir: std::path::PathBuf,
+}
+
+impl ExportsDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        let lock = EXPORTS_DIR_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: EXPORTS_DIR is process-global; this test holds EXPORTS_DIR_LOCK.
+        unsafe {
+            std::env::set_var("EXPORTS_DIR", &dir);
+        }
+        Self { _lock: lock, dir }
+    }
+}
+
+impl Drop for ExportsDir {
+    fn drop(&mut self) {
+        // SAFETY: EXPORTS_DIR is process-global; this test holds EXPORTS_DIR_LOCK.
+        unsafe {
+            std::env::remove_var("EXPORTS_DIR");
+        }
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
 
 /// Spin up an in-memory DB, run migrations, and return both the TestServer and the DB pool.
 /// Use this when tests need to insert rows directly (e.g. to set up project fixtures).
@@ -190,6 +228,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/projects/{id}/deploy-logs", get(routes::stats::deploy_logs))
         .route("/projects/{id}/env", get(routes::env::get_project_env))
         .route("/nodes", get(routes::nodes::list_nodes))
+        .route("/nodes/{id}/layers", get(routes::nodes::node_layers))
+        .route("/nodes/{id}/layers/check", post(routes::nodes::check_node_layers))
+        .route("/images/layers", get(routes::images::image_layers))
         .route("/meta", get(routes::meta::get_meta))
         .route("/whoami", get(routes::meta::whoami))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::guard::require_read));
@@ -205,6 +246,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/projects/{id}/duplicate", post(routes::manage::handlers::duplicate_project))
         .route("/projects/{id}/export", post(routes::manage::handlers::export_project))
         .route("/exports", get(routes::exports::list_exports))
+        .route("/exports/dirs/{dir}", get(routes::exports::export_dir_listing))
+        .route("/exports/dirs/{dir}/file", get(routes::exports::export_dir_file))
         .route("/exports/{file}", get(routes::exports::download_export).delete(routes::exports::delete_export))
         .route("/exports/jobs/{id}", get(routes::exports::export_job_status))
         .route("/imports", get(routes::imports::list_import_archives))
@@ -238,7 +281,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/deploy", post(routes::deploy::single::deploy_create))
         .route("/deploy", put(routes::deploy::single::deploy_update))
         .route("/deploy/compose", post(routes::deploy::compose::deploy_compose))
-        .route("/images/upload", post(routes::images::upload_image));
+        .route("/images/upload", post(routes::images::upload_image))
+        .route("/images/upload-target", post(routes::images::upload_target))
+        .route(&litebin_common::upload::master_status_route(), get(routes::images::chunk_status))
+        .route(&litebin_common::upload::master_chunk_route(), post(routes::images::chunk_upload))
+        .route(&litebin_common::upload::master_commit_route(), post(routes::images::chunk_commit))
+        .route(&litebin_common::upload::master_blob_status_route(), get(routes::images::blob_status))
+        .route(&litebin_common::upload::master_blob_chunk_route(), post(routes::images::blob_chunk))
+        .route(&litebin_common::upload::master_blob_commit_route(), post(routes::images::blob_commit));
 
     // Deploy token management (session auth)
     let token_routes = Router::new()

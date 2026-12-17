@@ -4,8 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Export directory mode & sync API** — `POST /projects/{id}/export` accepts `layout: "tar" | "dir" | "both"` to write an unpacked export directory (manifest, project tree, volume trees, and deduplicated OCI image layout with a `LAST_OK` commit marker). `GET /exports` lists committed directories alongside tar bundles, and `GET /exports/dirs/{dir}` / `GET /exports/dirs/{dir}/file` expose entries, SHA-256 hashes, and file streaming for incremental backup tools.
+- **Layer-deduplicated image deploys** — image uploads check the target node's layer inventory (`GET /nodes/{id}/layers`, `POST /nodes/{id}/layers/check`) and upload only missing layers, config, and manifest (falling back to full-tar upload when unavailable).
+
+### Changed
+
+- **Public service picker highlights the current service on redeploy** — when `l8b ship` prompts for a public service on a multi-service redeploy, the currently configured public service is listed first, pre-selected, and marked `(current)`.
+
 ### Fixed
 
+- **Stale services & single-image containers left behind on compose redeploys** — full compose redeploys now remove `project_services` rows for services dropped from `compose.yaml` and clean up prior `litebin-<project>` single-image containers on both master and agent nodes; redeploying a compose project as a single image is rejected with `409 Conflict`.
+- **`l8b ship` deployed to the wrong project when using `l8b.toml`** — selecting the `l8b.toml` project in `Deploy to` now matches by project ID instead of indexing into the server's project list.
+- **Env-templated Compose ports (`${VAR:-default}`) broke public-service detection and port stripping** — `compose-bollard` and `l8b` now expand port templates so services like `${PORT:-8080}` are not treated as host mappings and appear in public-service selection.
 - **Container scan showed LiteBin's own `l8b-*` helper containers** — `scan_foreign_containers` now excludes `l8b-*` containers (`l8b-updater-master`, `l8b-updater-agent`, `l8b-du-*`, `l8b-transfer-*`) and `litebin.sidecar`-labeled containers alongside `litebin-*` containers.
 
 ## [0.4.40] - 2026-12-15

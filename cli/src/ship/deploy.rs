@@ -96,6 +96,7 @@ pub(super) async fn build_and_deploy(
     env_source: EnvSource,
     is_new_project: bool,
     node_id: Option<&str>,
+    current_public_service: Option<&str>,
 ) -> Result<Option<String>> {
     // The active destination may pin a node; an existing project's sticky node
     // (node_id) still wins, matching `deploy --node` precedence.
@@ -119,6 +120,7 @@ pub(super) async fn build_and_deploy(
             selected_node.as_deref(),
             platform.as_deref(),
             upload_mode,
+            current_public_service,
         )
         .await;
     }
@@ -177,9 +179,6 @@ pub(super) async fn build_and_deploy(
         crate::build::build_project(project_dir, None, &image_tag, build_env, false, platform.as_deref()).await?;
 
     println!("  📦 Image built — {}", HumanBytes(image.image_size));
-    if image.compressed_size < image.image_size {
-        println!("  🗜️  Compressed to {}", HumanBytes(image.compressed_size));
-    }
 
     let (image_id, selected_node) = if let Some(ref pd) = push_reg {
         let (user, pass) = pd.credentials();
@@ -196,6 +195,7 @@ pub(super) async fn build_and_deploy(
             selected_node.as_deref(),
             upload_mode,
             false,
+            image.assets.as_ref(),
         )
         .await?;
         // Echo the broker's node so the deploy lands where the image did.
@@ -313,9 +313,10 @@ async fn deploy_compose(
     node_id: Option<&str>,
     platform: Option<&str>,
     upload_flag: crate::upload::UploadMode,
+    current_public_service: Option<&str>,
 ) -> Result<Option<String>> {
     let compose = super::ui::load_compose_files(project_dir, compose_files)?;
-    let selected_public = if is_background { None } else { pick_public_service(&compose)? };
+    let selected_public = if is_background { None } else { pick_public_service(&compose, current_public_service)? };
     let mut build_infos = collect_build_infos(&compose);
     print_compose_build_summary(&compose, &build_infos);
 
