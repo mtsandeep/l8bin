@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.41] - 2026-12-17
+
 ### Added
 
 - **Export directory mode & sync API** — `POST /projects/{id}/export` accepts `layout: "tar" | "dir" | "both"` to write an unpacked export directory (manifest, project tree, volume trees, and deduplicated OCI image layout with a `LAST_OK` commit marker). `GET /exports` lists committed directories alongside tar bundles, and `GET /exports/dirs/{dir}` / `GET /exports/dirs/{dir}/file` expose entries, SHA-256 hashes, and file streaming for incremental backup tools.
