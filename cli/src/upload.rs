@@ -128,7 +128,8 @@ pub async fn upload_image(
                 println!("  🔍 Checking litebin master — all layers present");
                 println!("  {} Image already on the target node — nothing to upload", "✓".green());
             }
-            return Ok(UploadHandle { image_id: assets.image_id.clone(), node_id: target.node_id.clone() });
+            let resolved_id = plan.image_id.clone().unwrap_or_else(|| assets.image_id.clone());
+            return Ok(UploadHandle { image_id: resolved_id, node_id: target.node_id.clone() });
         }
         let needed = plan.missing_layers.len();
         let total_layers = assets.layers.len();

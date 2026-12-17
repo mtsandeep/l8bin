@@ -175,6 +175,9 @@ pub struct UploadTargetResponse {
 pub struct LayerUploadPlan {
     /// Image already present on the node — upload nothing.
     pub image_present: bool,
+    /// Docker-resolved ID when `image_present` is true (may be `manifest_digest` on containerd).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
     /// Layer diffIDs the node lacks, in stack order.
     pub missing_layers: Vec<String>,
     /// Artifact digests this token accepts (missing layers + config + manifest).
@@ -311,6 +314,33 @@ pub async fn upload_target(
 /// Presence is matched on the exact image config digest, never the tag — a node
 /// can still hold an older build under the same tag. `None` = inventory
 /// unavailable (old agent, unreachable) → caller falls back to full tar.
+async fn inspect_present_image_id(
+    state: &AppState,
+    node_id: &str,
+    config_digest: &str,
+    manifest_digest: &str,
+) -> Option<Option<String>> {
+    let candidates = [config_digest, manifest_digest];
+    if node_id == nodes::selector::LOCAL_NODE {
+        for digest in candidates {
+            if matches!(state.docker.inspect_image_id(digest).await, Ok(id) if id == digest) {
+                return Some(Some(digest.to_string()));
+            }
+        }
+        return Some(None);
+    }
+    let agent = remote_agent(state, node_id).await.ok()?;
+    for digest in candidates {
+        match agent.inspect_image(digest).await {
+            Ok(info) if info.image_id == digest => return Some(Some(info.image_id)),
+            Ok(_) => {}
+            Err(nodes::client::AgentClientError::Status { code, .. }) if code.as_u16() == 404 => {}
+            Err(_) => return None,
+        }
+    }
+    Some(None)
+}
+
 async fn plan_layer_upload(
     state: &AppState,
     node_id: &str,
@@ -318,21 +348,13 @@ async fn plan_layer_upload(
     layers: &[String],
     manifest_digest: &str,
 ) -> Option<LayerUploadPlan> {
-    let is_local = node_id == nodes::selector::LOCAL_NODE;
-    let image_present = if is_local {
-        matches!(state.docker.inspect_image_id(config_digest).await, Ok(id) if id == config_digest)
-    } else {
-        match remote_agent(state, node_id).await {
-            Ok(agent) => match agent.inspect_image(config_digest).await {
-                Ok(info) => info.image_id == config_digest,
-                Err(nodes::client::AgentClientError::Status { code, .. }) if code.as_u16() == 404 => false,
-                Err(_) => return None,
-            },
-            Err(_) => return None,
-        }
-    };
-    if image_present {
-        return Some(LayerUploadPlan { image_present: true, missing_layers: Vec::new(), artifacts: Vec::new() });
+    if let Some(present_id) = inspect_present_image_id(state, node_id, config_digest, manifest_digest).await? {
+        return Some(LayerUploadPlan {
+            image_present: true,
+            image_id: Some(present_id),
+            missing_layers: Vec::new(),
+            artifacts: Vec::new(),
+        });
     }
     let inventory = crate::routes::nodes::node_layer_inventory(state, node_id).await.ok()?;
     let have: std::collections::HashSet<&str> = inventory.iter().map(String::as_str).collect();
@@ -343,7 +365,7 @@ async fn plan_layer_upload(
             artifacts.push(digest.to_string());
         }
     }
-    Some(LayerUploadPlan { image_present: false, missing_layers, artifacts })
+    Some(LayerUploadPlan { image_present: false, image_id: None, missing_layers, artifacts })
 }
 
 async fn remote_agent(state: &AppState, node_id: &str) -> Result<nodes::client::AgentClient, ApiError> {
@@ -526,16 +548,9 @@ async fn commit_layers_local(state: &AppState, prep: &upload::PreparedLayersComm
     .map_err(|e| ApiError::internal(format!("assemble task failed: {e}")))?
     .map_err(|e| ApiError::internal(format!("image assemble failed: {e}")))?;
 
-    let load = state.docker.load_image(upload::file_stream(tar_path.clone())).await;
+    let res = state.docker.load_partial_image(&tar_path, &prep.config_digest).await;
     let _ = tokio::fs::remove_file(&tar_path).await;
-    if let Err(e) = load {
-        return Err(ApiError::internal(format!("image load failed: {e}")));
-    }
-    state
-        .docker
-        .inspect_image_id(&prep.config_digest)
-        .await
-        .map_err(|e| ApiError::internal(format!("loaded image could not be resolved: {e}")))
+    res.map_err(|e| ApiError::internal(format!("image load failed: {e}")))
 }
 
 /// Assemble the partial image tar and stream it to the target agent's `/images/load`.

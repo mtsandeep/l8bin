@@ -640,6 +640,23 @@ impl DockerManager {
         info.id.ok_or_else(|| anyhow::anyhow!("image inspect returned no id"))
     }
 
+    /// Load an assembled image tar and return Docker's resolved image ID.
+    /// Checks any IDs/tags reported by `docker load` first (containerd-backed Docker
+    /// may register OCI archives under the manifest digest rather than `config_digest`).
+    pub async fn load_partial_image(&self, tar_path: &std::path::Path, config_digest: &str) -> anyhow::Result<String> {
+        let loaded = self.load_image(crate::upload::file_stream(tar_path.to_path_buf())).await?;
+        for candidate in &loaded {
+            if let Ok(id) = self.inspect_image_id(candidate).await {
+                return Ok(id);
+            }
+        }
+        self.inspect_image_id(config_digest).await.map_err(|e| {
+            anyhow::anyhow!(
+                "loaded image could not be resolved (load reported {loaded:?}, config {config_digest}): {e}"
+            )
+        })
+    }
+
     /// Inspect an image and return its configured user (from Dockerfile USER directive).
     /// Returns None if the image has no USER or on any error (image not found, etc.).
     pub async fn inspect_image_user(&self, image_ref: &str) -> Option<String> {

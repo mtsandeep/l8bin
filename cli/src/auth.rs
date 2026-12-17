@@ -638,6 +638,8 @@ pub struct LayerPlanClient {
     /// Image already present on the target node — nothing to upload.
     pub image_present: bool,
     #[serde(default)]
+    pub image_id: Option<String>,
+    #[serde(default)]
     pub missing_layers: Vec<String>,
     /// Artifact digests this token accepts (missing layers + config + manifest).
     #[serde(default)]

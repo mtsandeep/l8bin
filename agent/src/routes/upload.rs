@@ -168,14 +168,7 @@ async fn commit_layers(state: &AgentState, prep: &PreparedLayersCommit) -> Resul
     .map_err(|e| ApiError::internal(format!("assemble task failed: {e}")))?
     .map_err(|e| ApiError::internal(format!("image assemble failed: {e}")))?;
 
-    let load = state.docker.load_image(litebin_common::upload::file_stream(tar_path.clone())).await;
+    let res = state.docker.load_partial_image(&tar_path, &prep.config_digest).await;
     let _ = tokio::fs::remove_file(&tar_path).await;
-    if let Err(e) = load {
-        return Err(ApiError::internal(format!("image load failed: {e}")));
-    }
-    state
-        .docker
-        .inspect_image_id(&prep.config_digest)
-        .await
-        .map_err(|e| ApiError::internal(format!("loaded image could not be resolved: {e}")))
+    res.map_err(|e| ApiError::internal(format!("image load failed: {e}")))
 }

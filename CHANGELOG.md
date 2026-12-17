@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Resolve containerd-backed OCI image IDs during layer planning & `docker load`** — `plan_layer_upload` now checks both `config_digest` and `manifest_digest` so unchanged images already loaded under their manifest digest skip upload, and `load_partial_image` resolves the image ID reported by `docker load` instead of assuming `config_digest`.
 - **Match compressed OCI `tar+gzip` layer manifests to hydrated `diffID` blobs** — `write_partial_image_tar` now falls back to `config.rootfs.diff_ids` when `manifest.layers` references compressed digests and updates the tar's OCI manifest/index to match.
 
 ## [0.4.42] - 2026-12-17
