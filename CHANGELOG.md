@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.43] - 2026-12-17
+
 ### Changed
 
 - **Split `litebin-common/src/image_layout` into submodules** — broke `image_layout.rs` into `mod.rs`, `archive.rs`, `assets.rs`, and `tests.rs`, deduplicating blob verification (`write_verified_blob`), `docker save` manifest/config reading, and OCI tar assembly (`write_oci_tar`).
