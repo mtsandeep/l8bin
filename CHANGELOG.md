@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Split `litebin-common/src/image_layout` into submodules** — broke `image_layout.rs` into `mod.rs`, `archive.rs`, `assets.rs`, and `tests.rs`, deduplicating blob verification (`write_verified_blob`), `docker save` manifest/config reading, and OCI tar assembly (`write_oci_tar`).
+
+### Fixed
+
+- **Match compressed OCI `tar+gzip` layer manifests to hydrated `diffID` blobs** — `write_partial_image_tar` now falls back to `config.rootfs.diff_ids` when `manifest.layers` references compressed digests and updates the tar's OCI manifest/index to match.
+
 ## [0.4.42] - 2026-12-17
 
 ### Fixed
