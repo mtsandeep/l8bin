@@ -250,7 +250,8 @@ pub fn write_image_bundle_tar(images_root: &Path, manifest_digest: &str, out_pat
 /// blobs plus the config and OCI manifest blobs; layers already present in the node's
 /// Docker store are referenced by digest but left out of the archive.
 pub fn write_partial_image_tar(blobs_dir: &Path, manifest_digest: &str, out_path: &Path) -> anyhow::Result<()> {
-    let blobs = blobs_dir.join(OCI_BLOBS_DIR);
+    let oci_blobs = blobs_dir.join(OCI_BLOBS_DIR);
+    let blobs = if oci_blobs.is_dir() { oci_blobs } else { blobs_dir.to_path_buf() };
     let manifest_hex = manifest_digest
         .strip_prefix("sha256:")
         .ok_or_else(|| anyhow::anyhow!("manifest digest '{manifest_digest}' is not sha256"))?;

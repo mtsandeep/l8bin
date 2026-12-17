@@ -132,6 +132,24 @@ pub async fn upload_image(
         }
         let needed = plan.missing_layers.len();
         let total_layers = assets.layers.len();
+        if needed == total_layers && total_layers > 0 {
+            if !ci_mode {
+                println!("  🔍 Checking litebin master — 0 of {total_layers} layers already there, sending full image");
+                println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(tar_path)));
+                let label = match target.mode.as_str() {
+                    "direct" => "direct to agent",
+                    "relay" => "via master (relay)",
+                    _ => "to master",
+                };
+                eprintln!("  {} Uploading {} ({})", "↑".dimmed(), label, tar_path.display());
+            }
+            let image_id =
+                chunked_upload(&upload_client, &base, &target, tar_path, ci_mode, Scope::Tar, !ci_mode).await?;
+            if !ci_mode {
+                println!("  {} Upload complete", "✓".green());
+            }
+            return Ok(UploadHandle { image_id, node_id: target.node_id.clone() });
+        }
         if !ci_mode {
             println!(
                 "  🔍 Checking litebin master — {} of {} layers already there, {} needed",

@@ -214,11 +214,12 @@ pub async fn upload_target(
         }
         _ => None,
     };
-    // Mint a layer session only when there is something for it to gate; an already-present
-    // image still gets a plain (unused) session so the response shape stays uniform.
+    // Mint a layer session only when at least one layer is already on the node;
+    // when 0 layers match (or the image is already present), mint a plain session.
+    let total_layers = req.layers.as_ref().map_or(0, Vec::len);
     let layered = plan
         .as_ref()
-        .filter(|p| !p.image_present)
+        .filter(|p| !p.image_present && p.missing_layers.len() < total_layers)
         .map(|p| (p.artifacts.clone(), req.config_digest.clone(), req.manifest_digest.clone()));
 
     // Local node: stage on master, load to master Docker at commit.

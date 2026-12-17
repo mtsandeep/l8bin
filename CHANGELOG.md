@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 - **`l8b ship` deployed to the wrong project when using `l8b.toml`** — selecting the `l8b.toml` project in `Deploy to` now matches by project ID instead of indexing into the server's project list.
 - **Env-templated Compose ports (`${VAR:-default}`) broke public-service detection and port stripping** — `compose-bollard` and `l8b` now expand port templates so services like `${PORT:-8080}` are not treated as host mappings and appear in public-service selection.
 - **Container scan showed LiteBin's own `l8b-*` helper containers** — `scan_foreign_containers` now excludes `l8b-*` containers (`l8b-updater-master`, `l8b-updater-agent`, `l8b-du-*`, `l8b-transfer-*`) and `litebin.sidecar`-labeled containers alongside `litebin-*` containers.
+- **Incremental image upload assembly & zero-match fallback** — fixed `write_partial_image_tar` failing with `os error 2` when reading staged blobs from a flat blobstore, and skip incremental per-layer uploads in favor of a direct full-tar upload when `0` layers are cached on the target node.
 
 ## [0.4.40] - 2026-12-15
 
