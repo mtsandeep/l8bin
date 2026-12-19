@@ -274,7 +274,7 @@ if (glitchEl) {
   const cardLabel = document.getElementById('memory-card-label');
   const stackLabel = document.getElementById('stack-total-label');
   const sleepNote = document.getElementById('sleep-state-note');
-  const loadNote = document.getElementById('under-load-note');
+  const overTargetNote = document.getElementById('over-target-note');
   const updatedAgo = document.getElementById('updated-ago');
   const spark = document.getElementById('mem-spark');
   const contLive = document.getElementById('cont-live');
@@ -448,7 +448,7 @@ if (glitchEl) {
     // RAM threshold logic
     const isOver = totalMem > 58;
     if (compLabel) compLabel.style.visibility = isOver ? 'hidden' : 'visible';
-    if (loadNote) loadNote.style.visibility = isOver ? 'visible' : 'hidden';
+    if (overTargetNote) overTargetNote.style.visibility = isOver ? 'visible' : 'hidden';
 
     setChip('live');
     hasLive = true;
@@ -474,7 +474,7 @@ if (glitchEl) {
       if (STATIC_WIDTHS[id]) bar.style.width = STATIC_WIDTHS[id];
     });
     if (compLabel) compLabel.style.visibility = 'visible';
-    if (loadNote) loadNote.style.visibility = 'hidden';
+    if (overTargetNote) overTargetNote.style.visibility = 'hidden';
     if (cardLabel) cardLabel.textContent = 'Idle Memory Footprint';
     if (stackLabel) stackLabel.textContent = 'Total Resting Stack';
     if (sleepNote) sleepNote.style.visibility = 'visible';
