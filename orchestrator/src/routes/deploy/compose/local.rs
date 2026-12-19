@@ -18,6 +18,7 @@ pub(super) async fn run_local_compose_deploy(
     target_services_clone: Option<Vec<String>>,
     old_service_digests_clone: HashMap<String, String>,
     existing_node_id_clone: Option<String>,
+    force_pull: bool,
 ) -> Result<(), anyhow::Error> {
     // Partial redeploy: only recreate targeted services
     if let Some(ref targets) = target_services_clone {
@@ -95,7 +96,8 @@ pub(super) async fn run_local_compose_deploy(
                 let on_progress: Box<dyn Fn(&str) + Send + Sync> = Box::new(move |msg: &str| {
                     crate::routes::deploy::logs::push_deploy_log(&log_state, &log_project_id, msg);
                 });
-                if let Err(e) = state_clone.docker.pull_image_with_progress(image, false, Some(on_progress)).await {
+                if let Err(e) = state_clone.docker.pull_image_with_progress(image, force_pull, Some(on_progress)).await
+                {
                     pull_errors.push(format!("{}: {}", image, e));
                 }
             }

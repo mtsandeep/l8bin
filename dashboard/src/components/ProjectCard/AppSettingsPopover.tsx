@@ -124,8 +124,8 @@ export default function AppSettingsPopover({
       onClose();
       onRefresh();
     } catch (e) {
-      setSettingsError(e instanceof Error ? e.message : 'Failed to save and recreate');
-      showToast(e instanceof Error ? e.message : 'Failed to save and recreate');
+      setSettingsError(e instanceof Error ? e.message : 'Failed to save and restart');
+      showToast(e instanceof Error ? e.message : 'Failed to save and restart');
     } finally {
       setLoading(false);
     }
@@ -272,7 +272,7 @@ export default function AppSettingsPopover({
             disabled={loading || isStopping}
             className="flex-1 py-1.5 rounded text-xs font-medium bg-violet-600 text-white hover:bg-violet-500 transition-colors disabled:opacity-50 cursor-pointer"
           >
-            Save & Recreate
+            Save & Restart
           </button>
         </div>
         {isCompose && (

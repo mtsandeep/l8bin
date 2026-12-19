@@ -29,8 +29,12 @@ pub struct DeployRequest {
     pub cpu_limit: Option<f64>,
     pub custom_domain: Option<String>,
     pub volumes: Option<Vec<VolumeMount>>,
+    #[allow(dead_code)]
     pub cleanup_volumes: Option<bool>,
     pub grant_capabilities: Option<Vec<String>>,
+    /// When true, force a registry pull even when the image already exists locally.
+    #[serde(default)]
+    pub force_pull: bool,
     /// When true on a first deploy, persist project metadata and create the runtime
     /// `.env` without starting containers. Ignored for redeploys of configured projects.
     #[serde(default)]

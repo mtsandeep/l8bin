@@ -26,7 +26,7 @@ pub(super) async fn run_deploy_task(
     node_id_clone: String,
     old_image_clone: Option<String>,
     old_node_id_clone: Option<String>,
-    old_volumes_clone: Option<Vec<VolumeMount>>,
+    _old_volumes_clone: Option<Vec<VolumeMount>>,
     is_background_clone: bool,
     granted_capabilities: Vec<litebin_common::capabilities::ProjectCapability>,
 ) -> Result<(), anyhow::Error> {
@@ -54,7 +54,10 @@ pub(super) async fn run_deploy_task(
             let on_progress: Box<dyn Fn(&str) + Send + Sync> = Box::new(move |msg: &str| {
                 crate::routes::deploy::logs::push_deploy_log(&log_state, &log_project_id, msg);
             });
-            state_clone.docker.pull_image_with_progress(&payload_clone.image, false, Some(on_progress)).await?;
+            state_clone
+                .docker
+                .pull_image_with_progress(&payload_clone.image, payload_clone.force_pull, Some(on_progress))
+                .await?;
         }
 
         // A container started for a deleted project would be an invisible orphan.
@@ -119,6 +122,7 @@ pub(super) async fn run_deploy_task(
             docker_observe: granted_capabilities
                 .contains(&litebin_common::capabilities::ProjectCapability::DockerObserve),
             stage_only: false,
+            force_pull: payload_clone.force_pull,
             registry_config,
         };
 
@@ -280,32 +284,6 @@ pub(super) async fn run_deploy_task(
         && old_digest.is_none()
     {
         crate::routes::manage::cleanup_unused_image(&state_clone, old_node_id_clone.as_deref(), old).await;
-    }
-
-    // Detect orphaned volumes and optionally clean up
-    if let Some(ref old) = old_volumes_clone {
-        let new_names: std::collections::HashSet<String> = payload_clone
-            .volumes
-            .as_ref()
-            .map(|v: &Vec<litebin_common::types::VolumeMount>| {
-                v.iter().map(|vm| vm.name.clone().unwrap_or_else(|| payload_clone.project_id.clone())).collect()
-            })
-            .unwrap_or_default();
-        for vm in old {
-            let name = vm.name.as_deref().unwrap_or(&payload_clone.project_id);
-            if !new_names.contains(name) {
-                let scoped = litebin_common::types::scope_volume_source(name, &payload_clone.project_id);
-                if litebin_common::types::classify_volume(&scoped)
-                    == litebin_common::types::VolumeKind::AbsoluteBindMount
-                {
-                    continue;
-                }
-                if payload_clone.cleanup_volumes == Some(true) {
-                    let _ = state_clone.docker.remove_volume_by_name(&scoped).await;
-                    tracing::info!(volume = %scoped, "cleaned up orphaned volume");
-                }
-            }
-        }
     }
 
     tracing::info!(

@@ -81,6 +81,7 @@ pub async fn run(
     secret_override: Vec<PathBuf>,
     no_env: bool,
     token_auth: bool,
+    ship_opts: super::ShipOpts,
 ) -> Result<()> {
     let project_dir = Path::new(path_override.unwrap_or("."));
     let env_source = super::env::EnvSource::from_flags(secret_override, no_env);
@@ -99,6 +100,7 @@ pub async fn run(
                 &env_source,
                 scope,
                 &project_id,
+                ship_opts,
             )
             .await;
         }
@@ -144,12 +146,33 @@ pub async fn run(
     let selection = Select::new().with_prompt("Deploy to").items(&choices).default(0).interact()?;
 
     if let Some(project) = stored_project.filter(|_| stored_idx == Some(selection)) {
-        choose_action(&client, &server, project_dir, port_override, compose_file, &env_source, project, Access::Full)
-            .await
+        choose_action(
+            &client,
+            &server,
+            project_dir,
+            port_override,
+            compose_file,
+            &env_source,
+            project,
+            Access::Full,
+            ship_opts,
+        )
+        .await
     } else if selection == new_idx {
-        new_project_flow(&client, &server, project_dir, port_override, compose_file, &env_source, token_auth).await
+        new_project_flow(&client, &server, project_dir, port_override, compose_file, &env_source, token_auth, ship_opts)
+            .await
     } else {
-        existing_project_flow(&client, &server, project_dir, &projects, port_override, compose_file, &env_source).await
+        existing_project_flow(
+            &client,
+            &server,
+            project_dir,
+            &projects,
+            port_override,
+            compose_file,
+            &env_source,
+            ship_opts,
+        )
+        .await
     }
 }
 
@@ -177,6 +200,7 @@ async fn scoped_flow(
     env_source: &super::env::EnvSource,
     scope: TokenScope,
     project_id: &str,
+    ship_opts: super::ShipOpts,
 ) -> Result<()> {
     let json = auth::api_get(client, server, &format!("/projects/{project_id}"))
         .await
@@ -195,11 +219,13 @@ async fn scoped_flow(
         env_source,
         &project,
         Access::Token { scope },
+        ship_opts,
     )
     .await
 }
 
 /// The Deploy/Redeploy action: build and deploy the project's image.
+#[allow(clippy::too_many_arguments)]
 async fn deploy_existing(
     client: &reqwest::Client,
     server: &str,
@@ -208,6 +234,7 @@ async fn deploy_existing(
     compose_file: Option<&[String]>,
     env_source: &super::env::EnvSource,
     project: &ProjectInfo,
+    ship_opts: super::ShipOpts,
 ) -> Result<()> {
     let existing_node = project.node_id.as_deref();
     let is_first = matches!(project.status, ProjectStatus::Pending | ProjectStatus::Unconfigured);
@@ -229,6 +256,8 @@ async fn deploy_existing(
         is_first,
         existing_node,
         current_public,
+        ship_opts.force_build,
+        ship_opts.force_pull,
     )
     .await?;
     print_deploy_result(url.as_deref(), project.is_background);
@@ -260,6 +289,7 @@ async fn resume_existing(client: &reqwest::Client, server: &str, project: &Proje
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn new_project_flow(
     client: &reqwest::Client,
     server: &str,
@@ -268,6 +298,7 @@ async fn new_project_flow(
     compose_file: Option<&[String]>,
     env_source: &super::env::EnvSource,
     token_auth: bool,
+    ship_opts: super::ShipOpts,
 ) -> Result<()> {
     let name: String = Input::new()
         .with_prompt("Project name")
@@ -336,6 +367,8 @@ async fn new_project_flow(
         true,
         None,
         None,
+        ship_opts.force_build,
+        ship_opts.force_pull,
     )
     .await?;
 
@@ -349,6 +382,7 @@ async fn new_project_flow(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn existing_project_flow(
     client: &reqwest::Client,
     server: &str,
@@ -357,6 +391,7 @@ async fn existing_project_flow(
     port_override: Option<u16>,
     compose_file: Option<&[String]>,
     env_source: &super::env::EnvSource,
+    ship_opts: super::ShipOpts,
 ) -> Result<()> {
     if projects.is_empty() {
         anyhow::bail!("No existing projects found. Create one with the 'New project' option.");
@@ -369,8 +404,18 @@ async fn existing_project_flow(
 
     let idx = Select::new().with_prompt("Select project").items(&items).interact()?;
 
-    choose_action(client, server, project_dir, port_override, compose_file, env_source, projects[idx], Access::Full)
-        .await
+    choose_action(
+        client,
+        server,
+        project_dir,
+        port_override,
+        compose_file,
+        env_source,
+        projects[idx],
+        Access::Full,
+        ship_opts,
+    )
+    .await
 }
 
 /// One project row as shown in the select list.
@@ -411,6 +456,7 @@ async fn choose_action(
     env_source: &super::env::EnvSource,
     project: &ProjectInfo,
     access: Access,
+    ship_opts: super::ShipOpts,
 ) -> Result<()> {
     let (manage, admin) = match access {
         Access::Full => (true, true),
@@ -439,7 +485,8 @@ async fn choose_action(
     match actions[action_idx] {
         "Resume deployment" => resume_existing(client, server, project).await?,
         "Deploy" | "Redeploy" => {
-            deploy_existing(client, server, project_dir, port_override, compose_file, env_source, project).await?
+            deploy_existing(client, server, project_dir, port_override, compose_file, env_source, project, ship_opts)
+                .await?
         }
         "Recreate" => {
             // Recreate restarts from the node's .env — offer a push first.

@@ -152,6 +152,8 @@ pub(crate) struct DeployArgs {
     pub strip_host_ports: bool,
     pub upload: upload::UploadMode,
     pub image: Option<String>,
+    pub build: bool,
+    pub pull: bool,
 }
 
 pub(crate) async fn run(
@@ -184,6 +186,8 @@ pub(crate) async fn run(
         strip_host_ports,
         upload,
         image,
+        build,
+        pull,
     } = args;
 
     let env_source = ship::EnvSource::from_flags(secret, no_env);
@@ -273,6 +277,8 @@ pub(crate) async fn run(
                 upload,
                 env_source,
                 stage_only: stage_for_env,
+                force_build: build,
+                force_pull: pull,
             },
             platform.as_deref(),
         )
@@ -411,6 +417,7 @@ pub(crate) async fn run(
             cpu,
             if no_auto_stop { Some(false) } else { None },
             &grant_capability,
+            pull,
         )
         .await?;
 

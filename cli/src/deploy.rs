@@ -19,43 +19,6 @@ pub struct DeployResponse {
     pub node_id: Option<String>,
 }
 
-/// POST /deploy to the orchestrator (create-only)
-#[allow(clippy::too_many_arguments)]
-pub async fn deploy(
-    client: &reqwest::Client,
-    server: &str,
-    project_id: &str,
-    image: &str,
-    port: Option<u16>,
-    is_background: bool,
-    node_id: Option<&str>,
-    cmd: Option<&str>,
-    memory: Option<i64>,
-    cpu: Option<f64>,
-    auto_stop_enabled: Option<bool>,
-    grant_capabilities: &[String],
-) -> Result<DeployResponse> {
-    send_deploy(
-        client,
-        server,
-        project_id,
-        image,
-        port,
-        is_background,
-        node_id,
-        cmd,
-        memory,
-        cpu,
-        auto_stop_enabled,
-        grant_capabilities,
-        false,
-        reqwest::Method::POST,
-        "deploy request failed".into(),
-        "deploy failed".into(),
-    )
-    .await
-}
-
 /// Try POST /deploy (create); on 409 Conflict fall back to PUT /deploy (redeploy).
 #[allow(clippy::too_many_arguments)]
 pub async fn deploy_or_redeploy(
@@ -71,8 +34,9 @@ pub async fn deploy_or_redeploy(
     cpu: Option<f64>,
     auto_stop_enabled: Option<bool>,
     grant_capabilities: &[String],
+    force_pull: bool,
 ) -> Result<DeployResponse> {
-    match deploy(
+    match send_deploy(
         client,
         server,
         project_id,
@@ -85,6 +49,11 @@ pub async fn deploy_or_redeploy(
         cpu,
         auto_stop_enabled,
         grant_capabilities,
+        false,
+        force_pull,
+        reqwest::Method::POST,
+        "deploy request failed".into(),
+        "deploy failed".into(),
     )
     .await
     {
@@ -92,7 +61,7 @@ pub async fn deploy_or_redeploy(
         Err(e) => {
             // send_deploy bails with "<msg> (409 Conflict): ..." when the project exists
             if format!("{e:#}").contains("409 Conflict") {
-                redeploy(
+                send_deploy(
                     client,
                     server,
                     project_id,
@@ -106,6 +75,10 @@ pub async fn deploy_or_redeploy(
                     auto_stop_enabled,
                     grant_capabilities,
                     false,
+                    force_pull,
+                    reqwest::Method::PUT,
+                    "redeploy request failed".into(),
+                    "redeploy failed".into(),
                 )
                 .await
             } else {
@@ -146,6 +119,7 @@ pub async fn redeploy(
         auto_stop_enabled,
         grant_capabilities,
         stage_only,
+        false,
         reqwest::Method::PUT,
         "redeploy request failed".into(),
         "redeploy failed".into(),
@@ -168,6 +142,7 @@ async fn send_deploy(
     auto_stop_enabled: Option<bool>,
     grant_capabilities: &[String],
     stage_only: bool,
+    force_pull: bool,
     method: reqwest::Method,
     err_prefix: String,
     err_msg: String,
@@ -180,6 +155,7 @@ async fn send_deploy(
         "is_background": is_background,
         "grant_capabilities": grant_capabilities,
         "stage_only": stage_only,
+        "force_pull": force_pull,
     });
 
     if let Some(p) = port {

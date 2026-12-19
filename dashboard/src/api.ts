@@ -728,7 +728,7 @@ export async function redeployProject(
   cmd?: string | null,
   memoryLimitMb?: number | null,
   cpuLimit?: number | null,
-  cleanupVolumes?: boolean,
+  forcePull?: boolean,
 ): Promise<string[] | undefined> {
   const res = await fetch(`${API_BASE}/deploy`, {
     method: 'PUT',
@@ -742,7 +742,7 @@ export async function redeployProject(
       cmd: cmd ?? undefined,
       memory_limit_mb: memoryLimitMb ?? undefined,
       cpu_limit: cpuLimit ?? undefined,
-      cleanup_volumes: cleanupVolumes || undefined,
+      force_pull: forcePull || undefined,
     }),
   });
   if (!res.ok) {
@@ -767,7 +767,7 @@ export async function recreateProject(projectId: string, services?: string[], pu
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(parseErrorMessage(text, 'Recreate failed'));
+    throw new Error(parseErrorMessage(text, 'Restart failed'));
   }
   const data = await res.json();
   return data.warnings ?? [];

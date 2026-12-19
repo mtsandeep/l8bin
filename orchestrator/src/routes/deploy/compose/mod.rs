@@ -65,6 +65,7 @@ pub async fn deploy_compose(
     let mut memory_limit_mb = None;
     let mut cpu_limit = None;
     let mut env_raw = None;
+    let mut force_pull = false;
 
     while let Ok(Some(field)) = multipart.next_field().await {
         let field_name = match field.name() {
@@ -130,6 +131,9 @@ pub async fn deploy_compose(
             "env" => {
                 env_raw = field.text().await.ok();
             }
+            "force_pull" => {
+                force_pull = field.text().await.ok().and_then(|v| v.parse::<bool>().ok()).unwrap_or(false);
+            }
             _ => {
                 tracing::debug!(field = %field_name, "ignoring unknown multipart field");
             }
@@ -192,6 +196,7 @@ pub async fn deploy_compose(
         memory_limit_mb,
         cpu_limit,
         env,
+        force_pull,
     };
 
     let v = match validate_compose_request(&state, &form).await {
@@ -224,6 +229,7 @@ pub async fn deploy_compose(
     let target_services_clone = v.target_services.clone();
     let old_service_digests_clone = p.old_service_digests.clone();
     let existing_node_id_clone = p.existing_node_id.clone();
+    let force_pull_clone = form.force_pull;
 
     tokio::spawn(async move {
         crate::routes::deploy::logs::push_deploy_log(&state_clone, &project_id_clone, "Compose deployment started");
@@ -238,6 +244,7 @@ pub async fn deploy_compose(
             target_services_clone.clone(),
             old_service_digests_clone,
             existing_node_id_clone,
+            force_pull_clone,
         )
         .await;
 

@@ -221,11 +221,11 @@ export default function ProjectCard({
     }
   };
 
-  const handleActionsRedeploy = (cleanupVolumes: boolean) => {
+  const handleActionsRedeploy = (forcePull: boolean) => {
     setShowRedeployModal(false);
     // Compose projects use recreate (reads stored compose.yaml) instead of single-service deploy
     if (project.deploy_type === DeployType.Compose) {
-      handleAction('redeploy', () => recreateProject(project.id, undefined, true));
+      handleAction('redeploy', () => recreateProject(project.id, undefined, forcePull));
       return;
     }
     handleAction('redeploy', () =>
@@ -237,7 +237,7 @@ export default function ProjectCard({
         primaryService?.cmd,
         primaryService?.memory_limit_mb,
         primaryService?.cpu_limit,
-        cleanupVolumes,
+        forcePull,
       ),
     );
   };
@@ -698,7 +698,7 @@ export default function ProjectCard({
                         <RotateCcw size={13} className="text-sky-400" />
                         <div className="text-left">
                           <div>Redeploy</div>
-                          <div className="text-[10px] text-slate-500">Pull latest image &amp; restart</div>
+                          <div className="text-[10px] text-slate-500">Fetch new image &amp; restart</div>
                         </div>
                       </button>
                     )}
@@ -737,8 +737,8 @@ export default function ProjectCard({
                       >
                         <RefreshCw size={13} className="text-emerald-400" />
                         <div className="text-left">
-                          <div>Recreate</div>
-                          <div className="text-[10px] text-slate-500">Restart with updated env/config</div>
+                          <div>Restart</div>
+                          <div className="text-[10px] text-slate-500">Reboot &amp; apply env changes</div>
                         </div>
                       </button>
                     )}
@@ -990,17 +990,20 @@ export default function ProjectCard({
         <ServiceSelectModal
           projectName={project.name || project.id}
           services={services}
-          title={serviceSelectAction === 'redeploy' ? 'Redeploy services' : 'Recreate services'}
-          confirmLabel={serviceSelectAction === 'redeploy' ? 'Redeploy' : 'Recreate'}
-          onConfirm={(selectedServices) => {
+          title={serviceSelectAction === 'redeploy' ? 'Redeploy services' : 'Restart services'}
+          confirmLabel={serviceSelectAction === 'redeploy' ? 'Redeploy' : 'Restart'}
+          showPullOption={serviceSelectAction === 'redeploy'}
+          onConfirm={(selectedServices, pullImages) => {
             setShowServiceSelectModal(false);
             handleAction(serviceSelectAction === 'redeploy' ? 'redeploy' : 'recreate', () =>
-              recreateProject(project.id, selectedServices, serviceSelectAction === 'redeploy' ? true : undefined).then(
-                (warnings) => {
-                  onRefresh();
-                  return warnings;
-                },
-              ),
+              recreateProject(
+                project.id,
+                selectedServices,
+                serviceSelectAction === 'redeploy' ? pullImages : undefined,
+              ).then((warnings) => {
+                onRefresh();
+                return warnings;
+              }),
             );
           }}
           onCancel={() => setShowServiceSelectModal(false)}

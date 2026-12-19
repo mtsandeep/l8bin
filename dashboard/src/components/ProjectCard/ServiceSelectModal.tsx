@@ -8,7 +8,8 @@ interface ServiceSelectModalProps {
   services: ServiceInfo[];
   title: string;
   confirmLabel: string;
-  onConfirm: (selectedServices: string[]) => void;
+  showPullOption?: boolean;
+  onConfirm: (selectedServices: string[], pullImages: boolean) => void;
   onCancel: () => void;
 }
 
@@ -17,10 +18,12 @@ export default function ServiceSelectModal({
   services,
   title,
   confirmLabel,
+  showPullOption = false,
   onConfirm,
   onCancel,
 }: ServiceSelectModalProps) {
   const [selected, setSelected] = useState<Set<string>>(new Set(services.map((s) => s.service_name)));
+  const [pullLatest, setPullLatest] = useState(true);
   const allSelected = selected.size === services.length;
 
   const toggle = (name: string) => {
@@ -91,6 +94,19 @@ export default function ServiceSelectModal({
             </label>
           ))}
         </div>
+        {showPullOption && (
+          <div className="px-5 py-2.5 border-t border-slate-700/50">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={pullLatest}
+                onChange={(e) => setPullLatest(e.target.checked)}
+                className="rounded border-slate-600 bg-slate-900 text-violet-500 focus:ring-violet-500/25 focus:ring-offset-0"
+              />
+              <span className="text-xs text-slate-300">Pull latest images from registry</span>
+            </label>
+          </div>
+        )}
         <div className="flex gap-2 px-5 py-3 border-t border-slate-700/50">
           <button
             type="button"
@@ -101,7 +117,7 @@ export default function ServiceSelectModal({
           </button>
           <button
             type="button"
-            onClick={() => onConfirm(Array.from(selected))}
+            onClick={() => onConfirm(Array.from(selected), pullLatest)}
             disabled={selected.size === 0}
             className="flex-1 py-2 rounded-md text-xs font-medium bg-violet-600 text-white hover:bg-violet-500 transition-colors disabled:opacity-50 cursor-pointer"
           >

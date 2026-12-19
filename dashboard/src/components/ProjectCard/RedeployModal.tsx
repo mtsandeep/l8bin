@@ -7,7 +7,7 @@ interface RedeployModalProps {
   appImage: string;
   appPort: number;
   isStopping: boolean;
-  onRedeploy: (cleanupVolumes: boolean) => void;
+  onRedeploy: (forcePull: boolean) => void;
   onCancel: () => void;
 }
 
@@ -24,9 +24,8 @@ export default function RedeployModal({
   onRedeploy,
   onCancel,
 }: RedeployModalProps) {
-  const [cleanup, setCleanup] = useState(false);
-
-  const volumes = project.public_stats?.volumes ?? [];
+  const [pullLatest, setPullLatest] = useState(true);
+  const isLocalSha = appImage.startsWith('sha256:');
 
   return (
     <div className={MODAL_OVERLAY}>
@@ -36,7 +35,7 @@ export default function RedeployModal({
         </div>
         <div className="px-5 py-4 space-y-3">
           <div className="text-xs text-slate-400">
-            Pull latest <span className="text-slate-300 font-mono">{shortImage(appImage)}</span> and restart
+            Redeploy <span className="text-slate-300 font-mono">{shortImage(appImage)}</span> and restart
             {!project.is_background && (
               <>
                 {' '}
@@ -44,15 +43,15 @@ export default function RedeployModal({
               </>
             )}
           </div>
-          {volumes.length > 0 && (
+          {!isLocalSha && (
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
-                checked={cleanup}
-                onChange={(e) => setCleanup(e.target.checked)}
+                checked={pullLatest}
+                onChange={(e) => setPullLatest(e.target.checked)}
                 className="rounded border-slate-600 bg-slate-900 text-violet-500 focus:ring-violet-500/25 focus:ring-offset-0"
               />
-              <span className="text-xs text-slate-300">Remove unused volume data</span>
+              <span className="text-xs text-slate-300">Pull latest image from registry</span>
             </label>
           )}
         </div>
@@ -66,7 +65,7 @@ export default function RedeployModal({
           </button>
           <button
             type="button"
-            onClick={() => onRedeploy(cleanup)}
+            onClick={() => onRedeploy(isLocalSha ? false : pullLatest)}
             disabled={isStopping || !appImage.trim()}
             className="flex-1 py-2 rounded-md text-xs font-medium bg-violet-600 text-white hover:bg-violet-500 transition-colors disabled:opacity-50 cursor-pointer"
           >

@@ -50,7 +50,7 @@ pub(super) async fn remote_deploy_path(
             docker_observe: Some(p.docker_observe),
             host_network: Some(p.host_network),
             is_background: p.project.is_background,
-            force_pull: true,
+            force_pull: form.force_pull,
             stage_only: false,
             node_id: Some(target_node_id.clone()),
         },

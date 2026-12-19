@@ -52,7 +52,7 @@ pub(super) async fn stage_only_path(
                 docker_observe: Some(p.docker_observe),
                 host_network: Some(p.host_network),
                 is_background: v.is_background,
-                force_pull: false,
+                force_pull: form.force_pull,
                 stage_only: true,
                 node_id: None,
             },

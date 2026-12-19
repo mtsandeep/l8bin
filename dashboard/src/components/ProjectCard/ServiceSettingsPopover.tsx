@@ -72,8 +72,8 @@ export default function ServiceSettingsPopover({
       onClose();
       onRefresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to save and recreate');
-      showToast(e instanceof Error ? e.message : 'Failed to save and recreate');
+      setError(e instanceof Error ? e.message : 'Failed to save and restart');
+      showToast(e instanceof Error ? e.message : 'Failed to save and restart');
     } finally {
       setLoading(false);
     }
@@ -151,7 +151,7 @@ export default function ServiceSettingsPopover({
           disabled={loading}
           className="flex-1 py-1.5 rounded text-xs font-medium bg-violet-600 text-white hover:bg-violet-500 transition-colors disabled:opacity-50 cursor-pointer"
         >
-          {loading ? 'Recreating...' : 'Save & Recreate'}
+          {loading ? 'Restarting...' : 'Save & Restart'}
         </button>
       </div>
 

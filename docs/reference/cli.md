@@ -62,7 +62,7 @@ Build and deploy the current directory to a LiteBin project.
 l8b deploy --project <PROJECT_ID> [options]
 ```
 
-Common flags: `--port` (internal app port; omitted, the first `EXPOSE` in the Dockerfile is used — port-less web deploys fail fast instead of guessing), `--path`, `--dockerfile`, `--node` (target node), `--cmd`, `--memory`/`--cpu` (resource limits), `--no-auto-stop`, `--background` (no managed URL, always-on), `--compose`/`--service` (multi-service deploys), `--secret` (repeatable, include a specific .env in the build), `--env-file` (extra env file for the build), `--no-env` (exclude build-time env entirely), `--grant-capability` (repeatable: `docker-observe`, `host-network`, `raw-ports`), `--defer-capability` (repeatable; stage without granting — starting stays blocked until the capability is granted), `--strip-host-ports` (rewrite HOST:CONTAINER mappings to container-only so raw-ports isn't needed), and `--upload auto|direct|relay`.
+Common flags: `--port` (internal app port; omitted, the first `EXPOSE` in the Dockerfile is used — port-less web deploys fail fast instead of guessing), `--path`, `--dockerfile`, `--node` (target node), `--cmd`, `--memory`/`--cpu` (resource limits), `--no-auto-stop`, `--background` (no managed URL, always-on), `--compose`/`--service` (multi-service deploys), `--build` (force building compose services with `build:` even when `image:` is also set), `--pull` (force pulling registry images even when the tag exists on the target node), `--secret` (repeatable, include a specific .env in the build), `--env-file` (extra env file for the build), `--no-env` (exclude build-time env entirely), `--grant-capability` (repeatable: `docker-observe`, `host-network`, `raw-ports`), `--defer-capability` (repeatable; stage without granting — starting stays blocked until the capability is granted), `--strip-host-ports` (rewrite HOST:CONTAINER mappings to container-only so raw-ports isn't needed), and `--upload auto|direct|relay`.
 
 > **Every flag, default, and env-var equivalent** (`--server`/`L8B_SERVER`, `--token`/`L8B_TOKEN`, `--ci`/`L8B_CI`, `--json`/`L8B_JSON`, …) is listed in the [CLI Reference](../reference/cli-reference.md) — regenerated from `l8b --generate-markdown` on every release, so it is always current. This page stays narrative on purpose.
 
@@ -328,6 +328,15 @@ l8b env push myapp --file .env.production --apply   # push secrets + apply
 l8b domain set myapp app.example.com   # custom domain (also: domain remove)
 l8b delete myapp --yes         # removes project, containers, and volumes (admin)
 ```
+
+### Lifecycle actions & Docker equivalents
+
+| Dashboard / CLI action | What LiteBin does | Docker / Compose equivalent |
+|---|---|---|
+| **Start** (`l8b start`) | Starts stopped container(s) without pulling | `docker compose start` (or `up --no-recreate --pull missing`) |
+| **Stop** (`l8b stop`) | Stops running container(s) | `docker compose stop` |
+| **Restart** (`l8b restart`) | Stops, removes, and recreates container(s) with the current local image + latest `.env`/config (per-service **Restart** in the Services modal does this for one compose service) | `docker compose up -d --force-recreate --pull missing` |
+| **Redeploy** (`l8b deploy` / `l8b ship`) | Pulls a newer image from the registry (when **Pull latest image** is checked or `--pull` is passed) and recreates container(s); `--build` forces local `build:` even when `image:` is set | `docker compose up -d --pull always --force-recreate` (or `--build` when building) |
 
 ### Machine-readable output
 

@@ -478,6 +478,7 @@ pub async fn start_project(
             volumes: volumes.clone(),
             docker_observe,
             stage_only: false,
+            force_pull: false,
             registry_config,
         };
 

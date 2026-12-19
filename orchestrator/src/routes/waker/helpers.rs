@@ -203,6 +203,7 @@ pub(super) async fn remote_recreate(
         }),
         docker_observe,
         stage_only: false,
+        force_pull: false,
         registry_config: None,
     };
     let result = match agent.recreate(&run_request).await {

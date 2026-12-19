@@ -17,7 +17,7 @@ pub(super) struct BuildInfo {
     pub dockerfile: Option<String>,
 }
 
-pub(super) fn collect_build_infos(compose: &serde_yaml::Value) -> Vec<BuildInfo> {
+pub(super) fn collect_build_infos(compose: &serde_yaml::Value, force_build: bool) -> Vec<BuildInfo> {
     let mut build_infos = Vec::new();
     let Some(services) = compose.get("services").and_then(|s| s.as_mapping()) else {
         return build_infos;
@@ -27,7 +27,7 @@ pub(super) fn collect_build_infos(compose: &serde_yaml::Value) -> Vec<BuildInfo>
         let Some(build) = svc_config.get("build") else {
             continue;
         };
-        if svc_config.get("image").is_some() {
+        if !force_build && svc_config.get("image").is_some() {
             continue;
         }
         let name = svc_name.as_str().unwrap_or_default().to_string();
@@ -41,6 +41,18 @@ pub(super) fn collect_build_infos(compose: &serde_yaml::Value) -> Vec<BuildInfo>
         build_infos.push(BuildInfo { svc_name: name, build_context: ctx, dockerfile });
     }
     build_infos
+}
+
+/// Service names that define both `build:` and `image:`.
+pub(super) fn services_with_build_and_image(compose: &serde_yaml::Value) -> Vec<String> {
+    let Some(services) = compose.get("services").and_then(|s| s.as_mapping()) else {
+        return Vec::new();
+    };
+    services
+        .iter()
+        .filter(|(_, cfg)| cfg.get("build").is_some() && cfg.get("image").is_some())
+        .filter_map(|(name, _)| name.as_str().map(str::to_string))
+        .collect()
 }
 
 pub(super) fn rewrite_compose_images(
@@ -195,6 +207,7 @@ pub(super) async fn submit_compose(
     grant_capabilities: &[String],
     defer_capabilities: &[String],
     strip_host_ports: bool,
+    force_pull: bool,
 ) -> Result<serde_json::Value> {
     let mut form = reqwest::multipart::Form::new()
         .text("project_id", project_id.to_string())
@@ -223,6 +236,9 @@ pub(super) async fn submit_compose(
     }
     if strip_host_ports {
         form = form.text("strip_host_ports", "true");
+    }
+    if force_pull {
+        form = form.text("force_pull", "true");
     }
 
     auth::api_post_multipart(client, server, "/deploy/compose", form).await

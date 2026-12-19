@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **CLI `--build` and `--pull` flags** — `l8b deploy` and `l8b ship` now support `--build` (build Compose services even when `image:` is set, with an interactive prompt on `l8b ship` redeploys) and `--pull` (force-pull registry tags).
+- **Lifecycle & Docker-equivalent docs** — documented **Start**, **Stop**, **Restart**, and **Redeploy** alongside their Docker / Compose equivalents.
+
+### Changed
+
+- **Dashboard **Restart** & **Redeploy** controls** — unified **Recreate** wording under **Restart** and added a **Pull latest image** option (checked by default) to redeploy modals.
+- **Consistent `force_pull` across master and agent nodes** — single-service and Compose deploys now honor explicit `force_pull` on both master and agent paths.
+
+### Fixed
+
+- **Single-service dashboard Redeploy skipped pulling on master & could delete active volumes** — `RedeployModal` now sends `force_pull` instead of `cleanup_volumes`, and volume deletion was removed from `PUT /deploy`.
+
 ## [0.4.43] - 2026-12-17
 
 ### Changed

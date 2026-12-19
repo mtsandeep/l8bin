@@ -105,7 +105,7 @@ After the target is known, ship walks the same stages every time.
 
 **4. Capabilities** — a compose that needs raw-ports, docker-observe or host-network prompts *How should the deploy proceed?* (grant / strip host ports / defer / abort). Details in the [FAQ](faq.md#why-is-my-deploy-asking-for-raw-ports-host-ports).
 
-**5. Build, upload, start** — services build (identical contexts share one image), upload, then: first deploy waits for your *Start containers now*; a redeploy auto-starts and polls to `running`. One-shot services (migrations, seeders) run in dependency order — see [multi-service](multi-service.md#dependency-conditions).
+**5. Build, upload, start** — services build (identical contexts share one image), upload, then: first deploy waits for your *Start containers now*; a redeploy auto-starts and polls to `running`. Services that define both `build:` and `image:` default to using `image:` — on redeploy `ship` asks whether to build locally instead (or pass `--build`), and `--pull` forces pulling mutable registry tags even when present on the node. One-shot services (migrations, seeders) run in dependency order — see [multi-service](multi-service.md#dependency-conditions).
 
 ## Credentials
 

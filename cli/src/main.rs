@@ -136,6 +136,14 @@ enum Commands {
         /// Deploy an existing registry image reference directly (skips local build and upload)
         #[arg(long)]
         image: Option<String>,
+
+        /// Force building compose services that define `build:` even when `image:` is also set
+        #[arg(long)]
+        build: bool,
+
+        /// Force pulling registry images even when the tag already exists on the target node
+        #[arg(long)]
+        pull: bool,
     },
     /// Build an app image locally (Dockerfile or Railpack) and optionally push to an OCI registry
     Build {
@@ -204,6 +212,14 @@ enum Commands {
         /// Exclude build-time env files entirely (skip .env auto-discovery)
         #[arg(long = "no-env", conflicts_with = "secret")]
         no_env: bool,
+
+        /// Force building compose services that define `build:` even when `image:` is also set
+        #[arg(long)]
+        build: bool,
+
+        /// Force pulling registry images even when the tag already exists on the target node
+        #[arg(long)]
+        pull: bool,
     },
     /// List all projects with live status
     List,
@@ -608,19 +624,20 @@ fn read_stdin() -> Result<String> {
 }
 
 fn main() {
-    // --generate-markdown: print CLI docs and exit (for docs generation)
-    // Check before clap parsing to avoid requiring a subcommand
-    if std::env::args().any(|a| a == "--generate-markdown") {
-        println!("{}", clap_markdown::help_markdown::<Cli>());
-        return;
-    }
-
     // Run on an 8 MiB stack so unoptimized debug builds have enough headroom
-    // for the `Commands` enum and async dispatch future regardless of OS default.
+    // for the `Commands` enum, `--generate-markdown`, and async dispatch future
+    // regardless of OS default (Windows defaults to 1 MiB).
     let exit_code = std::thread::Builder::new()
         .name("l8b-main".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(|| {
+            // --generate-markdown: print CLI docs and exit (for docs generation)
+            // Check before clap parsing to avoid requiring a subcommand
+            if std::env::args().any(|a| a == "--generate-markdown") {
+                println!("{}", clap_markdown::help_markdown::<Cli>());
+                return 0;
+            }
+
             let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
                 eprintln!("Error: failed to initialize async runtime");
                 return 1;
@@ -692,6 +709,8 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
             strip_host_ports,
             upload,
             image,
+            build,
+            pull,
         } => {
             let defaults = project_config::load(&path);
             let project = project_config::resolve_project(project.as_deref(), &path)?;
@@ -719,6 +738,8 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
                     strip_host_ports,
                     upload,
                     image,
+                    build,
+                    pull,
                 },
                 cli.server.as_deref(),
                 cli.token.as_deref(),
@@ -759,7 +780,7 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
             )
             .await?;
         }
-        Commands::Ship { path, compose, port, secret, no_env } => {
+        Commands::Ship { path, compose, port, secret, no_env, build, pull } => {
             if ci_mode.enabled {
                 bail!(crate::out::fail(
                     "'ship' is interactive and cannot run in CI/JSON mode",
@@ -823,6 +844,7 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
                 secret,
                 no_env,
                 !has_session,
+                ship::ShipOpts { force_build: build, force_pull: pull },
             )
             .await?;
         }

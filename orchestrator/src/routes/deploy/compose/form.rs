@@ -19,4 +19,5 @@ pub(super) struct ComposeForm {
     pub memory_limit_mb: Option<i64>,
     pub cpu_limit: Option<f64>,
     pub env: Option<std::collections::BTreeMap<String, String>>,
+    pub force_pull: bool,
 }

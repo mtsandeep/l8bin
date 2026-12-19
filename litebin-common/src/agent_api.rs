@@ -79,6 +79,9 @@ pub struct RunRequest {
     /// No image pull or container start.
     #[serde(default = "default_false")]
     pub stage_only: bool,
+    /// Force a registry pull even when `image` already exists locally.
+    #[serde(default = "default_false")]
+    pub force_pull: bool,
     /// Registry pull config (default registry, credentials, mirror chains) for
     /// `image` and any managed sidecars. Absent on older orchestrators; agents
     /// merge it in memory and never persist it.
@@ -550,6 +553,7 @@ mod tests {
             volumes: None,
             docker_observe: false,
             stage_only: true,
+            force_pull: false,
             registry_config: Some(RegistryWireConfig {
                 default: Some("https://index.docker.io/v1/".into()),
                 registries: vec![crate::registry::RegistryConfig {

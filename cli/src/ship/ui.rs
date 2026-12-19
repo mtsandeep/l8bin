@@ -66,12 +66,13 @@ pub(super) fn show_env_path(server: &str, project_id: &str, node_id: Option<&str
     let rel_env = format!(".{sep}litebin{sep}projects{sep}{project_id}{sep}.env");
     let node_label = node_id.unwrap_or("local");
     println!(
-        "  {} Runtime secrets on node {}: {}  or  {}",
+        "  {} Runtime secrets on node {} {}:",
         "🔒".dimmed(),
         node_label.cyan(),
-        home_env.yellow(),
-        rel_env.yellow()
+        "(either below based on your installation)".dimmed()
     );
+    println!("     {}", home_env.yellow());
+    println!("     {}", rel_env.yellow());
     println!("     {}", "(default install path; if custom -InstallDir was used, prepend that path instead)".dimmed());
     if node_id.is_some() && node_id != Some("local") {
         println!("     {}", "Edit this file on the selected agent node before continuing.".dimmed());

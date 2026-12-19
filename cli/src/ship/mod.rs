@@ -11,6 +11,15 @@ pub(crate) use env::{EnvSource, resolve_env_files};
 pub use flow::{run, select_server_interactive};
 pub use ui::{detect_compose_file, detect_compose_files, platform_for_arch, resolve_compose_files, resolve_platform};
 
+/// Options for interactive `l8b ship` deploy behavior.
+#[derive(Clone, Copy, Default)]
+pub struct ShipOpts {
+    /// Force building compose services with `build:` even when `image:` is also set.
+    pub force_build: bool,
+    /// Force pulling registry images even when the tag exists locally.
+    pub force_pull: bool,
+}
+
 /// Options for non-interactive compose deploy (used by `deploy` command).
 pub struct ComposeDeployOpts {
     /// If Some, only build these services (no interactive prompt).
@@ -33,4 +42,8 @@ pub struct ComposeDeployOpts {
     pub env_source: EnvSource,
     /// Stage only: store images + compose without starting.
     pub stage_only: bool,
+    /// Force building services with `build:` even when `image:` is also set.
+    pub force_build: bool,
+    /// Force pulling registry images even when the tag exists locally.
+    pub force_pull: bool,
 }

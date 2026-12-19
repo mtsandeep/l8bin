@@ -149,7 +149,7 @@ pub async fn run_container(
     if !req.image.starts_with("sha256:") {
         state
             .docker
-            .pull_image(&req.image)
+            .pull_image_with_opts(&req.image, req.force_pull)
             .await
             .map_err(|e| ApiError::internal(format!("failed to pull image: {e}")))?;
     }
