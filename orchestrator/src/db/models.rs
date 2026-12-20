@@ -29,6 +29,7 @@ pub struct DeployToken {
     pub expires_at: Option<i64>,
     pub created_at: i64,
     pub scope: litebin_common::types::TokenScope,
+    pub backup: bool,
 }
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -38,6 +39,7 @@ pub struct DeployTokenResponse {
     pub label: Option<String>,
     pub project_id: Option<String>,
     pub scope: litebin_common::types::TokenScope,
+    pub backup: bool,
     pub last_used_at: Option<i64>,
     pub expires_at: Option<i64>,
     pub created_at: i64,
@@ -51,6 +53,7 @@ impl From<DeployToken> for DeployTokenResponse {
             label: t.label,
             project_id: t.project_id,
             scope: t.scope,
+            backup: t.backup,
             last_used_at: t.last_used_at,
             expires_at: t.expires_at,
             created_at: t.created_at,

@@ -133,6 +133,19 @@ async fn poll_node(state: &AppState, node: &litebin_common::types::Node, next_ch
         Ok(health) => {
             next_check.remove(&node.id);
             handle_success(state, node, &health).await;
+            if health.registered == Some(false) {
+                let register_request = litebin_common::agent_api::RegisterRequest {
+                    node_id: node.id.clone(),
+                    secret: node.agent_secret.clone().unwrap_or_default(),
+                    domain: state.platform.domain().to_string(),
+                    wake_report_url: crate::routes::nodes::format_wake_report_url(state),
+                    heartbeat_url: crate::routes::nodes::format_heartbeat_url(state),
+                };
+                match agent.register(&register_request).await {
+                    Ok(()) => info!(node_id = %node.id, "heartbeat: re-registered unregistered agent"),
+                    Err(e) => warn!(node_id = %node.id, error = %e, "heartbeat: failed to re-register agent"),
+                }
+            }
         }
         Err(_) => {
             schedule_backoff(state, node, next_check);
@@ -163,7 +176,7 @@ async fn handle_success(state: &AppState, node: &litebin_common::types::Node, he
     if let Err(e) = sqlx::query(
         "UPDATE nodes SET last_seen_at = ?, fail_count = 0, status = 'online',
          total_memory = ?, total_cpu = ?, available_memory = ?, disk_free = ?, disk_total = ?, container_count = ?,
-         public_ip = ?, architecture = ?, version = ?, updated_at = ? WHERE id = ?",
+         public_ip = ?, architecture = ?, version = ?, protocol_version = ?, backup_capable = ?, updated_at = ? WHERE id = ?",
     )
     .bind(now)
     .bind(health.memory_total as i64)
@@ -175,6 +188,8 @@ async fn handle_success(state: &AppState, node: &litebin_common::types::Node, he
     .bind(&public_ip)
     .bind(&health.architecture)
     .bind(&health.version)
+    .bind(health.protocol_version as i64)
+    .bind(health.backup_capable as i64)
     .bind(now)
     .bind(&node.id)
     .execute(&state.db)
@@ -289,7 +304,7 @@ async fn attempt_connect(state: &AppState, node: &litebin_common::types::Node) {
         (_, agent_ip) => agent_ip.clone(),
     };
     if let Err(e) = sqlx::query(
-        "UPDATE nodes SET status = 'online', fail_count = 0, total_memory = ?, total_cpu = ?, available_memory = ?, disk_free = ?, disk_total = ?, container_count = ?, public_ip = ?, architecture = ?, version = ?, protocol_version = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE nodes SET status = 'online', fail_count = 0, total_memory = ?, total_cpu = ?, available_memory = ?, disk_free = ?, disk_total = ?, container_count = ?, public_ip = ?, architecture = ?, version = ?, protocol_version = ?, backup_capable = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(health.memory_total as i64)
     .bind(health.cpu_cores as f64)
@@ -301,6 +316,7 @@ async fn attempt_connect(state: &AppState, node: &litebin_common::types::Node) {
     .bind(&health.architecture)
     .bind(&health.version)
     .bind(health.protocol_version as i64)
+    .bind(health.backup_capable as i64)
     .bind(now)
     .bind(now)
     .bind(&node.id)

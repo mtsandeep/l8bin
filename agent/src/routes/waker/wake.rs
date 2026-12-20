@@ -609,6 +609,7 @@ mod wake_guard_tests {
             config: Arc::new(crate::config::Config {
                 agent_port: 0,
                 upload_port: 0,
+                backup_port: 0,
                 cert_path: String::new(),
                 key_path: String::new(),
                 ca_cert_path: String::new(),

@@ -6,11 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Rustic project backups and backup-scoped tokens** — local and agent project backups via `/project-backup/*`, agent `/__l8b_backup/*` runner, backup-only deploy-token capability with dashboard preset, and uploaded-image companion snapshots.
+- **Published Docker images and manual Compose bundle** — multi-arch `mtsandeep/l8bin:<tag>-orchestrator/-agent/-dashboard` images published on release with Docker Hub docs sync, versioned Compose files attached to GitHub releases, and installer/update image pulls with legacy-installer guidance for releases before v0.5.0.
+- **Source-side age-encrypted project exports** — exports accept an `age_recipient` using age v1.4.0/hybrid keys, enabling the encrypted full-tar archive fallback.
 - **CLI `--build` and `--pull` flags** — `l8b deploy` and `l8b ship` now support `--build` (build Compose services even when `image:` is set, with an interactive prompt on `l8b ship` redeploys) and `--pull` (force-pull registry tags).
 - **Lifecycle & Docker-equivalent docs** — documented **Start**, **Stop**, **Restart**, and **Redeploy** alongside their Docker / Compose equivalents.
 
 ### Changed
 
+- **Flat v4 export/import bundles** — exports and imports now use a single flat `.l8b.tar.gz` format with manifest, project, volumes, uploaded images, and footer; restore bundles download and import as new projects, and the old export-directory API (`/exports/dirs`) is removed.
+- **Backup documentation refresh** — backup plans and roadmap now document LiteBin backup enablement for an external tool: Rustic runner, agent runner, export/import, and restore-by-import flow.
 - **Dashboard **Restart** & **Redeploy** controls** — unified **Recreate** wording under **Restart** and added a **Pull latest image** option (checked by default) to redeploy modals.
 - **Consistent `force_pull` across master and agent nodes** — single-service and Compose deploys now honor explicit `force_pull` on both master and agent paths.
 

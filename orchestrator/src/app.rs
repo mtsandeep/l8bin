@@ -68,8 +68,6 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/projects/{id}/duplicate", post(crate::routes::manage::handlers::duplicate_project))
         .route("/projects/{id}/export", post(crate::routes::manage::handlers::export_project))
         .route("/exports", get(crate::routes::exports::list_exports))
-        .route("/exports/dirs/{dir}", get(crate::routes::exports::export_dir_listing))
-        .route("/exports/dirs/{dir}/file", get(crate::routes::exports::export_dir_file))
         .route(
             "/exports/{file}",
             get(crate::routes::exports::download_export).delete(crate::routes::exports::delete_export),
@@ -171,6 +169,14 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/scan/import", post(crate::routes::scan::import_containers))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::guard::require_admin));
 
+    let backup_routes = Router::new()
+        .route("/project-backup/projects", get(crate::routes::project_backup::list_backup_projects))
+        .route("/project-backup/projects/{id}/manifest", get(crate::routes::project_backup::backup_project_manifest))
+        .route("/project-backup/projects/{id}/images", get(crate::routes::project_backup::backup_project_images))
+        .route("/project-backup/nodes/{node_id}/agent-token", post(crate::routes::project_backup::mint_agent_token))
+        .route("/project-backup/local/backup", post(crate::routes::project_backup::local_backup))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::guard::require_backup));
+
     // Routes - Deploy + image upload (session OR deploy token with scope >= deploy,
     // per-project binding checked in-handler via extract_deploy_token)
     let deploy_routes = Router::new()
@@ -229,6 +235,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .merge(read_routes)
         .merge(manage_routes)
         .merge(admin_routes)
+        .merge(backup_routes)
         .merge(deploy_routes)
         .merge(token_routes)
         .merge(registry_routes)

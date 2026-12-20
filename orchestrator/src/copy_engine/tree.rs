@@ -169,24 +169,6 @@ pub(crate) fn file_sha256(path: &Path) -> anyhow::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Total file bytes under `dir`.
-pub fn dir_size(dir: &Path) -> u64 {
-    fn walk(dir: &Path, total: &mut u64) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() {
-                walk(&entry.path(), total);
-            } else if meta.is_file() {
-                *total += meta.len();
-            }
-        }
-    }
-    let mut total = 0;
-    walk(dir, &mut total);
-    total
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,7 +276,6 @@ mod tests {
         let (hc, _) = tree_hash(&b).unwrap();
         assert_ne!(ha, hc);
 
-        assert_eq!(dir_size(&a), 6);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -257,7 +257,7 @@ pub async fn import_bundle(
     let target_arch = target_ref.architecture(&state).await;
     match (&m.source.architecture, &target_arch) {
         (Some(a), Some(b)) if a != b => {
-            if !m.images.is_empty() {
+            if m.images.iter().any(|i| i.included) {
                 return Err(ApiError::bad_request(format!(
                     "source and target architectures differ ({a} vs {b}) and the bundle has uploaded images — \
                      redeploy from source on the target node instead"
@@ -269,7 +269,7 @@ pub async fn import_bundle(
         _ => {}
     }
 
-    for img in m.images.iter().filter(|i| i.file.is_none()) {
+    for img in m.images.iter().filter(|i| !i.included) {
         match &target_ref {
             NodeRef::Local => {
                 let present = state.docker.inspect_image_id(&img.r#ref).await.is_ok();
@@ -356,7 +356,6 @@ pub async fn import_bundle(
         include_env: payload.include_env && m.flags.include_env,
         include_volumes: payload.include_volumes,
         start_after: payload.start_after_import,
-        images: m.images.iter().filter_map(|i| i.file.clone().map(|f| (f, i.r#ref.clone()))).collect(),
     };
     let state_bg = state.clone();
     let new_id = alloc.id.clone();
@@ -536,6 +535,86 @@ async fn insert_from_manifest(
     Ok(())
 }
 
+async fn restore_import_tree(
+    state: &AppState,
+    job: &ImportJob,
+    extract_root: &std::path::Path,
+    tmp: &std::path::Path,
+) -> anyhow::Result<()> {
+    let logs = crate::routes::deploy::logs::push_deploy_log;
+    let (manifest, footer) = bundle::extract_flat_bundle(&job.bundle_path, extract_root).await?;
+    if manifest.version != manifest::MANIFEST_VERSION {
+        anyhow::bail!("unsupported archive manifest v{} (expected v{})", manifest.version, manifest::MANIFEST_VERSION);
+    }
+
+    let project_dir = extract_root.join(crate::copy_engine::staging::PROJECT_DIR);
+    filter_project_env(&project_dir, job.include_env)?;
+    let project_spool = tmp.join(format!("import-project-{}.tar", uuid::Uuid::new_v4().simple()));
+    crate::copy_engine::tree::pack_tree_tar(&project_dir, &job.new_id, &project_spool)?;
+    let tar = file_stream(&project_spool);
+    let transfer_result = copy_engine::import_project_dir(state, &job.target, &job.new_id, tar, tmp).await;
+    let _ = tokio::fs::remove_file(&project_spool).await;
+    transfer_result?;
+    logs(state, &job.new_id, "project files restored");
+
+    if job.include_volumes {
+        for payload in footer.payloads.iter().filter(|p| p.kind == "volume") {
+            let Some(scoped) = payload.name.strip_prefix("volumes/") else {
+                anyhow::bail!("invalid volume payload name '{}'", payload.name);
+            };
+            let dir_rel = payload.dir.as_deref().unwrap_or_default();
+            let source = extract_root.join(dir_rel);
+            let spool = tmp.join(format!("import-volume-{}.tar", uuid::Uuid::new_v4().simple()));
+            crate::copy_engine::tree::pack_tree_tar(&source, "volume", &spool)?;
+            let to = copy_engine::rescope_volume(scoped, &job.old_id, &job.new_id);
+            let tar = file_stream(&spool);
+            let res = job.target.transfer_in(state, &litebin_common::docker::TransferKind::Volume(to), tar).await;
+            let _ = tokio::fs::remove_file(&spool).await;
+            res?;
+            logs(state, &job.new_id, &format!("volume '{scoped}' restored"));
+        }
+    }
+
+    if let Some(images_root) = manifest_images_root(extract_root, &manifest) {
+        for image in manifest.images.iter().filter(|i| i.included) {
+            let Some(digest) = image.manifest_digest.as_deref() else {
+                anyhow::bail!("included image {} has no manifest digest", image.r#ref);
+            };
+            let spool = tmp.join(format!("import-image-{}.tar", uuid::Uuid::new_v4().simple()));
+            copy_engine::oci::write_image_bundle_tar(&images_root, digest, &spool)?;
+            let tar = file_stream(&spool);
+            let res = copy_engine::load_image_and_repoint(state, &job.target, &image.r#ref, tar, &job.new_id).await;
+            let _ = tokio::fs::remove_file(&spool).await;
+            res?;
+            logs(state, &job.new_id, "uploaded image restored");
+        }
+    }
+    Ok(())
+}
+
+fn manifest_images_root(extract_root: &std::path::Path, manifest: &manifest::ExportManifest) -> Option<PathBuf> {
+    let root = extract_root.join(crate::copy_engine::staging::IMAGES_DIR);
+    (manifest.images.iter().any(|i| i.included) && root.is_dir()).then_some(root)
+}
+
+fn filter_project_env(project_dir: &std::path::Path, include_env: bool) -> anyhow::Result<()> {
+    let Ok(entries) = std::fs::read_dir(project_dir) else { return Ok(()) };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".env.l8bin" || (!include_env && name.starts_with(".env")) {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn file_stream(path: &std::path::Path) -> ByteStream {
     use futures_util::StreamExt;
     let path = path.to_path_buf();
@@ -561,65 +640,16 @@ struct ImportJob {
     include_env: bool,
     include_volumes: bool,
     start_after: bool,
-    images: std::collections::HashMap<String, String>,
 }
 
 async fn run_import(state: &AppState, job: &ImportJob) -> anyhow::Result<()> {
     let logs = crate::routes::deploy::logs::push_deploy_log;
     let tmp = copy_engine::spool_dir(state);
-    logs(state, &job.new_id, &format!("importing from bundle (originally '{}')", job.old_id));
-
-    let state_cb = state.clone();
-    let target_cb = job.target.clone();
-    let old_id_cb = job.old_id.clone();
-    let new_id_cb = job.new_id.clone();
-    let include_env_cb = job.include_env;
-    let include_volumes_cb = job.include_volumes;
-    let images_cb = job.images.clone();
-    let tmp_cb = tmp.clone();
-
-    let on_entry = move |name: String, spool: PathBuf| {
-        let state = state_cb.clone();
-        let target = target_cb.clone();
-        let old_id = old_id_cb.clone();
-        let new_id = new_id_cb.clone();
-        let include_env = include_env_cb;
-        let include_volumes = include_volumes_cb;
-        let images = images_cb.clone();
-        let tmp = tmp_cb.clone();
-        async move {
-            let result: anyhow::Result<()> = async {
-                if name == bundle::PROJECT_ENTRY {
-                    let raw = file_stream(&spool);
-                    let tar = copy_engine::reroot::reroot(raw, &old_id, &new_id, include_env, &tmp).await?;
-                    copy_engine::import_project_dir(&state, &target, &new_id, tar, &tmp).await?;
-                    logs(&state, &new_id, "project files restored");
-                } else if let Some(scoped) = name.strip_prefix("volumes/").and_then(|n| n.strip_suffix(".tar")) {
-                    let kind = litebin_common::types::classify_volume(scoped);
-                    if include_volumes && kind == litebin_common::types::VolumeKind::DockerVolume {
-                        let to = copy_engine::rescope_volume(scoped, &old_id, &new_id);
-                        let tar = file_stream(&spool);
-                        target.transfer_in(&state, &litebin_common::docker::TransferKind::Volume(to), tar).await?;
-                        logs(&state, &new_id, &format!("volume '{scoped}' restored"));
-                    }
-                } else if name.starts_with("images/")
-                    && let Some(image) = images.get(&name)
-                {
-                    let tar = file_stream(&spool);
-                    copy_engine::load_image_and_repoint(&state, &target, image, tar, &new_id).await?;
-                    logs(&state, &new_id, "uploaded image restored");
-                } else {
-                    tracing::warn!(entry = %name, "import: skipping unknown bundle entry");
-                }
-                Ok(())
-            }
-            .await;
-            let _ = tokio::fs::remove_file(&spool).await;
-            result
-        }
-    };
-
-    bundle::iterate_entries(&job.bundle_path, &tmp, on_entry).await?;
+    let extract_root = tmp.join(format!("import-{}", uuid::Uuid::new_v4().simple()));
+    logs(state, &job.new_id, &format!("importing from flat archive (originally '{}')", job.old_id));
+    let result = restore_import_tree(state, job, &extract_root, &tmp).await;
+    let _ = tokio::fs::remove_dir_all(&extract_root).await;
+    result?;
 
     let missing_caps = crate::capabilities::missing_for_start(&state.db, &job.new_id).await.unwrap_or_default();
     if !missing_caps.is_empty() {

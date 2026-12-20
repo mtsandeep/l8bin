@@ -9,6 +9,9 @@ VPS_SETUP_URL="${VPS_SETUP_URL:-https://gist.github.com/mtsandeep/fbcfe30351d78b
 # Digest-pinned third-party images (multi-arch lists). Bump tag AND digest together.
 DEBIAN_IMAGE="${DEBIAN_IMAGE:-debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2}"
 CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d}"
+IMAGE_REPO="${L8B_IMAGE_REPO:-mtsandeep/l8bin}"
+IMAGE_MIN_RELEASE="${L8B_IMAGE_MIN_RELEASE:-v0.5.0}"
+IMAGE_TAG="${L8B_IMAGE_TAG:-latest}"
 
 # -- Colors ------------------------------------------------------------------
 RED='\033[0;31m'
@@ -104,6 +107,11 @@ is_linux()   { [ "$(detect_platform)" = "linux" ]; }
 # -- Helpers -----------------------------------------------------------------
 require_cmd() {
   command -v "$1" &>/dev/null || die "'$1' is required but not installed"
+}
+
+image_ref() {
+  local component="$1" tag="${2:-$IMAGE_TAG}"
+  printf '%s:%s-%s\n' "$IMAGE_REPO" "$tag" "$component"
 }
 
 # Install Docker via the official get.docker.com script (repo + compose plugin).
@@ -327,6 +335,23 @@ verify_release_exists() {
     || ! grep -q '"tag_name"' <<<"$response"; then
     die "Release ${tag} not found. Check available releases at ${CHANGELOG_URL}"
   fi
+}
+
+# Master/agent/dashboard installs use prebuilt Docker Hub images, published from
+# v0.5.0 onward. Older releases need their own (legacy) installer.
+release_supports_images() {
+  local tag="$1"
+  [ -n "${L8B_RELEASE_DIR:-}" ] && return 0
+  [ "$(version_cmp "${tag%%-*}" "$IMAGE_MIN_RELEASE")" != "2" ]
+}
+
+require_image_release() {
+  local tag="$1" mode="${2:-master}"
+  [ -n "${L8B_RELEASE_DIR:-}" ] && return 0
+  release_supports_images "$tag" && return 0
+  die "${tag} predates prebuilt Docker images (need ${IMAGE_MIN_RELEASE} or newer).
+  Use that release's own installer instead:
+    curl -fsSL ${L8B_IN}/${tag} | L8B_VERSION=${tag} bash -s ${mode}"
 }
 
 # Download a release asset, verify its SHA-256, then replace the destination.
@@ -609,10 +634,10 @@ run_agent_container() {
     --env-file "${install_dir}/agent/.env" \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "${certs_dir}":/certs:ro \
-    -v litebin-agent-data:/etc/litebin/data \
+    -v litebin-agent-data:/data \
     -v "${install_dir}/projects:/app/projects" \
     -p "${agent_port}:8443" \
-    litebin-agent
+    "$(image_ref agent)"
 }
 
 run_agent_caddy() {
@@ -700,44 +725,21 @@ compose_up() {
   local install_dir="$1"
   shift
   local out
-  if ! out=$(cd "$install_dir" && docker compose up -d --build "$@" 2>&1); then
+  if ! out=$(cd "$install_dir" && docker compose pull 2>&1); then
     echo "$out" | tail -20 >&2
     if echo "$out" | grep -qi "permission denied.*docker.sock"; then
-      die "No Docker socket access for user '$(id -un)'. Fix: sudo usermod -aG docker $(id -un), re-login (or: newgrp docker), then: cd ${install_dir} && docker compose up -d --build"
+      die "No Docker socket access for user '$(id -un)'. Fix: sudo usermod -aG docker $(id -un), re-login (or: newgrp docker), then: cd ${install_dir} && docker compose pull"
     fi
-    die "docker compose up failed (output above). Check 'df -h' — a full disk fails the build. Then re-run: cd ${install_dir} && docker compose up -d --build"
+    die "docker compose pull failed (output above). Check network access to ${IMAGE_REPO} and 'df -h'. Then re-run: cd ${install_dir} && docker compose pull && docker compose up -d"
+  fi
+  if ! out=$(cd "$install_dir" && docker compose up -d "$@" 2>&1); then
+    echo "$out" | tail -20 >&2
+    if echo "$out" | grep -qi "permission denied.*docker.sock"; then
+      die "No Docker socket access for user '$(id -un)'. Fix: sudo usermod -aG docker $(id -un), re-login (or: newgrp docker), then: cd ${install_dir} && docker compose up -d"
+    fi
+    die "docker compose up failed (output above). Check 'df -h' — a full disk fails the start. Then re-run: cd ${install_dir} && docker compose pull && docker compose up -d"
   fi
   echo "$out" | grep -E 'Container|Started|Stopped|Recreated|Creating|Removing|Warning|Error' || true
-}
-
-# (Re)generate the orchestrator Dockerfile.
-write_orchestrator_dockerfile() {
-  local install_dir="$1"
-  cat > "${install_dir}/orchestrator/Dockerfile" <<ORCH_DOCKERFILE
-FROM ${DEBIAN_IMAGE}
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
-ENV _RJEM_MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2
-COPY litebin-orchestrator /app/litebin-orchestrator
-RUN chmod +x /app/litebin-orchestrator
-WORKDIR /app
-RUN mkdir -p /app/data
-CMD ["/app/litebin-orchestrator"]
-ORCH_DOCKERFILE
-}
-
-write_agent_dockerfile() {
-  local install_dir="$1"
-  cat > "${install_dir}/agent/Dockerfile" <<AGENT_DOCKERFILE
-FROM ${DEBIAN_IMAGE}
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
-ENV _RJEM_MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2
-COPY litebin-agent /usr/local/bin/litebin-agent
-RUN chmod +x /usr/local/bin/litebin-agent
-WORKDIR /etc/litebin
-RUN mkdir -p /etc/litebin/data
-EXPOSE 8443
-CMD ["/usr/local/bin/litebin-agent"]
-AGENT_DOCKERFILE
 }
 
 # Parse a Docker UTC ISO-8601 timestamp to epoch (BusyBox `date -D`, GNU `date -d` fallback).
@@ -762,28 +764,6 @@ container_running_since() {
   local name="$1" epoch="$2"
   [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = "true" ] || return 1
   container_created_since "$name" "$epoch"
-}
-
-# True when the installed binary is newer than the running container (update downloaded, not applied).
-update_pending() {
-  local bin="$1" name="$2" bin_ts created
-  bin_ts=$(stat -c %Y "$bin" 2>/dev/null) || return 1
-  created=$(docker inspect -f '{{.Created}}' "$name" 2>/dev/null) || return 1
-  [ -n "$created" ] || return 1
-  [ "$bin_ts" -gt "$(iso_to_epoch "$created")" ]
-}
-
-# Restart and confirm the installed version is actually running.
-apply_pending_update() {
-  local install_dir="$1" name="$2" restart_epoch
-  restart_epoch=$(date +%s)
-  compose_up "$install_dir" --force-recreate
-  sleep 3
-  if container_running_since "$name" "$restart_epoch"; then
-    info "Applied — ${name} is now running the installed version."
-  else
-    die "Restart failed — update still not applied. Check: docker compose logs ${name}"
-  fi
 }
 
 generate_compose() {
@@ -818,7 +798,7 @@ generate_compose() {
   cat > "$dest" <<COMPOSE_EOF
 services:
   orchestrator:
-    build: ./orchestrator
+    image: ${IMAGE_REPO}:${IMAGE_TAG}-orchestrator
     container_name: litebin-orchestrator
     restart: unless-stopped
     logging:
@@ -836,7 +816,7 @@ ${orch_volumes}
       - litebin-network
 
   dashboard:
-    build: ./dashboard
+    image: ${IMAGE_REPO}:${IMAGE_TAG}-dashboard
     container_name: litebin-dashboard
     restart: unless-stopped
     logging:
@@ -902,37 +882,6 @@ services:
     cpu_shares: 26214
     mem_reservation: 30m
 COMPOSE_OVERRIDE_EOF
-}
-
-# Install dashboard release package (dist/ + nginx.conf + Dockerfile) into install_dir/dashboard.
-install_dashboard_package() {
-  local install_dir="$1"
-  local release_url="${2:-}"
-  mkdir -p "${install_dir}/dashboard"
-
-  if [ -n "${L8B_RELEASE_DIR:-}" ] && [ -d "${L8B_RELEASE_DIR}/l8b-dashboard-dist" ]; then
-    info "Using local dashboard..."
-    rm -rf "${install_dir}/dashboard/dist"
-    cp -a "${L8B_RELEASE_DIR}/l8b-dashboard-dist/." "${install_dir}/dashboard/"
-  else
-    [ -n "$release_url" ] || die "Dashboard release tag is required"
-    local tmp_tar="/tmp/l8b-dashboard.tar.gz"
-    download_and_verify \
-      "https://github.com/${REPO}/releases/download/${release_url}/l8b-dashboard.tar.gz" \
-      "$tmp_tar" \
-      "dashboard"
-    # Past root-run updates leave root-owned files here — heal ownership, then clear dist/.
-    if ! rm -rf "${install_dir}/dashboard/dist" 2>/dev/null; then
-      warn "dashboard/dist is owned by another user (a past update ran as root) — restoring ownership..."
-      if ! docker run --rm -v "${install_dir}:/l8b" --entrypoint chown docker:cli -R "$(id -u):$(id -g)" /l8b; then
-        die "Cannot fix ownership of ${install_dir}. Run: sudo chown -R $(id -un):$(id -gn) ${install_dir} — then re-run the update."
-      fi
-      rm -rf "${install_dir}/dashboard/dist"
-    fi
-    rm -f "${install_dir}/dashboard/nginx.conf" "${install_dir}/dashboard/Dockerfile"
-    tar -xzf "$tmp_tar" -C "${install_dir}/dashboard/"
-    rm -f "$tmp_tar"
-  fi
 }
 
 # -- CLI Install -------------------------------------------------------------
@@ -1159,6 +1108,8 @@ install_master() {
   release_url=$(get_latest_release)
   [ -z "$release_url" ] || [ "$release_url" = "null" ] && die "Failed to detect latest release"
 
+  require_image_release "$release_url" master
+
   # Create directories
   mkdir -p "${install_dir}/orchestrator"
   mkdir -p "${install_dir}/dashboard"
@@ -1166,18 +1117,8 @@ install_master() {
   mkdir -p "${install_dir}/exports" "${install_dir}/imports"
   mkdir -p "$certs_dir"
 
-  # Download orchestrator binary (always Linux — runs inside Docker container)
-  download_and_verify \
-    "https://github.com/${REPO}/releases/download/${release_url}/litebin-orchestrator-${arch}-linux" \
-    "${install_dir}/orchestrator/litebin-orchestrator" \
-    "orchestrator (${arch})"
-  chmod +x "${install_dir}/orchestrator/litebin-orchestrator"
-
-  # Download dashboard
-  install_dashboard_package "$install_dir" "$release_url"
-
-  # Generate orchestrator Dockerfile
-  write_orchestrator_dockerfile "${install_dir}"
+  IMAGE_TAG="$release_url"
+  info "Using images $(image_ref orchestrator) and $(image_ref dashboard)"
 
   # -- Interactive prompts ------------------------------------------------
   echo ""
@@ -1689,8 +1630,7 @@ install_agent() {
 
       info "Restarting agent with new certificates..."
       remove_container litebin-agent
-
-      (cd "$install_dir/agent" && docker build -t litebin-agent . >/dev/null 2>&1)
+      IMAGE_TAG=$(cat "${install_dir}/.version" 2>/dev/null || echo latest)
       run_agent_container "$install_dir" "$certs_dir" "$agent_port" >/dev/null
     else
       warn "No running agent container found. Run 'install.sh agent' to start one."
@@ -1741,6 +1681,8 @@ install_agent() {
   release_url=$(get_latest_release)
   [ -z "$release_url" ] || [ "$release_url" = "null" ] && die "Failed to detect latest release"
 
+  require_image_release "$release_url" agent
+
   # Create directories
   mkdir -p "${install_dir}/agent"
   mkdir -p "$certs_dir"
@@ -1756,15 +1698,7 @@ install_agent() {
 }
 AGENT_CADDYFILE
 
-  # Download agent binary
-  download_and_verify \
-    "https://github.com/${REPO}/releases/download/${release_url}/litebin-agent-${arch}-linux" \
-    "${install_dir}/agent/litebin-agent" \
-    "agent (${arch})"
-  chmod +x "${install_dir}/agent/litebin-agent"
-
-  # Generate agent Dockerfile
-  write_agent_dockerfile "${install_dir}"
+  IMAGE_TAG="$release_url"
 
   # -- Interactive prompts -----------------------------------------------
   echo ""
@@ -1816,9 +1750,9 @@ AGENT_CADDY_CONTAINER_NAME=litebin-agent-caddy
 EOF
   chmod 600 "${install_dir}/agent/.env" 2>/dev/null || true
 
-  # -- Build and start --------------------------------------------------
-  info "Building agent image..."
-  (cd "${install_dir}/agent" && docker build -t litebin-agent .)
+  # -- Pull and start ---------------------------------------------------
+  info "Pulling agent image..."
+  docker pull "$(image_ref agent "$release_url")"
 
   # Stop existing containers if present (agent caddy is replaced by run_agent_caddy below)
   remove_container litebin-agent
@@ -1950,25 +1884,13 @@ update_master() {
   local latest_release
   latest_release=$(get_latest_release)
 
-  # A previously declined restart leaves newer bits on disk than the container runs
-  local pending_restart=""
-  update_pending "${install_dir}/orchestrator/litebin-orchestrator" litebin-orchestrator && pending_restart=" (pending restart)"
-
-  show_update_header "LiteBin Update" "$current_version" "$latest_release" "$pending_restart"
-
-  if [ -n "$pending_restart" ]; then
-    warn "A downloaded update is not running yet."
-    if prompt_yes "Restart now to apply it?"; then
-      apply_pending_update "$install_dir" litebin-orchestrator
-    else
-      info "Apply later with: cd ${install_dir} && docker compose up -d --build"
-    fi
-    exit 0
-  fi
+  show_update_header "LiteBin Update" "$current_version" "$latest_release" ""
 
   local target_release
   select_target_release "$current_version" "$latest_release" ""
   target_release="$TARGET_RELEASE"
+  require_image_release "$target_release" master
+  IMAGE_TAG="$target_release"
 
   # Early check: compose changes, reviewable before anything downloads.
   local tmp_compose
@@ -2010,25 +1932,10 @@ update_master() {
     warn "Could not backup database (orchestrator not running or no data yet)"
   fi
 
-  # Download new orchestrator binary
-  download_and_verify \
-    "https://github.com/${REPO}/releases/download/${target_release}/litebin-orchestrator-${arch}-linux" \
-    "${install_dir}/orchestrator/litebin-orchestrator" \
-    "orchestrator ${target_release} (${arch})"
-  chmod +x "${install_dir}/orchestrator/litebin-orchestrator"
-
-  write_orchestrator_dockerfile "${install_dir}"
-
-  # Download new dashboard
-  install_dashboard_package "$install_dir" "$target_release"
-
   # Confirm restart
   echo ""
   if ! prompt_yes "Restart LiteBin now?"; then
-    # Staged, not applied.
-    echo "$target_release" > "${install_dir}/.version"
-    info "Update staged — the running version is unchanged until you restart:"
-    echo -e "  ${DIM}cd ${install_dir} && docker compose up -d --build${NC}"
+    info "Cancelled — no changes applied."
     exit 0
   fi
 
@@ -2050,7 +1957,7 @@ update_master() {
     echo ""
     echo -e "  Manage:  ${DIM}cd ${install_dir} && docker compose logs -f --tail 100 orchestrator${NC}"
   else
-    die "Orchestrator was not recreated — the update did not apply. Re-run: cd ${install_dir} && docker compose up -d --build (logs: docker compose logs orchestrator)"
+    die "Orchestrator was not recreated — the update did not apply. Re-run: cd ${install_dir} && docker compose pull && docker compose up -d (logs: docker compose logs orchestrator)"
   fi
 }
 
@@ -2107,13 +2014,11 @@ apply_agent_update() {
   local agent_port
   agent_port=$(agent_published_port)
 
-  info "Rebuilding agent image..."
-  local build_out
-  if ! build_out=$(cd "${install_dir}/agent" && docker build -t litebin-agent . 2>&1); then
-    echo "$build_out" | tail -20 >&2
-    die "agent image build failed (output above). Check 'df -h' — a full disk fails the build."
+  IMAGE_TAG="$target_release"
+  info "Pulling agent image..."
+  if ! docker pull "$(image_ref agent "$target_release")"; then
+    die "agent image pull failed for $(image_ref agent "$target_release")"
   fi
-  echo "$build_out" | grep -E 'Successfully|Warning|Error|naming to' || true
 
   local certs_dir
   certs_dir=$(find_certs_dir "$install_dir")
@@ -2166,44 +2071,18 @@ update_agent() {
   local latest_release
   latest_release=$(get_latest_release)
 
-  local pending_restart=""
-  update_pending "${install_dir}/agent/litebin-agent" litebin-agent && pending_restart=" (pending restart)"
-
-  show_update_header "LiteBin Agent Update" "$current_version" "$latest_release" "$pending_restart"
-
-  # A staged update must apply even when the installed version matches latest.
-  if [ -n "$pending_restart" ]; then
-    warn "A downloaded update is not running yet."
-    if prompt_yes "Restart agent now?"; then
-      apply_agent_update "$install_dir" "$current_version"
-    else
-      info "Apply it by re-running this update when ready:"
-      echo -e "  ${DIM}curl -fsSL ${L8B_IN} | bash -s update${NC}"
-    fi
-    exit 0
-  fi
+  show_update_header "LiteBin Agent Update" "$current_version" "$latest_release" ""
 
   local target_release
   select_target_release "$current_version" "$latest_release" "agent"
   target_release="$TARGET_RELEASE"
-
-  # Download new agent binary
-  download_and_verify \
-    "https://github.com/${REPO}/releases/download/${target_release}/litebin-agent-${arch}-linux" \
-    "${install_dir}/agent/litebin-agent" \
-    "agent ${target_release} (${arch})"
-  chmod +x "${install_dir}/agent/litebin-agent"
-
-  write_agent_dockerfile "${install_dir}"
+  require_image_release "$target_release" agent
+  IMAGE_TAG="$target_release"
 
   # Confirm restart
   echo ""
   if ! prompt_yes "Restart agent now?"; then
-    # Staged, not applied.
-    echo "$target_release" > "${install_dir}/.version"
-    info "Update staged — the running version is unchanged until you restart."
-    info "Apply it by re-running this update when ready:"
-    echo -e "  ${DIM}curl -fsSL ${L8B_IN} | bash -s update${NC}"
+    info "Cancelled — no changes applied."
     exit 0
   fi
 

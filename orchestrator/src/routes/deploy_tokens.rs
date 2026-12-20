@@ -21,6 +21,9 @@ pub struct CreateTokenRequest {
     pub expires_at: Option<i64>,
     /// Cumulative access level: read, deploy (default), manage, or admin.
     pub scope: Option<TokenScope>,
+    /// Orthogonal backup capability: limited to backup/export/import routes.
+    #[serde(default)]
+    pub backup: bool,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -98,7 +101,7 @@ pub async fn create_token(
     let label = normalize_label(payload.label);
 
     sqlx::query(
-        "INSERT INTO deploy_tokens (id, user_id, project_id, token_hash, name, label, created_at, expires_at, scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO deploy_tokens (id, user_id, project_id, token_hash, name, label, created_at, expires_at, scope, backup) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&token_id)
     .bind(&user_id)
@@ -109,6 +112,7 @@ pub async fn create_token(
     .bind(now)
     .bind(payload.expires_at)
     .bind(scope)
+    .bind(payload.backup)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -122,6 +126,7 @@ pub async fn create_token(
         label,
         project_id: payload.project_id,
         scope,
+        backup: payload.backup,
         last_used_at: None,
         expires_at: payload.expires_at,
         created_at: now,

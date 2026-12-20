@@ -50,7 +50,7 @@ export default function TokensPanel() {
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
   // Create token form state
-  const [tokenScope, setTokenScope] = useState<'global' | 'project'>('global');
+  const [tokenScope, setTokenScope] = useState<'global' | 'project' | 'backup'>('global');
   const [tokenLevel, setTokenLevel] = useState<TokenScopeId>('deploy');
   const [projectSource, setProjectSource] = useState<'existing' | 'new'>('existing');
   const [selectedProject, setSelectedProject] = useState('');
@@ -121,8 +121,9 @@ export default function TokensPanel() {
       const resp = await createDeployToken(
         projectId,
         newTokenName || undefined,
-        tokenLevel,
+        tokenScope === 'backup' ? 'read' : tokenLevel,
         newTokenLabel.trim() || undefined,
+        tokenScope === 'backup',
       );
       setCreatedToken(resp.token);
       setNewTokenName('');
@@ -237,17 +238,18 @@ export default function TokensPanel() {
                   key={level}
                   type="button"
                   onClick={() => setTokenLevel(level)}
-                  className={`px-1 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
-                    tokenLevel === level
+                  disabled={tokenScope === 'backup'}
+                  className={`px-1 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                    (tokenScope === 'backup' ? level === 'read' : tokenLevel === level)
                       ? 'bg-slate-600 text-white border border-slate-500'
                       : 'bg-slate-900 text-slate-400 border border-slate-700/50 hover:text-slate-200'
-                  }`}
+                  } ${tokenScope === 'backup' ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
                 >
                   {level}
                 </button>
               ))}
             </div>
-            <p className="text-xs text-slate-500 mt-1">{scopeHint(tokenLevel)}</p>
+            <p className="text-xs text-slate-500 mt-1">{scopeHint(tokenScope === 'backup' ? 'read' : tokenLevel)}</p>
           </div>
 
           {/* Scope selector */}
@@ -276,7 +278,25 @@ export default function TokensPanel() {
               >
                 Project-scoped
               </button>
+              <button
+                type="button"
+                onClick={() => setTokenScope('backup')}
+                className={`flex-1 px-3 py-2 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                  tokenScope === 'backup'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-slate-900 text-slate-400 border border-slate-700/50 hover:text-slate-200'
+                }`}
+              >
+                Backup only
+              </button>
             </div>
+            <p className="text-xs text-slate-500 mt-1.5">
+              {tokenScope === 'backup'
+                ? 'Backup manager only — read access.'
+                : tokenScope === 'project'
+                  ? 'Bound to one project.'
+                  : 'Works across all projects.'}
+            </p>
           </div>
 
           {/* Project scope options */}
@@ -409,12 +429,21 @@ export default function TokensPanel() {
                     >
                       {token.project_id ? token.project_id : 'Global'}
                     </span>
-                    <span
-                      className={`shrink-0 px-1.5 py-0.5 rounded text-xs font-medium ${scopeBadgeClass(token.scope)}`}
-                      title={`Access level: ${token.scope}`}
-                    >
-                      {token.scope}
-                    </span>
+                    {token.backup ? (
+                      <span
+                        className="shrink-0 px-1.5 py-0.5 rounded text-xs font-medium bg-emerald-500/15 text-emerald-300"
+                        title="Backup only — limited to backup, export, and import routes"
+                      >
+                        backup
+                      </span>
+                    ) : (
+                      <span
+                        className={`shrink-0 px-1.5 py-0.5 rounded text-xs font-medium ${scopeBadgeClass(token.scope)}`}
+                        title={`Access level: ${token.scope}`}
+                      >
+                        {token.scope}
+                      </span>
+                    )}
                   </div>
                   {editingLabelId === token.id && (
                     <div className="flex items-center gap-1.5 mt-1.5">

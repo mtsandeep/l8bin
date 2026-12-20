@@ -325,7 +325,7 @@ async fn exports_folder_list_and_delete() {
 fn full_manifest_json(id: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "format": "litebin.export",
-        "version": 1,
+        "version": 4,
         "created_at": 1,
         "source": { "master_version": "t", "node_id": "local", "architecture": "x86_64" },
         "project": {
@@ -355,44 +355,39 @@ fn full_manifest_json(id: &str) -> Vec<u8> {
     .unwrap()
 }
 
-fn project_dir_tar(id: &str) -> Vec<u8> {
-    let mut builder = tar::Builder::new(Vec::new());
-    for (path, data) in [
-        (format!("{id}/compose.yaml"), "services: {}".as_bytes().to_vec()),
-        (format!("{id}/.env"), b"SECRET=1".to_vec()),
-    ] {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
-        header.set_mode(0o600);
-        header.set_cksum();
-        builder.append_data(&mut header, path.as_str(), data.as_slice()).unwrap();
-    }
-    builder.into_inner().unwrap()
-}
-
-/// Build a valid bundle in `dir` named `file`, with manifest for `id`.
+/// Build a valid flat v4 archive in `dir` named `file`, with manifest for `id`.
 async fn write_test_bundle(dir: &std::path::Path, file: &str, id: &str) {
-    let tmp = dir.join("staging");
-    std::fs::create_dir_all(&tmp).unwrap();
-    let project_spool = tmp.join("project.tar");
-    std::fs::write(&project_spool, project_dir_tar(id)).unwrap();
-    let volume_spool = tmp.join("volume.tar");
-    std::fs::write(&volume_spool, b"volume-contents").unwrap();
-
-    let image_spool = tmp.join("image.tar");
-    std::fs::write(&image_spool, b"docker-save-tar").unwrap();
-    let mut pending = vec![
-        ("project.tar".to_string(), project_spool),
-        (format!("volumes/litebin_{id}_data.tar"), volume_spool),
-        ("images/sha256-d7b91807d0bbc094e6393d2063eaf9eac28875565573fe1ec73b14a76f60c26f.tar".to_string(), image_spool),
-    ];
-    pending.reverse();
-    crate::copy_engine::bundle::write_bundle(&dir.join(file), full_manifest_json(id), move || {
-        let next = pending.pop();
-        async move { Ok(next) }
-    })
-    .await
-    .unwrap();
+    let stage = dir.join("stage");
+    std::fs::create_dir_all(stage.join("project")).unwrap();
+    std::fs::write(stage.join("project/compose.yaml"), b"services: {}").unwrap();
+    std::fs::write(stage.join("project/.env"), b"SECRET=1").unwrap();
+    std::fs::create_dir_all(stage.join(format!("volumes/litebin_{id}_data"))).unwrap();
+    std::fs::write(stage.join(format!("volumes/litebin_{id}_data/db.bin")), b"volume-contents").unwrap();
+    let (ph, ps) = crate::copy_engine::tree::tree_hash(&stage.join("project")).unwrap();
+    let (vh, vs) = crate::copy_engine::tree::tree_hash(&stage.join(format!("volumes/litebin_{id}_data"))).unwrap();
+    let footer = crate::copy_engine::manifest::ExportFooter {
+        format: "litebin.export".into(),
+        version: 4,
+        payloads: vec![
+            crate::copy_engine::manifest::ExportPayload {
+                name: "project".into(),
+                kind: "project".into(),
+                dir: Some("project".into()),
+                sha256: ph,
+                size_bytes: ps,
+            },
+            crate::copy_engine::manifest::ExportPayload {
+                name: format!("volumes/litebin_{id}_data"),
+                kind: "volume".into(),
+                dir: Some(format!("volumes/litebin_{id}_data")),
+                sha256: vh,
+                size_bytes: vs,
+            },
+        ],
+    };
+    crate::copy_engine::bundle::write_flat_bundle(&stage, full_manifest_json(id), footer, &dir.join(file))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

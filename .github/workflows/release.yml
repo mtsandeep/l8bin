@@ -280,6 +280,18 @@ jobs:
           fi
           head -5 release_body.md
 
+      - name: Collect Docker Compose example
+        if: github.event_name == 'push' || inputs.tag != ''
+        env:
+          TAG: ${{ steps.changelog.outputs.tag }}
+        run: |
+          mkdir -p artifacts/dockerhub
+          cp dockerhub/docker-compose.yml artifacts/dockerhub/docker-compose.yml
+          cp dockerhub/.env.example artifacts/dockerhub/env.example
+          cp dockerhub/Caddyfile artifacts/dockerhub/Caddyfile
+          grep -q "L8B_VERSION=${TAG}" artifacts/dockerhub/env.example
+          grep -q "L8B_VERSION:-${TAG}" artifacts/dockerhub/docker-compose.yml
+
       - name: Create GitHub Release
         if: github.event_name == 'push' || inputs.tag != ''
         uses: softprops/action-gh-release@v2
@@ -307,4 +319,95 @@ jobs:
             artifacts/docs/llms-full.txt
             install.sh
             install-windows.ps1
+            artifacts/dockerhub/docker-compose.yml
+            artifacts/dockerhub/env.example
+            artifacts/dockerhub/Caddyfile
           body_path: release_body.md
+
+  publish-images:
+    needs: [build-linux, build-dashboard]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ -n "$DISPATCH_TAG" ]; then
+            TAG="$DISPATCH_TAG"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download orchestrator binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-litebin-orchestrator-*
+          merge-multiple: true
+          path: image-orchestrator/bin
+
+      - name: Download agent binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-litebin-agent-*
+          merge-multiple: true
+          path: image-agent/bin
+
+      - name: Download dashboard package
+        uses: actions/download-artifact@v4
+        with:
+          name: dashboard
+          path: image-dashboard
+
+      - name: Extract dashboard
+        run: tar -xzf image-dashboard/l8b-dashboard.tar.gz -C image-dashboard
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Requires repo secret DOCKERHUB_TOKEN (Docker Hub access token with read/write/delete scope for mtsandeep/l8bin).
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: mtsandeep
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push orchestrator
+        uses: docker/build-push-action@v6
+        with:
+          context: image-orchestrator
+          file: ${{ github.workspace }}/orchestrator/Dockerfile.runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: mtsandeep/l8bin:${{ steps.tag.outputs.tag }}-orchestrator
+
+      - name: Build and push agent
+        uses: docker/build-push-action@v6
+        with:
+          context: image-agent
+          file: ${{ github.workspace }}/agent/Dockerfile.runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: mtsandeep/l8bin:${{ steps.tag.outputs.tag }}-agent
+
+      - name: Build and push dashboard
+        uses: docker/build-push-action@v6
+        with:
+          context: image-dashboard
+          file: ${{ github.workspace }}/dashboard/Dockerfile.runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: mtsandeep/l8bin:${{ steps.tag.outputs.tag }}-dashboard
+
+      - name: Update Docker Hub description
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: mtsandeep
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: mtsandeep/l8bin
+          short-description: "Self-hosted app deploy platform for one or more VPSes. Install: https://l8bin.com/quickstart"
+          readme-filepath: ./dockerhub/README.md

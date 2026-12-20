@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sync;
 
+mod backup;
 mod container;
 mod image;
 mod scan;
@@ -16,6 +17,7 @@ mod transfer;
 #[cfg(test)]
 mod tests;
 
+pub use backup::*;
 #[allow(unused_imports)]
 pub use container::*;
 #[allow(unused_imports)]

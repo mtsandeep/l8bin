@@ -123,9 +123,16 @@ pub async fn remove_volume(
 }
 
 /// GET /volumes/usage?name={volume|projects/…}
+#[derive(serde::Deserialize)]
+pub struct VolumeUsageQuery {
+    pub name: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
 pub async fn volume_usage(
     State(state): State<AgentState>,
-    Query(req): Query<litebin_common::agent_api::TransferRequest>,
+    Query(req): Query<VolumeUsageQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if req.name.starts_with('/') || req.name.split('/').any(|c| c == "..") {
         return Err(ApiError::bad_request("invalid path"));

@@ -86,13 +86,15 @@ pub async fn connect_node(State(state): State<AppState>, Path(id): Path<String>)
     // Update node status to online
     let now = chrono::Utc::now().timestamp();
     if let Err(e) = sqlx::query(
-        "UPDATE nodes SET status = 'online', fail_count = 0, total_memory = ?, total_cpu = ?, public_ip = ?, architecture = ?, version = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE nodes SET status = 'online', fail_count = 0, total_memory = ?, total_cpu = ?, public_ip = ?, architecture = ?, version = ?, protocol_version = ?, backup_capable = ?, last_seen_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(health.memory_total as i64)
     .bind(health.cpu_cores as f64)
     .bind(&health.public_ip)
     .bind(&health.architecture)
     .bind(&health.version)
+    .bind(health.protocol_version as i64)
+    .bind(health.backup_capable as i64)
     .bind(now)
     .bind(now)
     .bind(&id)

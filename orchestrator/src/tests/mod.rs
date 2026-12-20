@@ -12,8 +12,6 @@ mod env_tests;
 // The folder tests hold a std Mutex across awaits — deliberate: it serializes
 // env-var repointing between tests and nothing contends in async context.
 #[allow(clippy::await_holding_lock)]
-mod export_dir_tests;
-#[allow(clippy::await_holding_lock)]
 mod export_duplicate_tests;
 mod health_tests;
 mod image_cleanup_tests;
@@ -24,6 +22,7 @@ mod nodes_tests;
 mod openapi_auth_tests;
 mod orchestrator_path_tests;
 mod port_settings_tests;
+mod project_backup_tests;
 mod projects_tests;
 mod registries_tests;
 mod remote_project_dir_tests;

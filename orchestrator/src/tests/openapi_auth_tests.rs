@@ -10,9 +10,12 @@ fn group_auth(group: &str) -> RouteAuth {
     match group {
         "auth_public" | "api" => RouteAuth::Public,
         "auth_protected" | "token_routes" | "registry_routes" => RouteAuth::SessionOnly,
-        "read_routes" | "manage_routes" | "admin_routes" | "deploy_routes" | "github_admin_routes" => {
-            RouteAuth::SessionOrToken
-        }
+        "read_routes"
+        | "manage_routes"
+        | "admin_routes"
+        | "deploy_routes"
+        | "github_admin_routes"
+        | "backup_routes" => RouteAuth::SessionOrToken,
         other => panic!("classify the `{other}` route group here and in openapi.rs"),
     }
 }

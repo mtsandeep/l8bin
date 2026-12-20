@@ -51,6 +51,9 @@ $L8B_IN = "https://l8b.in"
 # Digest-pinned third-party images (multi-arch lists). Bump tag AND digest together.
 $DebianImage = if ($env:DEBIAN_IMAGE) { $env:DEBIAN_IMAGE } else { "debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2" }
 $CaddyImage  = if ($env:CADDY_IMAGE)  { $env:CADDY_IMAGE }  else { "caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d" }
+$ImageRepo   = if ($env:L8B_IMAGE_REPO) { $env:L8B_IMAGE_REPO } else { "mtsandeep/l8bin" }
+$ImageMinRelease = if ($env:L8B_IMAGE_MIN_RELEASE) { $env:L8B_IMAGE_MIN_RELEASE } else { "v0.5.0" }
+$script:ImageTag = "latest"
 
 # -- Detect if -Domain was explicitly passed (not default) ----------------------
 $DomainWasExplicit = $PSBoundParameters.ContainsKey("Domain")
@@ -67,6 +70,10 @@ function Write-Info($msg) {
 
 function Write-Err($msg) {
     Write-Host "Error: $msg" -ForegroundColor Red
+}
+
+function Get-ImageRef([string]$Component, [string]$Tag = $script:ImageTag) {
+    return "${ImageRepo}:${Tag}-${Component}"
 }
 
 # -- Helpers -----------------------------------------------------------------
@@ -117,6 +124,18 @@ function Confirm-ReleaseExists([string]$Tag) {
 }
 
 # Download + SHA-256 verify a release asset, then replace the destination.
+# Master installs use prebuilt Docker Hub images, published from v0.5.0 onward.
+function Assert-ImageRelease([string]$Tag, [string]$Mode = "master") {
+    if ($env:L8B_RELEASE_DIR -or (Test-Path (Join-Path $PSScriptRoot "release"))) { return }
+    $core = (($Tag -replace '^[vV]', '') -split '-')[0]
+    $base = ($ImageMinRelease -replace '^[vV]', '')
+    try {
+        if ([version]$core -ge [version]$base) { return }
+    } catch { }
+    Write-Err "$Tag predates prebuilt Docker images (need $ImageMinRelease or newer).`nUse that release's own installer instead:`n  curl -fsSL $L8B_IN/$Tag | L8B_VERSION=$Tag bash -s $Mode"
+    exit 1
+}
+
 function Save-RemoteVerified([string]$Url, [string]$Dest, [string]$Name) {
     $tmp = "$Dest.download"
 
@@ -200,9 +219,14 @@ function Show-FileDiff([string]$Path, [string]$NewContent) {
 function Invoke-ComposeUp([string]$Dir) {
     Push-Location $Dir
     try {
-        docker compose up -d --build
+        docker compose pull
         if ($LASTEXITCODE -ne 0) {
-            Write-Err "docker compose up failed. Then re-run: cd $Dir && docker compose up -d --build"
+            Write-Err "docker compose pull failed. Check access to $ImageRepo, then re-run: cd $Dir && docker compose pull"
+            exit 1
+        }
+        docker compose up -d
+        if ($LASTEXITCODE -ne 0) {
+            Write-Err "docker compose up failed. Then re-run: cd $Dir && docker compose pull && docker compose up -d"
             exit 1
         }
     } finally { Pop-Location }
@@ -290,26 +314,16 @@ function Write-NextStep([string]$Text) {
 }
 
 # -- Generated files -----------------------------------------------------------
-function Write-OrchestratorDockerfile([string]$OrchDir) {
-    Set-Content -Path (Join-Path $OrchDir "Dockerfile") -Value @"
-FROM $DebianImage
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
-ENV _RJEM_MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2
-COPY litebin-orchestrator /app/litebin-orchestrator
-RUN chmod +x /app/litebin-orchestrator
-WORKDIR /app
-RUN mkdir -p /app/data
-CMD ["/app/litebin-orchestrator"]
-"@
-}
 
 function New-ComposeContent([bool]$IsLocal) {
     $orchPorts = if ($IsLocal) { "    ports:`n      - `"5080:5080`"`n" } else { "" }
+    $orchImage = Get-ImageRef "orchestrator" $script:ImageTag
+    $dashImage = Get-ImageRef "dashboard" $script:ImageTag
 
     return @"
 services:
   orchestrator:
-    build: ./orchestrator
+    image: $orchImage
     container_name: litebin-orchestrator
     restart: unless-stopped
     logging:
@@ -331,7 +345,7 @@ $orchPorts    volumes:
       - litebin-network
 
   dashboard:
-    build: ./dashboard
+    image: $dashImage
     container_name: litebin-dashboard
     restart: unless-stopped
     logging:
@@ -514,58 +528,16 @@ function Install-Master {
     }
 
     Get-LatestRelease
+    Assert-ImageRelease $Tag "master"
 
     # -- Create directories ------------------------------------------------------
     foreach ($d in @($TargetDir, $OrchDir, $DashDir, $ProjectsDir, $ExportsDir, $ImportsDir)) {
         New-Item -ItemType Directory -Force -Path $d | Out-Null
     }
 
-    # -- Orchestrator binary -----------------------------------------------------
-    $orchFile = Join-Path $OrchDir "litebin-orchestrator"
-
-    if ($Tag -eq "local") {
-        $orchSrc = Join-Path $ReleaseBase "litebin-orchestrator-$Arch-linux"
-        if (Test-Path $orchSrc) {
-            Write-Step "Using local orchestrator ($Arch)"
-            Copy-Item $orchSrc $orchFile
-        } else {
-            Write-Step "No local Linux orchestrator found. Downloading latest ($Arch)"
-            Save-RemoteVerified -Url "https://github.com/$Repo/releases/latest/download/litebin-orchestrator-$Arch-linux" -Dest $orchFile -Name "orchestrator ($Arch)"
-        }
-    } else {
-        Save-VerifiedDownload -Url "$ReleaseBase/litebin-orchestrator-$Arch-linux" -Dest $orchFile -Name "orchestrator ($Arch)"
-    }
-    $orchMB = [math]::Round((Get-Item $orchFile).Length / 1MB, 1)
-    Write-Info "  litebin-orchestrator-$Arch-linux  (${orchMB} MB)"
-
-    # -- Dashboard --------------------------------------------------------------
-    New-Item -ItemType Directory -Force -Path $DashDir | Out-Null
-
-    if ($Tag -eq "local") {
-        $dashZipSrc = Join-Path $ReleaseBase "l8b-dashboard.zip"
-        if (Test-Path $dashZipSrc) {
-            Write-Step "Using local dashboard"
-            Expand-Archive -Path $dashZipSrc -DestinationPath $DashDir -Force
-        } else {
-            Write-Step "No local dashboard zip found. Downloading latest"
-            $dashZipTmp = Join-Path $TargetDir "l8b-dashboard.zip"
-            Save-RemoteVerified -Url "https://github.com/$Repo/releases/latest/download/l8b-dashboard.zip" -Dest $dashZipTmp -Name "dashboard"
-            Expand-Archive -Path $dashZipTmp -DestinationPath $DashDir -Force
-            Remove-Item $dashZipTmp -ErrorAction SilentlyContinue
-        }
-    } else {
-        $dashZip = Join-Path $TargetDir "l8b-dashboard.zip"
-        Save-VerifiedDownload -Url "$ReleaseBase/l8b-dashboard.zip" -Dest $dashZip -Name "dashboard"
-        Expand-Archive -Path $dashZip -DestinationPath $DashDir -Force
-        Remove-Item $dashZip -ErrorAction SilentlyContinue
-    }
-
-    $dashDist = Join-Path $DashDir "dist"
-    $dashKB = [math]::Round((Get-ChildItem $dashDist -Recurse | Measure-Object -Property Length -Sum).Sum / 1KB, 1)
-    Write-Info "  l8b-dashboard-dist  (${dashKB} KB)"
-
-    # -- Generate orchestrator Dockerfile ---------------------------------------
-    Write-OrchestratorDockerfile $OrchDir
+    # -- Container images -------------------------------------------------------
+    $script:ImageTag = $Tag
+    Write-Info "Using images $(Get-ImageRef orchestrator $Tag) and $(Get-ImageRef dashboard $Tag)"
 
     # -- Generate .env -----------------------------------------------------------
     $EnvFile = Join-Path $TargetDir ".env"
@@ -777,6 +749,8 @@ function Update-Master {
         }
     }
 
+    Assert-ImageRelease $TargetTag "master"
+
     Write-Host ""
     if ($CurrentVersion -eq $TargetTag) {
         $reply = Read-Host "  Reinstall $CurrentVersion? [y/N]"
@@ -785,6 +759,8 @@ function Update-Master {
         $reply = Read-Host "  Update from $CurrentVersion to $TargetTag? [Y/n]"
         if ($reply -match '^[Nn]') { Write-Info "Cancelled."; return }
     }
+
+    $script:ImageTag = $TargetTag
 
     # Export/import bundle folders (bind targets) exist regardless of whether
     # the compose diff below is applied.
@@ -854,28 +830,10 @@ function Update-Master {
         Write-Warning "Could not backup database (orchestrator not running or no data yet)"
     }
 
-    $OrchDir = Join-Path $TargetDir "orchestrator"
-    New-Item -ItemType Directory -Force -Path $OrchDir | Out-Null
-    Save-VerifiedDownload -Url "$ReleaseBase/litebin-orchestrator-$Arch-linux" -Dest (Join-Path $OrchDir "litebin-orchestrator") -Name "orchestrator $TargetTag ($Arch)"
-
-    Write-OrchestratorDockerfile $OrchDir
-
-    $DashDir = Join-Path $TargetDir "dashboard"
-    New-Item -ItemType Directory -Force -Path $DashDir | Out-Null
-    Remove-Item (Join-Path $DashDir "dist") -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $DashDir "nginx.conf") -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $DashDir "Dockerfile") -Force -ErrorAction SilentlyContinue
-    $dashZip = Join-Path $TargetDir "l8b-dashboard.zip"
-    Save-VerifiedDownload -Url "$ReleaseBase/l8b-dashboard.zip" -Dest $dashZip -Name "dashboard $TargetTag"
-    Expand-Archive -Path $dashZip -DestinationPath $DashDir -Force
-    Remove-Item $dashZip -ErrorAction SilentlyContinue
-
     Write-Host ""
     $reply = Read-Host "  Restart LiteBin now? [y/N]"
     if ($reply -notmatch '^[Yy]') {
-        Set-Content -Path $VersionFile -Value $TargetTag
-        Write-Info "Update staged - the running version is unchanged until you restart:"
-        Write-Host "    cd $TargetDir && docker compose up -d --build" -ForegroundColor DarkGray
+        Write-Info "Cancelled - no changes applied."
         return
     }
 
@@ -906,7 +864,7 @@ function Update-Master {
         Set-Content -Path $VersionFile -Value $TargetTag
         Write-Info "No changes to apply - orchestrator already running $TargetTag."
     } else {
-        Write-Err "Orchestrator was not recreated - the update did not apply. Re-run: cd $TargetDir && docker compose up -d --build (logs: docker compose logs orchestrator)"
+        Write-Err "Orchestrator was not recreated - the update did not apply. Re-run: cd $TargetDir && docker compose pull && docker compose up -d (logs: docker compose logs orchestrator)"
         exit 1
     }
 }

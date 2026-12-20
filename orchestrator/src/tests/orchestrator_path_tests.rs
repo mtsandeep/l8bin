@@ -286,6 +286,7 @@ async fn live_agent_state() -> anyhow::Result<litebin_agent::AgentState> {
         config: Arc::new(litebin_agent::Config {
             agent_port: 0,
             upload_port: 0,
+            backup_port: 0,
             cert_path: String::new(),
             key_path: String::new(),
             ca_cert_path: String::new(),

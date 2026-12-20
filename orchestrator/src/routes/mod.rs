@@ -19,6 +19,7 @@ pub mod manage;
 pub mod meta;
 pub mod nodes;
 pub mod openapi;
+pub mod project_backup;
 pub mod projects;
 pub mod registries;
 pub mod scan;

@@ -135,6 +135,12 @@ The GitHub Action (`release.yml`) builds on tag push (`v*`):
 | `litebin-orchestrator` | linux x86_64, linux aarch64 |
 | `litebin-agent` | linux x86_64, linux aarch64 |
 | Dashboard (tar.gz + zip) | Static assets |
+| Docker images (`mtsandeep/l8bin:<tag>-orchestrator`, `-agent`, `-dashboard`) | linux amd64, linux arm64 |
+| Manual Docker Compose bundle (`docker-compose.yml`, `env.example`, `Caddyfile`) | Version-stamped release assets |
+
+### Docker Hub repository
+
+The `publish-images` job pushes the runtime images to the public Docker Hub repository `mtsandeep/l8bin` using tags pinned to the release tag (`v<version>-orchestrator`, `v<version>-agent`, `v<version>-dashboard`). It also syncs the repository description from `dockerhub/README.md` with `peter-evans/dockerhub-description`. The same folder holds the manual Compose files (`docker-compose.yml`, `Caddyfile`, `.env.example`). `cargo-release` updates their version references from `cli/Cargo.toml` `pre-release-replacements` before committing the tag; the release job copies them to GitHub release assets (`docker-compose.yml`, `env.example`, `Caddyfile`) and verifies they match the release tag. The Docker Hub README downloads them from `releases/latest/download/`.
 
 ## Version in running services
 

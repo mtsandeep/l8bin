@@ -113,4 +113,4 @@ Zero containers and zero RAM for installs that never enable backup.
 
 ## Not Covered Here
 
-Project data (Docker volumes, uploaded images, compose files) is a separate plan: [project-backup.md](../planning/project-backup.md). Disaster recovery (dead-master restore from S3) builds on this: [disaster-recovery.md](../planning/disaster-recovery.md).
+Project data (Docker volumes, uploaded images, compose files) is not backed up by LiteBin itself yet; LiteBin provides backup enablement hooks for an external tool: [project-backup.md](../planning/project-backup.md), [agent-backup.md](../planning/agent-backup.md). Disaster recovery (dead-master restore from S3) builds on this: [disaster-recovery.md](../planning/disaster-recovery.md).

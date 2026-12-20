@@ -132,6 +132,7 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/health", get(routes::health::health))
         .route("/internal/register", post(routes::register::register))
         .route("/internal/mint-upload-token", post(routes::upload::mint_upload_token))
+        .route("/internal/mint-backup-token", post(routes::backup::mint_backup_token))
         .route("/internal/project-meta", post(routes::project_meta::update_project_meta))
         .route("/internal/dns-zone", post(routes::dns_zone::push_dns_zone))
         .route("/containers/run", post(routes::containers::run_container))
@@ -172,6 +173,18 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/update/restart", post(routes::update::restart_agent))
         .route("/update/status", get(routes::update::update_status))
         .fallback(routes::waker::wake)
+        .layer(CatchPanicLayer::custom(panic_response))
+        .layer(axum::middleware::from_fn(litebin_common::error::label_request))
+        .with_state(state)
+}
+
+/// Loopback/Docker-network-only router for backup jobs, reached by the agent
+/// Caddy on `:443` via the `/__l8b_backup/*` reverse-proxy route. Token-gated.
+pub fn build_backup_router(state: AgentState) -> Router {
+    Router::new()
+        .route("/__l8b_backup/jobs", post(routes::backup::start_backup_job))
+        .route("/__l8b_backup/jobs/{job_id}", get(routes::backup::backup_job_status))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(axum::middleware::from_fn(litebin_common::error::label_request))
         .with_state(state)

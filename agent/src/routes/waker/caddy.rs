@@ -7,6 +7,49 @@ use litebin_common::sync;
 
 /// Path matched by the direct-upload reverse-proxy route.
 const UPLOAD_PATH: &str = "/__l8b_upload/*";
+/// Path matched by the backup reverse-proxy route.
+const BACKUP_PATH: &str = "/__l8b_backup/*";
+/// Agent backup job server upstream (Docker network address).
+pub(crate) const AGENT_BACKUP_UPSTREAM: &str = "litebin-agent:8446";
+
+/// Path-based backup route to the agent's internal backup server.
+fn backup_route(backup_upstream: &str) -> serde_json::Value {
+    json!({
+        "match": [{ "path": [BACKUP_PATH] }],
+        "handle": [{
+            "handler": "reverse_proxy",
+            "upstreams": [{ "dial": backup_upstream }]
+        }]
+    })
+}
+
+fn has_backup_route(routes: &[serde_json::Value]) -> bool {
+    routes.iter().any(|r| {
+        r["match"]
+            .as_array()
+            .and_then(|m| m.first())
+            .and_then(|m| m["path"].as_array())
+            .and_then(|p| p.first())
+            .and_then(|v| v.as_str())
+            == Some(BACKUP_PATH)
+    })
+}
+
+pub fn ensure_backup_route(config: &mut serde_json::Value, backup_upstream: &str) {
+    let Some(routes) = config
+        .get_mut("apps")
+        .and_then(|a| a.get_mut("http"))
+        .and_then(|h| h.get_mut("servers"))
+        .and_then(|s| s.get_mut("srv0"))
+        .and_then(|s| s.get_mut("routes"))
+        .and_then(|r| r.as_array_mut())
+    else {
+        return;
+    };
+    if !has_backup_route(routes) {
+        routes.insert(0, backup_route(backup_upstream));
+    }
+}
 
 /// The path-based reverse-proxy route that sends `/__l8b_upload/*` to the agent's
 /// loopback upload server. Matched by path (not host) so it works for direct
@@ -65,6 +108,7 @@ pub fn ensure_upload_route(config: &mut serde_json::Value, upload_upstream: &str
 /// on-demand `ask` endpoint. Idempotent. Call from every push path (startup,
 /// rebuild, `/caddy/sync`) so the orchestrator can't clobber them.
 pub fn enrich_agent_config(config: &mut serde_json::Value, cert_pem: &str, key_pem: &str, upload_upstream: &str) {
+    ensure_backup_route(config, AGENT_BACKUP_UPSTREAM);
     ensure_upload_route(config, upload_upstream);
     ensure_agent_cert_loaded(config, cert_pem, key_pem);
     normalize_ask_endpoint(config);
@@ -172,6 +216,8 @@ pub async fn rebuild_local_caddy(state: &AgentState) -> anyhow::Result<()> {
             &upload_upstream,
         ),
     };
+    // Always ensure the backup route is present after merging persisted routes.
+    ensure_backup_route(&mut config, AGENT_BACKUP_UPSTREAM);
     // Always ensure the agent cert is loadable for SNI=`agent` (direct uploads),
     // even when the orchestrator-pushed base only has on-demand automation.
     ensure_agent_cert_loaded(&mut config, &state.config.cert_pem, &state.config.key_pem);
@@ -305,8 +351,11 @@ fn merge_routes_with_persisted(
 
     // Build routes array: upload + wait-poll routes first (path match, any host),
     // then specific host routes + catch-all 502
-    let mut routes: Vec<serde_json::Value> =
-        vec![upload_route(upload_upstream), litebin_common::routing::wake_wait_route(wake_server_upstream)];
+    let mut routes: Vec<serde_json::Value> = vec![
+        backup_route(AGENT_BACKUP_UPSTREAM),
+        upload_route(upload_upstream),
+        litebin_common::routing::wake_wait_route(wake_server_upstream),
+    ];
     routes.extend(route_map.into_values());
 
     // Catch-all returns 502 so master Caddy's handle_response triggers the waker
@@ -350,9 +399,12 @@ fn build_config_from_scratch(
     upload_upstream: &str,
 ) -> serde_json::Value {
     let wake_server_upstream = "litebin-agent:8444";
-    // Upload + wait-poll routes first (path match, any host).
-    let mut routes: Vec<serde_json::Value> =
-        vec![upload_route(upload_upstream), litebin_common::routing::wake_wait_route(wake_server_upstream)];
+    // Backup + upload + wait-poll routes first (path match, any host).
+    let mut routes: Vec<serde_json::Value> = vec![
+        backup_route(AGENT_BACKUP_UPSTREAM),
+        upload_route(upload_upstream),
+        litebin_common::routing::wake_wait_route(wake_server_upstream),
+    ];
 
     // Group containers by project_id to detect multi-service projects
     let mut by_project: std::collections::HashMap<String, Vec<&litebin_common::docker::RunningContainer>> =
@@ -448,7 +500,8 @@ pub fn build_base_caddy_config(cert_pem: &str, key_pem: &str, upload_upstream: &
     let logging = litebin_common::heartbeat::caddy_logging_config();
 
     let mut routes = vec![
-        // Upload route first (path match, any host).
+        // Backup + upload routes first (path match, any host).
+        backup_route(AGENT_BACKUP_UPSTREAM),
         upload_route(upload_upstream),
         json!({
             "handle": [{

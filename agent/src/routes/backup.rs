@@ -1,0 +1,243 @@
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::HeaderMap,
+};
+use dashmap::DashMap;
+use litebin_common::agent_api::{BACKUP_TOKEN_HEADER, MintBackupTokenRequest, MintBackupTokenResponse};
+use litebin_common::docker::RusticBackupSpec;
+use litebin_common::error::ApiError;
+use serde::{Deserialize, Serialize};
+
+use crate::AgentState;
+
+const JOB_TOKEN_HEADER: &str = "x-l8b-job-token";
+const JOB_RETENTION_SECONDS: i64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone)]
+pub struct BackupToken {
+    pub project_ids: HashSet<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupJobRequest {
+    pub project_id: String,
+    pub repository: String,
+    pub password: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub named_volumes: Vec<String>,
+    #[serde(default)]
+    pub initialize_repo: bool,
+    /// Include top-level project `.env*` files (default true).
+    #[serde(default = "default_true")]
+    pub include_env: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupJobStartResponse {
+    pub job_id: String,
+    pub status_token: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupJobStatus {
+    pub job_id: String,
+    pub status: String,
+    pub snapshot_id: Option<String>,
+    pub data_added_packed: Option<u64>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct BackupJobEntry {
+    job: BackupJobStatus,
+    status_token: String,
+    finished_at: Option<i64>,
+}
+
+static TOKENS: LazyLock<DashMap<String, BackupToken>> = LazyLock::new(DashMap::new);
+static JOBS: LazyLock<DashMap<String, BackupJobEntry>> = LazyLock::new(DashMap::new);
+
+fn prune_expired(now: i64) {
+    TOKENS.retain(|_, value| value.expires_at > now);
+    JOBS.retain(|_, entry| entry.finished_at.map(|finished| finished + JOB_RETENTION_SECONDS > now).unwrap_or(true));
+}
+
+fn safe_project_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !id.contains("..")
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn validate_job_request(req: &BackupJobRequest) -> Result<(), ApiError> {
+    if !safe_project_id(&req.project_id) {
+        return Err(ApiError::bad_request("invalid project_id"));
+    }
+    if req.repository.is_empty() || req.repository.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ApiError::bad_request("repository must be a non-empty URL without whitespace"));
+    }
+    if !(req.repository.starts_with("rest:") || req.repository.starts_with("sftp:")) {
+        return Err(ApiError::bad_request("repository must use the rest: or sftp: backend"));
+    }
+    if req.password.is_empty() {
+        return Err(ApiError::bad_request("password is required"));
+    }
+    for volume in &req.named_volumes {
+        if volume.is_empty()
+            || volume.len() > 255
+            || volume == "."
+            || volume == ".."
+            || !volume.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return Err(ApiError::bad_request("invalid named volume"));
+        }
+    }
+    Ok(())
+}
+
+fn read_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("backup token required"))
+}
+
+/// POST /internal/mint-backup-token — mTLS-only mint of a short-lived backup token.
+pub async fn mint_backup_token(
+    Json(req): Json<MintBackupTokenRequest>,
+) -> Result<Json<MintBackupTokenResponse>, ApiError> {
+    let now = chrono::Utc::now().timestamp();
+    prune_expired(now);
+    let mut projects = HashSet::new();
+    for id in req.project_ids {
+        let id = id.trim();
+        if !id.is_empty() {
+            if !safe_project_id(id) {
+                return Err(ApiError::bad_request("invalid project_id in token request"));
+            }
+            projects.insert(id.to_string());
+        }
+    }
+    if projects.is_empty() {
+        return Err(ApiError::bad_request("project_ids must contain at least one project"));
+    }
+    let ttl = req.ttl_seconds.clamp(60, 3600) as i64;
+    let token = hex::encode(rand::random::<[u8; 32]>());
+    let expires_at = now + ttl;
+    TOKENS.insert(token.clone(), BackupToken { project_ids: projects, expires_at });
+    Ok(Json(MintBackupTokenResponse { token, expires_at }))
+}
+
+/// Validate a backup token and its project scope.
+pub fn check_backup_token(token: &str, project_id: &str) -> Result<(), ApiError> {
+    let now = chrono::Utc::now().timestamp();
+    prune_expired(now);
+    let entry = TOKENS.get(token).ok_or_else(|| ApiError::unauthorized("invalid or expired backup token"))?;
+    if !entry.project_ids.contains(project_id) {
+        return Err(ApiError::forbidden("backup token is not valid for this project"));
+    }
+    Ok(())
+}
+
+/// POST /__l8b_backup/jobs — start an async Rustic backup for a scoped project.
+pub async fn start_backup_job(
+    State(state): State<AgentState>,
+    headers: HeaderMap,
+    Json(req): Json<BackupJobRequest>,
+) -> Result<Json<BackupJobStartResponse>, ApiError> {
+    let token = read_header(&headers, BACKUP_TOKEN_HEADER)?;
+    check_backup_token(token, req.project_id.trim())?;
+    validate_job_request(&req)?;
+    let now = chrono::Utc::now().timestamp();
+    prune_expired(now);
+
+    let job_id = hex::encode(rand::random::<[u8; 16]>());
+    let status_token = hex::encode(rand::random::<[u8; 32]>());
+    JOBS.insert(
+        job_id.clone(),
+        BackupJobEntry {
+            job: BackupJobStatus {
+                job_id: job_id.clone(),
+                status: "running".to_string(),
+                snapshot_id: None,
+                data_added_packed: None,
+                error: None,
+                created_at: now,
+                updated_at: now,
+            },
+            status_token: status_token.clone(),
+            finished_at: None,
+        },
+    );
+
+    let mut tags = vec![format!("litebin:project={}", req.project_id), "litebin:node=agent".to_string()];
+    for tag in req.tags {
+        let tag = tag.trim();
+        if !tag.is_empty() && tag.len() <= 200 && tag.chars().all(|c| c.is_ascii_alphanumeric() || ":._-/".contains(c))
+        {
+            tags.push(tag.to_string());
+        }
+    }
+    let spec = RusticBackupSpec {
+        project_id: req.project_id.clone(),
+        named_volumes: req.named_volumes.clone(),
+        repository: req.repository.trim().to_string(),
+        password: req.password.clone(),
+        tags,
+        initialize_repo: req.initialize_repo,
+        include_env: req.include_env,
+    };
+    let docker = state.docker.clone();
+    let job_id_task = job_id.clone();
+    tokio::spawn(async move {
+        let outcome = docker.rustic_backup_project(&spec).await;
+        let finished = chrono::Utc::now().timestamp();
+        if let Some(mut entry) = JOBS.get_mut(&job_id_task) {
+            entry.job.updated_at = finished;
+            entry.finished_at = Some(finished);
+            match outcome {
+                Ok(result) => {
+                    entry.job.status = "success".to_string();
+                    entry.job.snapshot_id = Some(result.snapshot_id);
+                    entry.job.data_added_packed = result.data_added_packed;
+                }
+                Err(error) => {
+                    entry.job.status = "failed".to_string();
+                    entry.job.error = Some(error.to_string());
+                }
+            }
+        }
+    });
+
+    Ok(Json(BackupJobStartResponse { job_id, status_token }))
+}
+
+/// GET /__l8b_backup/jobs/{job_id} — poll job state with the returned status token.
+pub async fn backup_job_status(
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<BackupJobStatus>, ApiError> {
+    let token = read_header(&headers, JOB_TOKEN_HEADER)?;
+    prune_expired(chrono::Utc::now().timestamp());
+    let entry = JOBS.get(&job_id).ok_or_else(|| ApiError::not_found("backup job not found"))?;
+    if entry.status_token != token {
+        return Err(ApiError::unauthorized("invalid backup job token"));
+    }
+    Ok(Json(entry.job.clone()))
+}

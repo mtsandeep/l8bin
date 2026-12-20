@@ -1,5 +1,5 @@
-//! Project export — build a stable export directory (manifest, project tree, volume
-//! trees, OCI image layout) and, when requested, a `.l8b.tar.gz` bundle packed from it.
+//! Project export — capture project files, volumes and uploaded images into a
+//! transient staging tree, then pack one flat `.l8b.tar.gz` archive from it.
 //! The source stops briefly for the file/volume snapshot and restarts before the
 //! (stop-free) image capture. Doubles as a full (cold) project backup.
 
@@ -10,11 +10,11 @@ use axum::{
     extract::{Path as AxumPath, State},
     http::StatusCode,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
-use crate::copy_engine::{self, NodeRef, export_dir, manifest, oci, tree};
+use crate::copy_engine::{self, NodeRef, bundle, manifest, oci, staging, tree};
 use crate::routes::exports::ExportJob;
 use crate::status::{self, ProjectUpdateFields};
 use litebin_common::docker::TransferKind;
@@ -22,28 +22,6 @@ use litebin_common::error::ApiError;
 use litebin_common::types::{Project, ProjectStatus};
 
 use super::stop_start::start_project;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum ExportLayout {
-    /// `.l8b.tar.gz` bundle only (default).
-    #[default]
-    Tar,
-    /// Stable export directory only.
-    Dir,
-    /// Export directory plus the bundle packed from it.
-    Both,
-}
-
-impl ExportLayout {
-    fn keeps_dir(self) -> bool {
-        matches!(self, Self::Dir | Self::Both)
-    }
-
-    fn packs_tar(self) -> bool {
-        matches!(self, Self::Tar | Self::Both)
-    }
-}
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct ExportRequest {
@@ -56,20 +34,26 @@ pub struct ExportRequest {
     /// Capture uploaded (sha256) images; off = the target node must already have them.
     #[serde(default = "default_true")]
     pub include_images: bool,
-    /// `tar` (default), `dir`, or `both`.
+    /// Optional age public key; when set, the archive is written encrypted as `.l8b.tar.gz.age`.
     #[serde(default)]
-    pub layout: ExportLayout,
+    pub age_recipient: Option<String>,
 }
 
 fn default_true() -> bool {
     true
 }
 
+fn valid_age_recipient(value: &str) -> bool {
+    value.len() <= 4096
+        && value.starts_with("age1")
+        && value.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
 #[utoipa::path(
     post,
     path = "/projects/{id}/export",
     request_body = ExportRequest,
-    description = "Export a project: stop briefly for a consistent snapshot, write a directory (manifest, project files, volume trees, OCI image layout) and/or a .l8b.tar.gz bundle packed from it, restart. The bundle imports on any LiteBin master (POST /imports).",
+    description = "Export a project to a flat .l8b.tar.gz archive: stop briefly for a consistent snapshot, capture project files and named volumes into a transient stage, capture uploaded images, restart, then stream the flat archive (manifest, project/, volumes/, images/, footer) and delete the stage. Import accepts this archive only (POST /imports).",
     params(("id" = String, Path, description = "Project ID")),
     responses(
         (status = 202, description = "Export started in background", body = serde_json::Value),
@@ -102,6 +86,12 @@ pub async fn export_project(
     }
 
     let was_running = matches!(project.status, ProjectStatus::Running | ProjectStatus::Degraded);
+    let age_recipient = payload.age_recipient.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Some(recipient) = age_recipient.as_deref()
+        && !valid_age_recipient(recipient)
+    {
+        return Err(ApiError::bad_request("age_recipient must be an age public key (age1...)"));
+    }
 
     let mut warnings = Vec::new();
     let anon_mounts = super::anonymous_mount_count(&state.db, &project.id).await;
@@ -132,7 +122,6 @@ pub async fn export_project(
             status: "running".into(),
             error: None,
             artifact: None,
-            directory: None,
             size_bytes: None,
             created_at: now,
             finished_at: None,
@@ -152,7 +141,7 @@ pub async fn export_project(
         include_env: payload.include_env,
         include_volumes: payload.include_volumes,
         include_images: payload.include_images,
-        layout: payload.layout,
+        age_recipient,
     };
     let pid = project.id.clone();
     let job_id_bg = job_id.clone();
@@ -188,18 +177,16 @@ pub async fn export_project(
             "job_id": job_id,
             "project_id": project.id,
             "status": "exporting",
-            "layout": opts.layout,
             "warnings": warnings,
         })),
     ))
 }
 
-#[derive(Clone, Copy)]
 struct ExportOptions {
     include_env: bool,
     include_volumes: bool,
     include_images: bool,
-    layout: ExportLayout,
+    age_recipient: Option<String>,
 }
 
 async fn run_export(
@@ -209,11 +196,9 @@ async fn run_export(
     opts: ExportOptions,
     job_id: &str,
 ) -> anyhow::Result<()> {
-    let stage = export_dir::stage_dir(&copy_engine::exports_dir(), project_id);
+    let stage = staging::stage_dir(&copy_engine::exports_dir(), project_id);
     let result = run_export_inner(state, project_id, was_running, opts, job_id, &stage).await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_dir_all(&stage).await;
-    }
+    let _ = tokio::fs::remove_dir_all(&stage).await;
     result
 }
 
@@ -261,7 +246,7 @@ async fn run_export_inner(
 
     // Project tree.
     logs(state, project_id, "capturing project files");
-    let project_dest = stage.join(export_dir::PROJECT_DIR);
+    let project_dest = stage.join(staging::PROJECT_DIR);
     tokio::fs::create_dir_all(&project_dest).await?;
     let raw = source.transfer_out(state, &TransferKind::ProjectDir(project_id.to_string())).await?;
     let spool = spool_stream(raw, &tmp, "project").await?;
@@ -276,9 +261,9 @@ async fn run_export_inner(
     let (project_hash, project_size) = unpack_res??;
 
     let mut payloads = vec![manifest::ExportPayload {
-        name: "project.tar".to_string(),
+        name: "project".to_string(),
         kind: "project".to_string(),
-        dir: Some(export_dir::PROJECT_DIR.to_string()),
+        dir: Some(staging::PROJECT_DIR.to_string()),
         sha256: project_hash,
         size_bytes: project_size,
     }];
@@ -286,7 +271,7 @@ async fn run_export_inner(
     // Volume trees.
     if opts.include_volumes {
         for volume in super::volume_list(&state.db, &project).await {
-            let dir_rel = format!("{}/{}", export_dir::VOLUMES_DIR, tree::slug(&volume));
+            let dir_rel = format!("{}/{}", staging::VOLUMES_DIR, tree::slug(&volume));
             let dest = stage.join(&dir_rel);
             tokio::fs::create_dir_all(&dest).await?;
             let raw = source.transfer_out(state, &TransferKind::Volume(volume.clone())).await?;
@@ -300,7 +285,7 @@ async fn run_export_inner(
             let _ = tokio::fs::remove_file(&spool).await;
             let (hash, size) = unpack_res??;
             payloads.push(manifest::ExportPayload {
-                name: format!("volumes/{volume}.tar"),
+                name: format!("volumes/{volume}"),
                 kind: "volume".to_string(),
                 dir: Some(dir_rel),
                 sha256: hash,
@@ -331,7 +316,7 @@ async fn run_export_inner(
             .collect();
         if !refs.is_empty() {
             logs(state, project_id, &format!("capturing {} uploaded image(s)", refs.len()));
-            let images_root = stage.join(export_dir::IMAGES_DIR);
+            let images_root = stage.join(staging::IMAGES_DIR);
             for image_ref in &refs {
                 let raw = source.transfer_out(state, &TransferKind::Image(image_ref.clone())).await?;
                 let spool = spool_stream(raw, &tmp, "image").await?;
@@ -349,46 +334,41 @@ async fn run_export_inner(
             img.manifest_digest = Some(cap.manifest_digest.clone());
         }
     }
-    m.payloads = payloads;
+    // Images tree as one integrity-checked payload (shared OCI layout).
+    let images_root = stage.join(staging::IMAGES_DIR);
+    if images_root.is_dir() && manifest_has_included_images(&m) {
+        let (sha256, size_bytes) = tree::tree_hash(&images_root)?;
+        payloads.push(manifest::ExportPayload {
+            name: "images".to_string(),
+            kind: "images".to_string(),
+            dir: Some(staging::IMAGES_DIR.to_string()),
+            sha256,
+            size_bytes,
+        });
+    }
+    m.payloads = Vec::new();
     let manifest_json = serde_json::to_vec(&m)?;
-
-    export_dir::write_manifest_files(stage, &manifest_json)?;
-    export_dir::write_last_ok(stage)?;
-
-    // Pack the bundle from the directory, then publish the directory itself.
-    let tar_out = if opts.layout.packs_tar() {
-        let out = exports.join(format!("{}-{}.l8b.tar.gz", project_id, chrono::Utc::now().format("%Y%m%d-%H%M%S")));
-        logs(state, project_id, "packing bundle from export directory");
-        export_dir::pack_bundle_from_dir(stage, &m, &manifest_json, &out, &tmp).await?;
-        Some(out)
-    } else {
-        None
+    let footer = manifest::ExportFooter {
+        format: manifest::MANIFEST_FORMAT.to_string(),
+        version: manifest::MANIFEST_VERSION,
+        payloads,
     };
-    let final_dir = exports.join(project_id);
-    if opts.layout.keeps_dir() {
-        if let Err(e) = export_dir::commit_dir(stage, &final_dir).await {
-            if let Some(out) = &tar_out {
-                let _ = tokio::fs::remove_file(out).await;
-            }
-            return Err(e);
-        }
+    let extension = if opts.age_recipient.is_some() { ".l8b.tar.gz.age" } else { ".l8b.tar.gz" };
+    let out = exports.join(format!("{}-{}{}", project_id, chrono::Utc::now().format("%Y%m%d-%H%M%S"), extension));
+    logs(state, project_id, "writing flat export archive");
+    if let Some(recipient) = opts.age_recipient.as_deref() {
+        bundle::write_flat_bundle_encrypted(stage, manifest_json, footer, &out, recipient).await?;
     } else {
-        let _ = tokio::fs::remove_dir_all(stage).await;
+        bundle::write_flat_bundle(stage, manifest_json, footer, &out).await?;
     }
 
-    // Publish the job result: pollers must see it completed once the project is settled.
-    let artifact = tar_out.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-    let directory = opts.layout.keeps_dir().then(|| project_id.to_string());
-    let size = match &tar_out {
-        Some(out) => std::fs::metadata(out).map(|meta| meta.len()).ok(),
-        None => Some(tree::dir_size(&final_dir)),
-    };
-    let summary = artifact.clone().or_else(|| directory.clone()).unwrap_or_default();
+    let artifact = Some(out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let size = std::fs::metadata(&out).map(|meta| meta.len()).ok();
+    let summary = artifact.clone().unwrap_or_default();
     logs(state, project_id, &format!("export complete: {summary}"));
     if let Some(mut job) = state.export_jobs.get_mut(job_id) {
         job.status = "completed".into();
         job.artifact = artifact;
-        job.directory = directory;
         job.size_bytes = size;
         job.finished_at = Some(chrono::Utc::now().timestamp());
     }
@@ -404,6 +384,10 @@ async fn run_export_inner(
     }
 
     Ok(())
+}
+
+fn manifest_has_included_images(manifest: &manifest::ExportManifest) -> bool {
+    manifest.images.iter().any(|img| img.included && img.manifest_digest.is_some())
 }
 
 /// Spool a transfer stream to a temp file (payload entries need sizes up front).

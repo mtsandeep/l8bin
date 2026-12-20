@@ -246,8 +246,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/projects/{id}/duplicate", post(routes::manage::handlers::duplicate_project))
         .route("/projects/{id}/export", post(routes::manage::handlers::export_project))
         .route("/exports", get(routes::exports::list_exports))
-        .route("/exports/dirs/{dir}", get(routes::exports::export_dir_listing))
-        .route("/exports/dirs/{dir}/file", get(routes::exports::export_dir_file))
         .route("/exports/{file}", get(routes::exports::download_export).delete(routes::exports::delete_export))
         .route("/exports/jobs/{id}", get(routes::exports::export_job_status))
         .route("/imports", get(routes::imports::list_import_archives))
@@ -309,9 +307,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/registries/{id}/test", post(routes::registries::test_registry))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_auth_or_401));
 
+    let project_backup_routes = Router::new()
+        .route("/project-backup/projects", get(routes::project_backup::list_backup_projects))
+        .route("/project-backup/nodes/{node_id}/agent-token", post(routes::project_backup::mint_agent_token))
+        .route("/project-backup/local/backup", post(routes::project_backup::local_backup))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::guard::require_backup));
     let api = Router::new()
         .merge(auth_public)
         .merge(auth_protected)
+        .merge(project_backup_routes)
         .merge(read_routes)
         .merge(manage_routes)
         .merge(admin_routes)

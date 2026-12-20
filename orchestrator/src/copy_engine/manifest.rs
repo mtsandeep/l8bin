@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use litebin_common::types::Project;
 
 pub const MANIFEST_FORMAT: &str = "litebin.export";
-/// v2: `project.custom_domain` + `routes` (path routes and alias subdomains).
-/// v3: `payloads` (per-payload tree hashes) + `images[].layers` / `manifest_digest`.
-/// Every added field defaults on parse, so older bundles keep importing.
-pub const MANIFEST_VERSION: i64 = 3;
+/// v4: flat archive — `manifest.json`, flat `project/`, `volumes/` and `images/`
+/// trees, and a `manifest.footer.json` with payload hashes.
+pub const MANIFEST_VERSION: i64 = 4;
+pub const FOOTER_ENTRY: &str = "manifest.footer.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ExportManifest {
@@ -92,14 +92,23 @@ pub struct ExportVolume {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ExportFooter {
+    pub format: String,
+    pub version: i64,
+    /// Per-tree integrity for `project`, `volumes/<slug>` and `images`.
+    pub payloads: Vec<ExportPayload>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ExportImage {
     pub r#ref: String,
-    /// Bundle entry path (`images/{slug}.tar`); None when images were skipped.
-    pub file: Option<String>,
+    /// Whether this uploaded image's payload is carried in the archive.
+    #[serde(default)]
+    pub included: bool,
     /// Ordered layer diffIDs (bottom → top) recorded when the image was captured.
     #[serde(default)]
     pub layers: Vec<String>,
-    /// OCI manifest blob digest inside the export's `images/` layout.
+    /// OCI manifest blob digest inside the archive's `images/` layout.
     #[serde(default)]
     pub manifest_digest: Option<String>,
 }
@@ -110,7 +119,7 @@ pub struct ExportPayload {
     pub name: String,
     /// `"project"` | `"volume"`.
     pub kind: String,
-    /// Directory tree inside the export directory when there is one.
+    /// Directory tree inside the archive staging root when there is one.
     #[serde(default)]
     pub dir: Option<String>,
     /// Canonical content hash of the directory tree.
@@ -163,7 +172,7 @@ pub async fn build_from_db(
     .await?;
 
     let volumes: Vec<(String, Option<String>, String)> = sqlx::query_as(
-        "SELECT volume_name, container_path, service_name FROM project_volumes WHERE project_id = ? AND volume_name IS NOT NULL",
+        "SELECT volume_name, container_path, service_name FROM project_volumes WHERE project_id = ? AND volume_name IS NOT NULL ORDER BY rowid",
     )
     .bind(&project.id)
     .fetch_all(db)
@@ -181,12 +190,7 @@ pub async fn build_from_db(
         .await
         .into_iter()
         .filter(|r| r.starts_with("sha256:"))
-        .map(|r| ExportImage {
-            file: include_images.then(|| image_entry_name(&r)),
-            r#ref: r,
-            layers: Vec::new(),
-            manifest_digest: None,
-        })
+        .map(|r| ExportImage { included: include_images, r#ref: r, layers: Vec::new(), manifest_digest: None })
         .collect();
 
     let routes: Vec<RouteRow> = sqlx::query_as(
@@ -262,14 +266,6 @@ pub async fn build_from_db(
     })
 }
 
-/// Bundle entry name for an uploaded image ref: `images/{slug}.tar` where the
-/// slug keeps only `[A-Za-z0-9._-]`.
-pub fn image_entry_name(image_ref: &str) -> String {
-    let slug: String =
-        image_ref.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' }).collect();
-    format!("images/{slug}.tar")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,7 +300,7 @@ mod tests {
             volumes: vec![],
             images: vec![ExportImage {
                 r#ref: "sha256:abcdef".into(),
-                file: None,
+                included: false,
                 layers: vec![],
                 manifest_digest: None,
             }],
@@ -315,7 +311,7 @@ mod tests {
         };
         let back: ExportManifest = serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap();
         assert_eq!(back.images[0].r#ref, "sha256:abcdef");
-        assert!(back.images[0].file.is_none());
+        assert!(!back.images[0].included);
         assert!(!back.flags.include_images);
     }
 
@@ -367,7 +363,7 @@ mod tests {
             }],
             images: vec![ExportImage {
                 r#ref: "sha256:abcdef".into(),
-                file: Some(image_entry_name("sha256:abcdef")),
+                included: true,
                 layers: vec!["sha256:aa".into(), "sha256:bb".into()],
                 manifest_digest: Some("sha256:cc".into()),
             }],
@@ -392,7 +388,7 @@ mod tests {
         let back: ExportManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.project.id, "my-app");
         assert_eq!(back.volumes[0].scoped_name, "litebin_my-app_pgdata");
-        assert_eq!(back.images[0].file.as_deref(), Some("images/sha256-abcdef.tar"));
+        assert!(back.images[0].included);
         assert_eq!(back.images[0].layers, vec!["sha256:aa", "sha256:bb"]);
         assert_eq!(back.images[0].manifest_digest.as_deref(), Some("sha256:cc"));
         assert_eq!(back.payloads[0].sha256, "sha256:tree");
@@ -416,17 +412,12 @@ mod tests {
                 "volumes": null, "deploy_type": "compose"
             },
             "services": [], "volumes": [],
-            "images": [{ "ref": "sha256:abc", "file": "images/sha256-abc.tar" }],
+            "images": [{ "ref": "sha256:abc", "included": false }],
             "flags": { "include_env": true, "include_volumes": true, "include_images": true }
         });
         let back: ExportManifest = serde_json::from_value(v2).unwrap();
         assert!(back.payloads.is_empty());
         assert!(back.images[0].layers.is_empty());
         assert!(back.images[0].manifest_digest.is_none());
-    }
-
-    #[test]
-    fn image_entry_names_stay_path_safe() {
-        assert_eq!(image_entry_name("sha256:abc+/x"), "images/sha256-abc--x.tar");
     }
 }

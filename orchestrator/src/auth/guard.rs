@@ -26,6 +26,15 @@ pub struct TokenContext {
     pub token_name: Option<String>,
 }
 
+/// Existing manage-guarded routes a backup-capability token may still call.
+fn backup_token_manage_path(path: &str) -> bool {
+    if path == "/imports" || path == "/imports/upload" {
+        return true;
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(segments.as_slice(), ["projects", _, "export"] | ["exports", "jobs", _] | ["exports", _])
+}
+
 /// Look up a Bearer token by hash. Validates expiry only; scope and project
 /// binding are the caller's decision.
 async fn load_bearer_token(state: &AppState, headers: &HeaderMap) -> Option<crate::db::models::DeployToken> {
@@ -101,7 +110,13 @@ async fn authorize(
         }
     };
 
-    if token.scope < required {
+    if token.backup {
+        let path = request.uri().path();
+        let allowed = required == TokenScope::Manage && backup_token_manage_path(path);
+        if !allowed {
+            return Err(ApiError::forbidden("backup token cannot access this endpoint"));
+        }
+    } else if token.scope < required {
         return Err(ApiError::forbidden(format!(
             "deploy token scope '{}' is insufficient; this endpoint requires '{}'",
             token.scope, required
@@ -110,7 +125,7 @@ async fn authorize(
 
     if let Some(bound) = &token.project_id {
         let path = request.uri().path();
-        if !path_allows_project_token(path, bound) {
+        if !path_allows_project_token(path, bound) && !(token.backup && backup_token_manage_path(path)) {
             return Err(ApiError::forbidden(format!(
                 "deploy token is scoped to project '{bound}' and cannot access this endpoint"
             )));
@@ -125,6 +140,33 @@ async fn authorize(
         token_name: token.name,
     });
     Ok(())
+}
+
+/// Guard for `/project-backup/*`: session, backup-capability token, or manage+ token.
+pub async fn require_backup(
+    auth_session: AuthSession<PasswordBackend>,
+    State(state): State<AppState>,
+    mut request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if auth_session.user().await.is_some() {
+        return next.run(request).await;
+    }
+    let token = match load_bearer_token(&state, request.headers()).await {
+        Some(t) => t,
+        None => return ApiError::unauthorized("Invalid or expired deploy token").into_response(),
+    };
+    if !token.backup && token.scope < TokenScope::Manage {
+        return ApiError::forbidden("backup capability is required for this endpoint").into_response();
+    }
+    request.extensions_mut().insert(TokenContext {
+        user_id: token.user_id,
+        scope: token.scope,
+        project_id: token.project_id,
+        token_id: token.id,
+        token_name: token.name,
+    });
+    next.run(request).await
 }
 
 macro_rules! scope_guard {

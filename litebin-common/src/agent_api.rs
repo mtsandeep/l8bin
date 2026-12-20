@@ -400,6 +400,22 @@ pub struct EnvWriteRequest {
     pub content: String,
 }
 
+/// POST /internal/mint-backup-token — mint a short-lived agent backup token.
+pub const MINT_BACKUP_TOKEN_PATH: &str = "/internal/mint-backup-token";
+pub const BACKUP_TOKEN_HEADER: &str = "x-l8b-backup-token";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintBackupTokenRequest {
+    pub project_ids: Vec<String>,
+    pub ttl_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintBackupTokenResponse {
+    pub token: String,
+    pub expires_at: i64,
+}
+
 // ── Node registration & project meta (/internal/*) ───────────────────────────
 
 #[derive(Serialize, Deserialize)]

@@ -13,8 +13,8 @@ use anyhow::Result;
 use axum::{Router, routing::get};
 use dashmap::DashMap;
 use litebin_agent::{
-    AgentState, Config, build_router, build_upload_router, load_caddy_config_from_file, load_project_meta_from_file,
-    load_registration_from_file, routes,
+    AgentState, Config, build_backup_router, build_router, build_upload_router, load_caddy_config_from_file,
+    load_project_meta_from_file, load_registration_from_file, routes,
 };
 use litebin_common::caddy::CaddyClient;
 use litebin_common::docker::DockerManager;
@@ -229,6 +229,33 @@ async fn main() -> Result<()> {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "failed to bind internal upload server on port {upload_port}");
+                }
+            }
+        });
+    }
+
+    // Internal backup job server (Docker-network only, exposed via Caddy /__l8b_backup/*).
+    {
+        let backup_state = state.clone();
+        let mut backup_shutdown_rx = shutdown_rx.clone();
+        let backup_port = cfg.backup_port;
+        tokio::spawn(async move {
+            let backup_addr = litebin_common::net::wildcard_addr(backup_port);
+            let backup_app = build_backup_router(backup_state);
+            info!("Starting internal backup server on {}", backup_addr);
+            match tokio::net::TcpListener::bind(backup_addr).await {
+                Ok(listener) => {
+                    if let Err(e) = axum::serve(listener, backup_app)
+                        .with_graceful_shutdown(async move {
+                            let _ = backup_shutdown_rx.changed().await;
+                        })
+                        .await
+                    {
+                        tracing::error!(error = %e, "internal backup server failed");
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to bind internal backup server on port {backup_port}");
                 }
             }
         });

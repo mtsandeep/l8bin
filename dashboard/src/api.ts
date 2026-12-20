@@ -1567,6 +1567,7 @@ export interface DeployTokenInfo {
   label: string | null;
   project_id: string | null;
   scope: TokenScopeId;
+  backup: boolean;
   last_used_at: number | null;
   expires_at: number | null;
   created_at: number;
@@ -1590,6 +1591,7 @@ export async function createDeployToken(
   name?: string,
   scope: TokenScopeId = 'deploy',
   label?: string,
+  backup: boolean = false,
 ): Promise<CreateTokenResponse> {
   const res = await fetch(`${API_BASE}/deploy-tokens`, {
     method: 'POST',
@@ -1600,6 +1602,7 @@ export async function createDeployToken(
       name: name || undefined,
       label: label || undefined,
       scope,
+      backup,
     }),
   });
   if (!res.ok) {

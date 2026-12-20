@@ -435,6 +435,12 @@ pub struct HealthReport {
     pub version: String,
     /// Agent API protocol version used for compatibility checks.
     pub protocol_version: u32,
+    /// Agent can run the backup runner endpoints.
+    #[serde(default)]
+    pub backup_capable: bool,
+    /// Agent has an active registration; absent when the agent doesn't report it.
+    #[serde(default)]
+    pub registered: Option<bool>,
     pub architecture: String,
     pub docker_rootless: Option<bool>,
     pub memory_available: u64,

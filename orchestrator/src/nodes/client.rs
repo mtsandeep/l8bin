@@ -569,6 +569,14 @@ impl AgentClient {
         self.post_json(litebin_common::upload::MINT_PATH, req, DEFAULT_AGENT_TIMEOUT).await
     }
 
+    /// POST /internal/mint-backup-token — mint a short-lived backup token.
+    pub async fn mint_backup_token(
+        &self,
+        req: &litebin_common::agent_api::MintBackupTokenRequest,
+    ) -> Result<litebin_common::agent_api::MintBackupTokenResponse, AgentClientError> {
+        self.post_json(litebin_common::agent_api::MINT_BACKUP_TOKEN_PATH, req, DEFAULT_AGENT_TIMEOUT).await
+    }
+
     /// POST /volumes/export (or /images/export) — stream a transfer tar out of the agent.
     pub async fn transfer_export_stream(
         &self,

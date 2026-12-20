@@ -14,7 +14,7 @@ Self-hosted App Manager. Deploy single or multi-service apps from your dashboard
 
 Cloud hosting platforms are great until you check the bill for side projects you built months ago. Self-hosted PaaS platforms are built for production workloads — customer-facing apps that need uptime guarantees, multi-tenant isolation, and rollback safety. Your weekend demo doesn't need that overhead.
 
-LiteBin runs on **one cheap VPS** ($5-10/mo) and sleeps apps when nobody's looking. No per-app fees, no credit card on file, no vendor lock-in. Deploy from your laptop or GitHub Actions — your Docker image runs as-is, behind your own domain, with automatic HTTPS.
+LiteBin runs on **one or more VPSes** ($5-10/mo) and sleeps apps when nobody's looking. No per-app fees, no credit card on file, no vendor lock-in. Deploy from your laptop or GitHub Actions — your Docker image runs as-is, behind your own domain, with automatic HTTPS.
 
 It's built for engineers who want their side projects, demos, and portfolio apps **actually running** — not just committed to a repo or sitting in a local Docker container.
 
@@ -68,6 +68,11 @@ curl -fsSL https://l8b.in | L8B_VERSION=v0.4.2 bash -s master
 
 ```bash
 curl -fsSL https://l8b.in/v0.4.30-beta.1 | bash -s master
+```
+
+Starting with **v0.5.0**, master/agent/dashboard installs use published Docker images. Older releases need their own legacy installer; the v0.5.0 installer rejects them with the exact command:
+```bash
+curl -fsSL https://l8b.in/v0.4.43 | L8B_VERSION=v0.4.43 bash -s master
 ```
 
 Run the master on a Linux VPS as root — the installer sets up Docker if it's missing. The guided walkthrough (prompts, DNS, admin account, first deploy) lives at **[l8bin.com/quickstart](https://l8bin.com/quickstart)**.

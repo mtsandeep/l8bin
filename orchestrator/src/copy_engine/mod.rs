@@ -21,10 +21,10 @@ use tokio_util::io::StreamReader;
 use crate::AppState;
 
 pub mod bundle;
-pub mod export_dir;
 pub mod ids;
 pub mod manifest;
 pub mod reroot;
+pub mod staging;
 pub mod tree;
 
 /// OCI image layout helpers shared with the CLI.

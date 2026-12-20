@@ -725,12 +725,13 @@ LiteBin today              LiteBin + WireGuard mesh       Graduate → K8s / Clo
 | 12 | Master migration + promote | Phase 2 | Medium | Planned |
 | 13 | GitHub App (seamless repo connect) | — | Medium | **Done** — [github-connect.md](../topics/github-connect.md) |
 | 14 | Distributed services (1 VPS per service) | Future | Medium | Planned |
-| 15 | Project backup (Rustic) | — | Medium | Planned ([project-backup.md](project-backup.md)) |
+| 15 | Project backup (Rustic) | — | Medium | **Enablement done** — external tool can back up/restore projects; backup/restore not a LiteBin feature yet ([project-backup.md](project-backup.md)) |
 | 16 | Disaster recovery | — | Low | Partial ([disaster-recovery.md](disaster-recovery.md); DB restore shipped) |
 | 17 | Auto-update Docker images | — | Medium | Planned ([auto-update.md](auto-update.md)) |
 | 18 | Notifications (event outbox + router) | — | Low | Planned ([notifications.md](notifications.md)) |
 | 19 | Multi-subdomain routing (per-service subdomains) | — | Low | Planned (from the old post-MVP plan) |
 | 20 | Image layer manifest (layer inventory + diffID digests) | — | Low | **Done** ([image-layers.md](../topics/image-layers.md)) |
+| 21 | Agent-side encrypted backup runner (external tool) | — | Medium | **Done (enablement)** — agent Rustic runner API; external tool can orchestrate backups/restore ([agent-backup.md](agent-backup.md)) |
 
 ---
 

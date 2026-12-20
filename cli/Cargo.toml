@@ -48,4 +48,6 @@ hex = { workspace = true }
 pre-release-replacements = [
   { file = "../CHANGELOG.md", search = "## \\[Unreleased\\]", replace = "## [Unreleased]\n\n## [{{version}}] - {{date}}" },
   { file = "../npm/package.json", search = "\"version\": \".*\"", replace = "\"version\": \"{{version}}\"", prerelease = true },
+  { file = "../dockerhub/.env.example", search = "^L8B_VERSION=.*$", replace = "L8B_VERSION=v{{version}}", prerelease = true },
+  { file = "../dockerhub/docker-compose.yml", search = "\\$\\{L8B_VERSION:-[^}]+\\}", replace = "$${L8B_VERSION:-v{{version}}}", prerelease = true },
 ]

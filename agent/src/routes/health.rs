@@ -26,6 +26,8 @@ pub async fn health(State(state): State<AgentState>) -> Json<HealthReport> {
     Json(HealthReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_version: 3,
+        backup_capable: true,
+        registered: Some(state.registration.read().ok().is_some_and(|r| r.is_some())),
         architecture: std::env::consts::ARCH.to_string(),
         docker_rootless: docker_host.as_ref().and_then(|info| info.rootless),
         memory_available,

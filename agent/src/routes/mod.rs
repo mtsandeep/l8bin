@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod caddy;
 pub mod containers;
 pub mod dns_zone;

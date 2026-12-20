@@ -1,0 +1,70 @@
+services:
+  orchestrator:
+    image: mtsandeep/l8bin:${L8B_VERSION:-v0.0.0}-orchestrator
+    container_name: litebin-orchestrator
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - orchestrator-data:/app/data
+      - ./projects:/app/projects
+      - ./exports:/app/data/exports
+      - ./imports:/app/data/imports
+    env_file:
+      - .env
+    depends_on:
+      - caddy
+    networks:
+      - litebin-network
+
+  dashboard:
+    image: mtsandeep/l8bin:${L8B_VERSION:-v0.0.0}-dashboard
+    container_name: litebin-dashboard
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    networks:
+      - litebin-network
+
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d}
+    container_name: litebin-caddy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "25m"
+        max-file: "3"
+    env_file:
+      - .env
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+      - caddy-root:/root/.local/share/caddy
+    networks:
+      - litebin-network
+
+networks:
+  litebin-network:
+    name: litebin-network
+    driver: bridge
+
+volumes:
+  orchestrator-data:
+  caddy-data:
+  caddy-config:
+  caddy-root:

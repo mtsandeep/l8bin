@@ -70,7 +70,7 @@ docker run -d \
     --restart unless-stopped \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "$CERTS_DEST":/certs:ro \
-    -v litebin-agent-data:/etc/litebin/data \
+    -v litebin-agent-data:/data \
     -p 5083:8443 \
     -e AGENT_PORT=8443 \
     -e AGENT_CERT_PATH=/certs/agent.pem \
