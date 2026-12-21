@@ -474,10 +474,9 @@ export default function ProjectCard({
           if (!node) {
             return <span className="text-xs font-mono text-slate-400 truncate">{targetId}</span>;
           }
-          const addr = node.id === 'local' ? node.public_ip || 'local' : node.host;
           return (
             <span className="text-xs font-mono text-slate-400 truncate" title={node.id}>
-              {node.name} ({addr})
+              {node.name}
             </span>
           );
         })()}

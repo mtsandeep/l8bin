@@ -52,19 +52,28 @@ pub(super) async fn resolve_live_url(
     crate::auth::project_live_url(project_id, &domain)
 }
 
-pub(super) fn show_env_path(server: &str, project_id: &str, node_id: Option<&str>) {
+pub(super) fn resolve_node_name<'a>(nodes: &'a [crate::auth::NodeInfo], node_id: Option<&str>) -> Option<&'a str> {
+    let id = node_id?;
+    nodes.iter().find(|n| n.id == id).map(|n| n.name.as_str()).filter(|name| !name.is_empty())
+}
+
+pub(super) fn show_env_path(server: &str, project_id: &str, node_id: Option<&str>, node_name: Option<&str>) {
     let is_local = server.contains("localhost") || server.contains("127.0.0.1");
-    let home_prefix = if is_local {
-        dirs::home_dir()
-            .map(|h| format!("{}{sep}litebin", h.display(), sep = std::path::MAIN_SEPARATOR))
-            .unwrap_or_else(|| "~/litebin".to_string())
+    let (home_prefix, sep) = if is_local {
+        let sep = std::path::MAIN_SEPARATOR;
+        let prefix = dirs::home_dir()
+            .map(|h| format!("{}{sep}litebin", h.display()))
+            .unwrap_or_else(|| format!("~{sep}litebin"));
+        (prefix, sep)
     } else {
-        "~/litebin".to_string()
+        ("~/litebin".to_string(), '/')
     };
-    let sep = std::path::MAIN_SEPARATOR;
-    let home_env = format!("{}{sep}projects{sep}{project_id}{sep}.env", home_prefix);
+    let home_env = format!("{home_prefix}{sep}projects{sep}{project_id}{sep}.env");
     let rel_env = format!(".{sep}litebin{sep}projects{sep}{project_id}{sep}.env");
-    let node_label = node_id.unwrap_or("local");
+    let node_label = match node_id {
+        None | Some("local") => "local",
+        Some(id) => node_name.filter(|s| !s.is_empty()).unwrap_or(id),
+    };
     println!(
         "  {} Runtime secrets on node {} {}:",
         "🔒".dimmed(),

@@ -16,8 +16,8 @@ use super::env::EnvSource;
 use super::flow::{await_runtime_config_and_start, poll_deploy_status, resolve_upload_mode, select_target_node};
 use super::public_service::{auto_pick_public_service, pick_public_service};
 use super::ui::{
-    print_building_services, print_compose_build_summary, resolve_live_url, resolve_platform, show_env_path, spinner,
-    stop_buildkit,
+    print_building_services, print_compose_build_summary, resolve_live_url, resolve_node_name, resolve_platform,
+    show_env_path, spinner, stop_buildkit,
 };
 use super::validate::validate_compose_for_deploy;
 
@@ -122,6 +122,7 @@ pub(super) async fn build_and_deploy(
             is_background,
             env_source,
             selected_node.as_deref(),
+            &nodes,
             platform.as_deref(),
             upload_mode,
             current_public_service,
@@ -232,6 +233,7 @@ pub(super) async fn build_and_deploy(
         server,
         project_id,
         selected_node.as_deref(),
+        &nodes,
         deploy_resp.status,
         deploy_resp.node_id.as_deref().or(selected_node.as_deref()),
         deploy_resp.url.as_deref(),
@@ -255,6 +257,7 @@ pub(super) async fn finish_deploy_response(
     server: &str,
     project_id: &str,
     env_node: Option<&str>,
+    nodes: &[auth::NodeInfo],
     status: ProjectStatus,
     stage_node: Option<&str>,
     api_url: Option<&str>,
@@ -269,7 +272,8 @@ pub(super) async fn finish_deploy_response(
     if status == ProjectStatus::Unconfigured {
         deploy_spinner.finish_and_clear();
         println!("  {} {}", "✔".green(), staged_label);
-        let started = await_runtime_config_and_start(client, server, project_id, stage_node).await?;
+        let stage_node_name = resolve_node_name(nodes, stage_node);
+        let started = await_runtime_config_and_start(client, server, project_id, stage_node, stage_node_name).await?;
         if let Some(path) = cleanup_tar {
             let _ = std::fs::remove_file(path);
         }
@@ -283,15 +287,16 @@ pub(super) async fn finish_deploy_response(
         return Ok(Some(resolve_live_url(client, server, project_id, api_url, api_custom_domain).await));
     }
 
+    let env_node_name = resolve_node_name(nodes, env_node);
     if status == ProjectStatus::Deploying {
         deploy_spinner.set_message("Waiting for deployment...");
         deploy_spinner.finish_and_clear();
         poll_deploy_status(client, server, project_id, success_label, fail_label).await?;
-        show_env_path(server, project_id, env_node);
+        show_env_path(server, project_id, env_node, env_node_name);
     } else {
         deploy_spinner.finish_and_clear();
         println!("  {} {}", "✔".green(), success_label);
-        show_env_path(server, project_id, env_node);
+        show_env_path(server, project_id, env_node, env_node_name);
     }
     println!();
 
@@ -317,6 +322,7 @@ async fn deploy_compose(
     is_background: bool,
     env_source: EnvSource,
     node_id: Option<&str>,
+    nodes: &[auth::NodeInfo],
     platform: Option<&str>,
     upload_flag: crate::upload::UploadMode,
     current_public_service: Option<&str>,
@@ -387,7 +393,7 @@ async fn deploy_compose(
 
     print_building_services(&build_infos);
 
-    let upload_mode = resolve_upload_mode(&auth::fetch_online_nodes(client, server).await, node_id, false, upload_flag);
+    let upload_mode = resolve_upload_mode(nodes, node_id, false, upload_flag);
 
     let (resolved_yaml, uploaded_node) = prepare_compose_deployment(
         client,
@@ -456,6 +462,7 @@ async fn deploy_compose(
             server,
             project_id,
             resp_node,
+            nodes,
             resp_status,
             resp_node,
             resp["url"].as_str(),

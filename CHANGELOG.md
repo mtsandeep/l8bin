@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Project card node badge shows node name only** — removed the IP/host suffix from the **Node** row on dashboard project cards.
+
+### Fixed
+
+- **Dashboard relative timestamps could show negative seconds** — `timeAgo` now clamps `Date.now() / 1000 - timestamp` at `0` so minor client/server clock skew renders `0s ago` instead of negative values like `-3s ago`.
+- **CLI runtime secrets path mixed separators on remote deploys and printed node UUID** — `l8b` now uses `/` consistently for remote `~/litebin/projects/<id>/.env` and `./litebin/projects/<id>/.env` paths and displays the target node's name instead of its ID.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added

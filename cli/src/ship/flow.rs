@@ -9,7 +9,8 @@ use serde_json::json;
 use crate::auth;
 
 use super::ui::{
-    print_live_url, print_no_managed_url, project_is_staged, resolve_app_port, short_image, show_env_path, spinner,
+    print_live_url, print_no_managed_url, project_is_staged, resolve_app_port, resolve_node_name, short_image,
+    show_env_path, spinner,
 };
 
 /// True when an API error is an auth rejection (expired token / 401).
@@ -274,7 +275,13 @@ fn print_deploy_result(url: Option<&str>, is_background: bool) {
 
 /// The Resume-deployment action: env setup, then start containers.
 async fn resume_existing(client: &reqwest::Client, server: &str, project: &ProjectInfo) -> Result<()> {
-    let started = await_runtime_config_and_start(client, server, &project.id, project.node_id.as_deref()).await?;
+    let nodes = match project.node_id.as_deref() {
+        Some(id) if id != "local" => auth::fetch_online_nodes(client, server).await,
+        _ => Vec::new(),
+    };
+    let node_name = resolve_node_name(&nodes, project.node_id.as_deref());
+    let started =
+        await_runtime_config_and_start(client, server, &project.id, project.node_id.as_deref(), node_name).await?;
     if started {
         if project.is_background {
             print_no_managed_url();
@@ -593,6 +600,7 @@ pub(super) async fn await_runtime_config_and_start(
     server: &str,
     project_id: &str,
     node_id: Option<&str>,
+    node_name: Option<&str>,
 ) -> Result<bool> {
     println!();
     println!("  {} {}", "⏸".yellow(), "Awaiting runtime configuration".bold());
@@ -623,7 +631,7 @@ pub(super) async fn await_runtime_config_and_start(
                 manual = true;
                 println!();
                 println!("  {} A placeholder env file is already on the node — edit it and come back:", "🔒".dimmed());
-                show_env_path(server, project_id, node_id);
+                show_env_path(server, project_id, node_id, node_name);
                 println!("     {}", "Your changes are picked up when the containers start.".dimmed());
                 println!();
             }
@@ -655,7 +663,7 @@ pub(super) async fn await_runtime_config_and_start(
                 println!();
                 println!("  {} {}", "!".yellow(), "Paused — containers were not started.".bold());
                 println!("     {}", "Push env later with `l8b env push`, or edit the file on the node:".dimmed());
-                show_env_path(server, project_id, node_id);
+                show_env_path(server, project_id, node_id, node_name);
                 println!("     {}", "Then run `l8b ship` and choose \"Resume deployment\".".dimmed());
                 return Ok(false);
             }
