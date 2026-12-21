@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
 ### Added
 
 - **Rustic project backups and backup-scoped tokens** — local and agent project backups via `/project-backup/*`, agent `/__l8b_backup/*` runner, backup-only deploy-token capability with dashboard preset, and uploaded-image companion snapshots.
