@@ -45,6 +45,19 @@ pub struct BackupProjectsResponse {
     pub projects: Vec<BackupProject>,
 }
 
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct BackupNodesResponse {
+    pub nodes: Vec<BackupNode>,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct BackupNode {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub architecture: Option<String>,
+}
+
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct AgentTokenRequest {
     pub project_ids: Vec<String>,
@@ -153,6 +166,38 @@ pub async fn list_backup_projects(
         });
     }
     Ok(Json(BackupProjectsResponse { projects: out }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/project-backup/nodes",
+    description = "List nodes available as backup and import targets.",
+    responses((status = 200, body = BackupNodesResponse)),
+    tag = "project-backup",
+    security(("session_auth" = []), ("backup_token" = []))
+)]
+pub async fn list_backup_nodes(
+    State(state): State<AppState>,
+    auth_session: AuthSession<PasswordBackend>,
+    token: Option<Extension<TokenContext>>,
+) -> Result<Json<BackupNodesResponse>, ApiError> {
+    let _user_id = caller_user_id(&auth_session, token).await?;
+    let nodes: Vec<litebin_common::types::Node> = sqlx::query_as(
+        "SELECT * FROM nodes WHERE status != 'decommissioned' \
+         ORDER BY CASE WHEN id = 'local' THEN 0 ELSE 1 END, name, id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let nodes = nodes
+        .into_iter()
+        .map(|node| BackupNode {
+            id: node.id,
+            name: node.name,
+            status: node.status.to_string(),
+            architecture: node.architecture,
+        })
+        .collect();
+    Ok(Json(BackupNodesResponse { nodes }))
 }
 
 #[utoipa::path(

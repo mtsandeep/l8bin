@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Project-backup node list endpoint** — `GET /project-backup/nodes` lists non-decommissioned nodes with status and architecture for backup/import target selection, available to session and backup-scoped tokens.
+
 ### Changed
 
 - **Project card node badge shows node name only** — removed the IP/host suffix from the **Node** row on dashboard project cards.

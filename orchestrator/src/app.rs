@@ -171,6 +171,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
 
     let backup_routes = Router::new()
         .route("/project-backup/projects", get(crate::routes::project_backup::list_backup_projects))
+        .route("/project-backup/nodes", get(crate::routes::project_backup::list_backup_nodes))
         .route("/project-backup/projects/{id}/manifest", get(crate::routes::project_backup::backup_project_manifest))
         .route("/project-backup/projects/{id}/images", get(crate::routes::project_backup::backup_project_images))
         .route("/project-backup/nodes/{node_id}/agent-token", post(crate::routes::project_backup::mint_agent_token))

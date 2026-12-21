@@ -724,14 +724,18 @@ offer_generated_file() {
 compose_up() {
   local install_dir="$1"
   shift
-  local out
-  if ! out=$(cd "$install_dir" && docker compose pull 2>&1); then
+  local out pull_args=()
+  if docker compose pull --help 2>&1 | grep -q -- '--policy'; then
+    pull_args=(--policy always)
+  fi
+  if ! out=$(cd "$install_dir" && docker compose pull "${pull_args[@]}" 2>&1); then
     echo "$out" | tail -20 >&2
     if echo "$out" | grep -qi "permission denied.*docker.sock"; then
       die "No Docker socket access for user '$(id -un)'. Fix: sudo usermod -aG docker $(id -un), re-login (or: newgrp docker), then: cd ${install_dir} && docker compose pull"
     fi
     die "docker compose pull failed (output above). Check network access to ${IMAGE_REPO} and 'df -h'. Then re-run: cd ${install_dir} && docker compose pull && docker compose up -d"
   fi
+  echo "$out" | grep -E 'Image |Pulling|Pulled|Skipped|up to date|Error|Warning' | tail -20 || true
   if ! out=$(cd "$install_dir" && docker compose up -d "$@" 2>&1); then
     echo "$out" | tail -20 >&2
     if echo "$out" | grep -qi "permission denied.*docker.sock"; then

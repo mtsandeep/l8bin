@@ -33,6 +33,11 @@ async fn backup_token_is_limited_to_backup_and_export_routes() {
     assert!(sources.iter().any(|s| s["kind"] == "project_dir"));
     assert!(sources.iter().any(|s| s["kind"] == "volume" && s["name"] == "litebin_app_data"));
 
+    let resp = server.get("/project-backup/nodes").add_header("authorization", auth.clone()).await;
+    resp.assert_status(StatusCode::OK);
+    let body: Value = resp.json();
+    assert!(body["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "local" && n["status"] == "online"));
+
     // Normal read/manage/admin routes reject the orthogonal backup token.
     server.get("/projects").add_header("authorization", auth.clone()).await.assert_status(StatusCode::FORBIDDEN);
     server.get("/meta").add_header("authorization", auth.clone()).await.assert_status(StatusCode::FORBIDDEN);

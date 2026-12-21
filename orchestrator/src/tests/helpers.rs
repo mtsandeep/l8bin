@@ -309,6 +309,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let project_backup_routes = Router::new()
         .route("/project-backup/projects", get(routes::project_backup::list_backup_projects))
+        .route("/project-backup/nodes", get(routes::project_backup::list_backup_nodes))
         .route("/project-backup/nodes/{node_id}/agent-token", post(routes::project_backup::mint_agent_token))
         .route("/project-backup/local/backup", post(routes::project_backup::local_backup))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::guard::require_backup));
