@@ -20,6 +20,7 @@ pub struct AgentUpdateStatusResponse {
     pub running: bool,
     pub exit_code: Option<i64>,
     pub pending_restart: bool,
+    pub version: String,
 }
 
 async fn run_agent_updater(
@@ -36,6 +37,12 @@ async fn run_agent_updater(
             "cannot detect agent host install directory — update via SSH: curl -fsSL {INSTALL_URL} | bash -s update"
         )));
     };
+
+    if litebin_common::docker::is_windows_install_dir(&install_dir) {
+        return Err(ApiError::bad_request(
+            "agent self-update is not supported on Windows hosts — run `install-windows.ps1 -Update` on the host instead",
+        ));
+    }
 
     if let Err(e) = state.docker.spawn_updater_helper(AGENT_UPDATER, &install_dir, no_restart).await {
         return Err(ApiError::internal(format!("failed to start updater: {e}")));
@@ -64,5 +71,14 @@ pub async fn update_status(State(state): State<AgentState>) -> impl IntoResponse
     let (lines, running, exit_code) =
         state.docker.updater_container_status(AGENT_UPDATER, 200).await.unwrap_or((Vec::new(), false, None));
     let pending_restart = state.docker.has_pending_update(AGENT_UPDATER, "litebin-agent").await;
-    (StatusCode::OK, Json(AgentUpdateStatusResponse { lines, running, exit_code, pending_restart }))
+    (
+        StatusCode::OK,
+        Json(AgentUpdateStatusResponse {
+            lines,
+            running,
+            exit_code,
+            pending_restart,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        }),
+    )
 }

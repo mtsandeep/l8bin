@@ -123,7 +123,7 @@ export default function ProjectCard({
   // Demo mode state — drives the chip row + Demo popover while enabled
   const [demoState, setDemoState] = useState<DemoState | null>(null);
   const [showDemoSessions, setShowDemoSessions] = useState(false);
-  const demoEnabled = !project.is_background && (demoState?.enabled ?? false);
+  const demoEnabled = !project.is_background && (demoState?.enabled ?? project.demo_mode);
   const refreshDemo = useCallback(() => {
     if (project.is_background) return;
     getDemoState(project.id)
@@ -132,8 +132,12 @@ export default function ProjectCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.id, project.is_background]);
   useEffect(() => {
-    refreshDemo();
-  }, [refreshDemo]);
+    if (!project.is_background && project.demo_mode) {
+      refreshDemo();
+    } else {
+      setDemoState(null);
+    }
+  }, [project.is_background, project.demo_mode, refreshDemo]);
 
   // Redeploy modal from actions dropdown (single-service only, uses project values)
   const [showRedeployModal, setShowRedeployModal] = useState(false);
@@ -494,10 +498,7 @@ export default function ProjectCard({
                   domain={domain}
                   state={demoState ?? { enabled: true }}
                   onDemoChanged={refreshDemo}
-                  onClose={() => {
-                    setOpenPopover(null);
-                    refreshDemo();
-                  }}
+                  onClose={() => setOpenPopover(null)}
                 />
               ) : (
                 <button

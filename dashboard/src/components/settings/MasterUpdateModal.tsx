@@ -359,7 +359,7 @@ export default function MasterUpdateModal({
               <button
                 type="button"
                 onClick={() => setShowFullLogs((v) => !v)}
-                className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-slate-800/95 text-slate-200 hover:bg-slate-700 border border-slate-700/80 shadow cursor-pointer"
+                className="absolute top-2 right-2 z-10 opacity-80 hover:opacity-100 focus:opacity-100 transition-opacity inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-slate-800/95 text-slate-200 hover:bg-slate-700 border border-slate-700/80 shadow cursor-pointer"
               >
                 {showFullLogs ? (
                   <>

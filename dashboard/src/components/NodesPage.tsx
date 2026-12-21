@@ -715,6 +715,7 @@ export default function NodesPage({ onBack }: NodesPageProps) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [imageStats, setImageStats] = useState<NodeImageStats[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
   const [editingNode, setEditingNode] = useState<Node | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -747,21 +748,40 @@ export default function NodesPage({ onBack }: NodesPageProps) {
   } | null>(null);
 
   const load = useCallback(async () => {
-    try {
-      const [n, stats, p, upd] = await Promise.all([
+    setRefreshing(true);
+    const startedAt = Date.now();
+    const fetchAll = () =>
+      Promise.all([
         fetchNodes(),
         fetchNodeImageStats().catch(() => []),
         fetchProjects(),
         checkUpdates().catch(() => null),
       ]);
+    try {
+      let result: Awaited<ReturnType<typeof fetchAll>>;
+      try {
+        result = await fetchAll();
+      } catch {
+        // Retry once immediately on transient connection drops (e.g. HTTP/3 / Caddy reload)
+        result = await fetchAll();
+      }
+      const [n, stats, p, upd] = result;
       setNodes(n);
       setImageStats(stats);
       setProjects(p);
       setUpdateInfo(upd);
+      setError('');
     } catch {
       setError('Failed to load agents');
     } finally {
       setLoading(false);
+      // Tailwind's `animate-spin` is 1s per rotation; keep spinning at least 1 full turn.
+      const remaining = 1000 - (Date.now() - startedAt);
+      if (remaining > 0) {
+        setTimeout(() => setRefreshing(false), remaining);
+      } else {
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -886,19 +906,23 @@ export default function NodesPage({ onBack }: NodesPageProps) {
             </div>
             <button
               type="button"
-              onClick={load}
-              className="sm:hidden p-1.5 rounded-md text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors"
+              onClick={() => void load()}
+              disabled={refreshing}
+              className="sm:hidden p-1.5 rounded-md text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
+              title="Refresh"
             >
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
             </button>
           </div>
           <div className="flex items-center justify-end gap-2 sm:justify-start">
             <button
               type="button"
-              onClick={load}
-              className="hidden sm:inline-flex p-1.5 rounded-md text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors"
+              onClick={() => void load()}
+              disabled={refreshing}
+              className="hidden sm:inline-flex p-1.5 rounded-md text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
+              title="Refresh"
             >
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
             </button>
             <button
               type="button"

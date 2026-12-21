@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows host self-update error** — `POST /updates/master` and agent `POST /update` now return a `400` pointing to `install-windows.ps1 -Update` instead of a Docker bind-mount error, and `GET /updates` reports `can_self_update_master: false`.
+- **Agent "update available" badge lagged after agent restart** — agent `GET /update/status` now includes its live `version` and `GET /updates` syncs `nodes.version` immediately rather than waiting for the next heartbeat.
+- **Agents page transient connection errors & unnecessary `/demo` calls** — `NodesPage` now retries once on transient fetch errors and clears the error banner on recovery, and `ProjectCard` only fetches `GET /projects/{id}/demo` when `demo_mode` is enabled.
+
 ## [0.5.1] - 2026-12-21
 
 ### Added

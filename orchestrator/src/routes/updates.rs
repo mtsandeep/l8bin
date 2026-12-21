@@ -115,12 +115,28 @@ pub async fn check_updates(State(state): State<AppState>, Query(query): Query<Ch
         let state = state.clone();
         async move {
             if n.status != NodeStatus::Online {
-                return (false, false);
+                return (false, false, None);
             }
             let Ok(client) = AgentClient::resolve(&state, &n.id).await else {
-                return (false, false);
+                return (false, false, None);
             };
-            client.update_status().await.map(|s| (s.running, s.pending_restart)).unwrap_or((false, false))
+            match client.update_status().await {
+                Ok(s) => {
+                    if let Some(ref live_ver) = s.version
+                        && n.version.as_deref() != Some(live_ver.as_str())
+                    {
+                        let now = chrono::Utc::now().timestamp();
+                        let _ = sqlx::query("UPDATE nodes SET version = ?, updated_at = ? WHERE id = ?")
+                            .bind(live_ver)
+                            .bind(now)
+                            .bind(&n.id)
+                            .execute(&state.db)
+                            .await;
+                    }
+                    (s.running, s.pending_restart, s.version)
+                }
+                Err(_) => (false, false, None),
+            }
         }
     }))
     .await;
@@ -128,13 +144,14 @@ pub async fn check_updates(State(state): State<AppState>, Query(query): Query<Ch
     let agents = nodes
         .into_iter()
         .zip(agent_statuses)
-        .map(|(n, (agent_updating, agent_pending_restart))| {
-            let avail = n.version.as_deref().is_some_and(|v| is_newer_stable(v, target_ref));
+        .map(|(n, (agent_updating, agent_pending_restart, live_version))| {
+            let effective_version = live_version.or(n.version);
+            let avail = effective_version.as_deref().is_some_and(|v| is_newer_stable(v, target_ref));
             AgentUpdateInfo {
                 id: n.id,
                 name: n.name,
                 status: n.status,
-                current_version: n.version,
+                current_version: effective_version,
                 update_available: avail,
                 updating: agent_updating,
                 pending_restart: agent_pending_restart,
@@ -149,7 +166,9 @@ pub async fn check_updates(State(state): State<AppState>, Query(query): Query<Ch
             latest_version,
             update_available,
             release_url,
-            can_self_update_master: install_dir.is_some(),
+            can_self_update_master: install_dir
+                .as_deref()
+                .is_some_and(|d| !litebin_common::docker::is_windows_install_dir(d)),
             updating,
             pending_restart,
             check_error,
@@ -172,6 +191,12 @@ async fn run_master_updater(
             "cannot detect master install directory — update via SSH: curl -fsSL {INSTALL_URL} | bash -s update"
         )));
     };
+
+    if litebin_common::docker::is_windows_install_dir(&install_dir) {
+        return Err(ApiError::bad_request(
+            "self-update is not supported on Windows hosts — run `install-windows.ps1 -Update` on the host instead",
+        ));
+    }
 
     if let Err(e) = state.docker.spawn_updater_helper(MASTER_UPDATER, &install_dir, no_restart).await {
         return Err(ApiError::internal(format!("failed to start updater: {e}")));

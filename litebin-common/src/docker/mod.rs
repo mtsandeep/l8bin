@@ -24,6 +24,11 @@ pub use container::*;
 pub use image::*;
 pub use transfer::*;
 
+/// Returns true if `dir` looks like a Windows host path (backslash or drive prefix).
+pub fn is_windows_install_dir(dir: &str) -> bool {
+    dir.contains('\\') || dir.as_bytes().get(1) == Some(&b':')
+}
+
 /// Classification of a bollard::Error for control-flow decisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DockerErrorKind {

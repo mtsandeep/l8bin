@@ -776,6 +776,8 @@ pub struct AgentUpdateStatus {
     pub running: bool,
     pub exit_code: Option<i64>,
     pub pending_restart: bool,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[cfg(test)]
