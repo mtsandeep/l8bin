@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-21
+
 ### Added
 
 - **Project-backup node list endpoint** — `GET /project-backup/nodes` lists non-decommissioned nodes with status and architecture for backup/import target selection, available to session and backup-scoped tokens.
