@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-21
+
 ### Changed
 
 - **Automatic old image cleanup on update** — `install.sh` and `install-windows.ps1` now prune unused previous `mtsandeep/l8bin` images after a verified update.
