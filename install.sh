@@ -114,6 +114,25 @@ image_ref() {
   printf '%s:%s-%s\n' "$IMAGE_REPO" "$tag" "$component"
 }
 
+# Remove unused LiteBin images from previous versions (skips any image still in use).
+prune_old_litebin_images() {
+  local keep_tag="$1"
+  local removed=0 ref
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    case "$ref" in
+      "${IMAGE_REPO}:${keep_tag}-"*|*"<none>"*) continue ;;
+    esac
+    if docker rmi "$ref" >/dev/null 2>&1; then
+      removed=$((removed + 1))
+    fi
+  done < <(docker images "$IMAGE_REPO" --format '{{.Repository}}:{{.Tag}}' 2>/dev/null || true)
+  docker image prune -f >/dev/null 2>&1 || true
+  if [ "$removed" -gt 0 ]; then
+    info "Removed ${removed} old LiteBin image(s)"
+  fi
+}
+
 # Install Docker via the official get.docker.com script (repo + compose plugin).
 install_docker() {
   info "Installing Docker via get.docker.com (can take a few minutes)..."
@@ -1956,6 +1975,7 @@ update_master() {
 
   if container_running_since litebin-orchestrator "$restart_epoch"; then
     echo "$target_release" > "${install_dir}/.version"
+    prune_old_litebin_images "$target_release"
     echo ""
     echo -e "${GREEN}${BOLD}  LiteBin ${target_release} is running!${NC}"
     echo ""
@@ -2044,6 +2064,7 @@ apply_agent_update() {
 
   if container_running_since litebin-agent "$restart_epoch"; then
     echo "$target_release" > "${install_dir}/.version"
+    prune_old_litebin_images "$target_release"
     echo ""
     echo -e "${GREEN}${BOLD}  Agent ${target_release} is running!${NC}"
     echo ""

@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Automatic old image cleanup on update** — `install.sh` and `install-windows.ps1` now prune unused previous `mtsandeep/l8bin` images after a verified update.
+- **Smaller orchestrator & agent Docker images** — dropped `curl` from the runtime image and excluded unused-architecture binaries in `Dockerfile.runtime`.
+
 ### Fixed
 
 - **Windows host self-update error** — `POST /updates/master` and agent `POST /update` now return a `400` pointing to `install-windows.ps1 -Update` instead of a Docker bind-mount error, and `GET /updates` reports `can_self_update_master: false`.

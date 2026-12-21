@@ -693,6 +693,25 @@ ROUTING_MODE=master_proxy
 }
 
 # -- Master Update -------------------------------------------------------------
+function Remove-OldLiteBinImages {
+    param([string]$KeepTag)
+    $removed = 0
+    $refs = docker images $ImageRepo --format '{{.Repository}}:{{.Tag}}' 2>$null
+    foreach ($ref in $refs) {
+        if (-not $ref -or $ref -like "*<none>*" -or $ref -like "${ImageRepo}:${KeepTag}-*") {
+            continue
+        }
+        docker rmi $ref 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $removed++
+        }
+    }
+    docker image prune -f 2>$null | Out-Null
+    if ($removed -gt 0) {
+        Write-Info "Removed $removed old LiteBin image(s)"
+    }
+}
+
 function Update-Master {
     if ($CreateAdmin) {
         Write-Warning "Admin account not created - LiteBin is already installed here. Manage accounts and access tokens in the dashboard."
@@ -856,6 +875,7 @@ function Update-Master {
 
     if ($running -eq "true" -and $createdAfter) {
         Set-Content -Path $VersionFile -Value $TargetTag
+        Remove-OldLiteBinImages -KeepTag $TargetTag
         Write-Host ""
         Write-Host "  LiteBin $TargetTag is running!" -ForegroundColor Green
         Write-Host ""

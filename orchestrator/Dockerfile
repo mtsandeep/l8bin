@@ -31,30 +31,48 @@ COPY docs/llms.txt docs/llms.txt
 RUN touch litebin-common/src/lib.rs orchestrator/src/main.rs compose-bollard/src/lib.rs \
     && cargo build --release -p litebin-orchestrator
 
-FROM debian:trixie-slim AS rustic-bin
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS tools
 
-RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL -o /tmp/rustic.tar.gz \
-      https://github.com/rustic-rs/rustic/releases/download/v0.12.0/rustic-v0.12.0-x86_64-unknown-linux-musl.tar.gz \
-    && echo "c7dc0772bb6e81f9acdcd7c2642c076c99455b20e3a57b2dfc1b7caee0035184  /tmp/rustic.tar.gz" | sha256sum -c - \
+RUN set -eu \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) \
+           rustic_url="https://github.com/rustic-rs/rustic/releases/download/v0.12.0/rustic-v0.12.0-x86_64-unknown-linux-musl.tar.gz"; \
+           rustic_sha="c7dc0772bb6e81f9acdcd7c2642c076c99455b20e3a57b2dfc1b7caee0035184"; \
+           age_url="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz"; \
+           age_sha="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd";; \
+         arm64) \
+           rustic_url="https://github.com/rustic-rs/rustic/releases/download/v0.12.0/rustic-v0.12.0-aarch64-unknown-linux-musl.tar.gz"; \
+           rustic_sha="192d0701216edecba4d523b5ce0e1183b3904140791789ee4974bf70b41b483b"; \
+           age_url="https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-arm64.tar.gz"; \
+           age_sha="2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436";; \
+         *) echo "Unsupported architecture: $arch" >&2; exit 1;; \
+       esac \
+    && curl -fsSL -o /tmp/rustic.tar.gz "$rustic_url" \
+    && echo "$rustic_sha  /tmp/rustic.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/rustic.tar.gz -C /tmp rustic \
-    && chmod 0755 /tmp/rustic
-
-# Runtime stage — keep this digest in sync with DEBIAN_IMAGE in install.sh
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
-
-RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL -o /tmp/age.tar.gz \
-      https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz \
-    && echo "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  /tmp/age.tar.gz" | sha256sum -c - \
+    && install -m 0755 /tmp/rustic /usr/local/bin/rustic \
+    && curl -fsSL -o /tmp/age.tar.gz "$age_url" \
+    && echo "$age_sha  /tmp/age.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/age.tar.gz -C /tmp age/age age/age-keygen \
     && install -m 0755 /tmp/age/age /usr/local/bin/age \
     && install -m 0755 /tmp/age/age-keygen /usr/local/bin/age-keygen \
-    && rm -rf /tmp/age /tmp/age.tar.gz
+    && rm -rf /tmp/rustic /tmp/rustic.tar.gz /tmp/age /tmp/age.tar.gz
+
+# Runtime stage — keep in sync with Dockerfile.runtime and DEBIAN_IMAGE in install.sh
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tools /usr/local/bin/rustic /usr/local/bin/age /usr/local/bin/age-keygen /usr/local/bin/
 
 WORKDIR /app
 COPY --from=builder /build/target/release/litebin-orchestrator /app/litebin-orchestrator
-COPY --from=rustic-bin /tmp/rustic /usr/local/bin/rustic
 
 RUN mkdir -p /app/data
 

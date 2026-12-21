@@ -30,22 +30,37 @@ COPY compose-bollard/src compose-bollard/src
 RUN touch litebin-common/src/lib.rs agent/src/main.rs compose-bollard/src/lib.rs \
     && cargo build --release --bin litebin-agent
 
-FROM debian:trixie-slim AS rustic-bin
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS tools
 
-RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL -o /tmp/rustic.tar.gz \
-      https://github.com/rustic-rs/rustic/releases/download/v0.12.0/rustic-v0.12.0-x86_64-unknown-linux-musl.tar.gz \
-    && echo "c7dc0772bb6e81f9acdcd7c2642c076c99455b20e3a57b2dfc1b7caee0035184  /tmp/rustic.tar.gz" | sha256sum -c - \
+RUN set -eu \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) \
+           rustic_url="https://github.com/rustic-rs/rustic/releases/download/v0.12.0/rustic-v0.12.0-x86_64-unknown-linux-musl.tar.gz"; \
+           rustic_sha="c7dc0772bb6e81f9acdcd7c2642c076c99455b20e3a57b2dfc1b7caee0035184";; \
+         arm64) \
+           rustic_url="https://github.com/rustic-rs/rustic/releases/download/v0.12.0/rustic-v0.12.0-aarch64-unknown-linux-musl.tar.gz"; \
+           rustic_sha="192d0701216edecba4d523b5ce0e1183b3904140791789ee4974bf70b41b483b";; \
+         *) echo "Unsupported architecture: $arch" >&2; exit 1;; \
+       esac \
+    && curl -fsSL -o /tmp/rustic.tar.gz "$rustic_url" \
+    && echo "$rustic_sha  /tmp/rustic.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/rustic.tar.gz -C /tmp rustic \
-    && chmod 0755 /tmp/rustic
+    && install -m 0755 /tmp/rustic /usr/local/bin/rustic \
+    && rm -rf /tmp/rustic /tmp/rustic.tar.gz
 
-# Keep this digest in sync with DEBIAN_IMAGE in install.sh
+# Runtime stage — keep in sync with Dockerfile.runtime and DEBIAN_IMAGE in install.sh
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 
-RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/litebin-agent /usr/local/bin/litebin-agent
-COPY --from=rustic-bin /tmp/rustic /usr/local/bin/rustic
+COPY --from=tools /usr/local/bin/rustic /usr/local/bin/rustic
 
 # Keep RSS near live usage: fewer arenas + fast page return (override per host via env)
 ENV _RJEM_MALLOC_CONF=dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2
