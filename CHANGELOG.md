@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-22
+
 ### Added
 
 - **Each docs guide is a page of its own** — every guide has its own address at `l8bin.com/docs/<name>`, with its content, title, and description in the page for search engines to read; the sitemap and `robots.txt` are written at build time. The earlier `/docs/#guide` addresses still open the guide and are replaced by its own.
