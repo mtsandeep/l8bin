@@ -1257,6 +1257,10 @@ export interface UpdateCheckResponse {
 const UPDATE_CHECK_TTL = 5 * 60_000;
 const updateChecks = new Map<string, { at: number; value: UpdateCheckResponse }>();
 
+export function invalidateUpdateChecks(): void {
+  updateChecks.clear();
+}
+
 export async function checkUpdates(force = false, agents = true): Promise<UpdateCheckResponse> {
   const key = agents ? 'agents' : 'version';
   if (!force) {
@@ -1275,6 +1279,7 @@ export async function checkUpdates(force = false, agents = true): Promise<Update
 }
 
 export async function triggerMasterUpdate(): Promise<{ status: string }> {
+  invalidateUpdateChecks();
   const res = await fetch(`${API_BASE}/updates/master`, {
     method: 'POST',
     credentials: 'include',
@@ -1287,6 +1292,7 @@ export async function triggerMasterUpdate(): Promise<{ status: string }> {
 }
 
 export async function triggerMasterRestart(): Promise<{ status: string }> {
+  invalidateUpdateChecks();
   const res = await fetch(`${API_BASE}/updates/master/restart`, {
     method: 'POST',
     credentials: 'include',
@@ -1311,6 +1317,7 @@ export async function fetchMasterUpdateLogs(): Promise<MasterUpdateLogsResponse>
 }
 
 export async function triggerAgentUpdate(nodeId: string): Promise<{ status: string; node_id: string }> {
+  invalidateUpdateChecks();
   const res = await fetch(`${API_BASE}/nodes/${nodeId}/update`, {
     method: 'POST',
     credentials: 'include',
@@ -1323,6 +1330,7 @@ export async function triggerAgentUpdate(nodeId: string): Promise<{ status: stri
 }
 
 export async function triggerAgentRestart(nodeId: string): Promise<{ status: string; node_id: string }> {
+  invalidateUpdateChecks();
   const res = await fetch(`${API_BASE}/nodes/${nodeId}/restart`, {
     method: 'POST',
     credentials: 'include',

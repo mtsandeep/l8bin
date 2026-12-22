@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Agent "Update" badge stayed stale until browser refresh** — `invalidateUpdateChecks()` now clears the 5-minute client-side `checkUpdates()` cache on update/restart triggers, manual refreshes, and `AgentUpdateModal` close/completion.
 - **Local Rustic backups failed on rootless project files** — backup helpers now retain the minimal capabilities needed to read container-owned `0600` files and preserve ownership on the staged copy.
 
 ## [0.5.2] - 2026-12-21

@@ -27,6 +27,7 @@ import {
   fetchProjects,
   fetchVersion,
   formatBytes,
+  invalidateUpdateChecks,
   type Node,
   type NodeImageStats,
   NodeStatus,
@@ -747,9 +748,10 @@ export default function NodesPage({ onBack }: NodesPageProps) {
     error: string;
   } | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (fresh = false) => {
     setRefreshing(true);
     const startedAt = Date.now();
+    if (fresh) invalidateUpdateChecks();
     const fetchAll = () =>
       Promise.all([
         fetchNodes(),
@@ -826,7 +828,7 @@ export default function NodesPage({ onBack }: NodesPageProps) {
     }
   }
 
-  useIntervalWhileVisible(load, 30000);
+  useIntervalWhileVisible(() => void load(), 30000);
 
   async function handleRemove(id: string) {
     setRemoving(id);
@@ -906,7 +908,7 @@ export default function NodesPage({ onBack }: NodesPageProps) {
             </div>
             <button
               type="button"
-              onClick={() => void load()}
+              onClick={() => void load(true)}
               disabled={refreshing}
               className="sm:hidden p-1.5 rounded-md text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
               title="Refresh"
@@ -917,7 +919,7 @@ export default function NodesPage({ onBack }: NodesPageProps) {
           <div className="flex items-center justify-end gap-2 sm:justify-start">
             <button
               type="button"
-              onClick={() => void load()}
+              onClick={() => void load(true)}
               disabled={refreshing}
               className="hidden sm:inline-flex p-1.5 rounded-md text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
               title="Refresh"
@@ -1305,11 +1307,11 @@ export default function NodesPage({ onBack }: NodesPageProps) {
           fromVersion={agentUpdateModal.fromVersion}
           targetVersion={agentUpdateModal.targetVersion}
           initialRestartOnly={agentUpdateModal.initialRestartOnly}
-          onStaged={() => void load()}
-          onDone={() => void load()}
+          onStaged={() => void load(true)}
+          onDone={() => void load(true)}
           onClose={() => {
             setAgentUpdateModal(null);
-            void load();
+            void load(true);
           }}
         />
       )}
