@@ -158,7 +158,15 @@ impl DockerManager {
         };
         let cleanup_binds = vec![format!("{host_projects_root}:/host-projects:rw")];
         let cleanup = format!("rm -rf \"/host-projects/{stage_name}\"");
-        let _ = self.run_busybox(cleanup_binds, &cleanup, "backup stage cleanup").await;
+        match self.run_busybox(cleanup_binds, &cleanup, "backup stage cleanup").await {
+            Ok((0, _)) => {}
+            Ok((code, output)) => {
+                tracing::warn!(stage = %stage_name, code, error = %output.trim(), "backup stage cleanup failed");
+            }
+            Err(error) => {
+                tracing::warn!(stage = %stage_name, error = %error, "backup stage cleanup failed");
+            }
+        }
         result
     }
 
@@ -226,6 +234,13 @@ impl DockerManager {
                 binds: Some(binds),
                 network_mode: Some("none".to_string()),
                 cap_drop: Some(vec!["ALL".to_string()]),
+                // Read rootless project files; preserve/clean staged ownership.
+                cap_add: Some(vec![
+                    "DAC_OVERRIDE".to_string(),
+                    "DAC_READ_SEARCH".to_string(),
+                    "CHOWN".to_string(),
+                    "FOWNER".to_string(),
+                ]),
                 security_opt: Some(vec!["no-new-privileges".to_string()]),
                 memory: Some(512 * 1024 * 1024),
                 nano_cpus: Some(1_000_000_000),
@@ -295,6 +310,8 @@ impl DockerManager {
                 binds: Some(binds),
                 network_mode,
                 cap_drop: Some(vec!["ALL".to_string()]),
+                // Stage keeps original ownership/modes on read-only mounts.
+                cap_add: Some(vec!["DAC_READ_SEARCH".to_string()]),
                 security_opt: Some(vec!["no-new-privileges".to_string()]),
                 memory: Some(512 * 1024 * 1024),
                 nano_cpus: Some(1_000_000_000),

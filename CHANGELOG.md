@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Local Rustic backups failed on rootless project files** — backup helpers now retain the minimal capabilities needed to read container-owned `0600` files and preserve ownership on the staged copy.
+
 ## [0.5.2] - 2026-12-21
 
 ### Changed
