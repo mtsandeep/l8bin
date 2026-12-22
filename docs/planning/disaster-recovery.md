@@ -1,6 +1,9 @@
-> **Status: PARTIAL — DB restore shipped (backup.md); server/agent recovery and install.sh --restore not started** · verified 2026-10-13
-
+---
+status: partially-shipped
+---
 # Disaster Recovery
+
+What exists today: Litestream backup with point-in-time restore of a *live* master ([backup.md](../topics/backup.md)), Rustic project-backup hooks for an external tool ([project-backup.md](../topics/project-backup.md)), and export/import bundles. Nothing below exists yet — `install.sh master --restore`, `agent --reconnect`, `l8b node recover`, `POST /nodes/:id/recover`, and restore-from-backup migration are all planned. A dead master is currently recovered by hand: fresh install, then restore the DB from S3/R2 manually.
 
 ## Philosophy
 
@@ -36,7 +39,9 @@ This plan depends on two backup systems:
 | Backup System | Covers | Status |
 |---|---|---|
 | Litestream (Platform Backup) | Master SQLite DB (project configs, node configs, routes, settings) | Shipped — [backup.md](../topics/backup.md) |
-| Rustic (Project Backup) | Agent project data (Docker volumes, compose files, image vault) | Planned — [project-backup.md](project-backup.md) |
+| Rustic (Project Backup) | Project files, Docker volumes, uploaded images | Hooks shipped — LiteBin runs a backup on request; an external tool schedules and stores them. No restore-into-existing-project yet. [project-backup.md](../topics/project-backup.md) |
+
+This plan depends on an **external tool** actually running Rustic backups on a schedule. Without that, agent recovery has no backup to restore from.
 
 Without S3/R2 configured in Litestream, master recovery is limited to local file backup (same server — useless if the server is dead). **S3/R2 is a prerequisite for real DR.**
 
@@ -194,9 +199,8 @@ Agent VPS is dead. Master and dashboard are fine. Other agents are unaffected. O
 2. ./install.sh agent <master-ip>
 3. Agent registers with master, appears in dashboard
 4. Master assigns the new agent to projects that were on the dead agent
-5. Restore project data from Rustic backup
-6. User places .env files
-7. Redeploy
+5. Restore project files and volumes from the Rustic snapshot
+6. Redeploy
 ```
 
 ### Step-by-Step
@@ -219,14 +223,13 @@ Dashboard shows the dead agent as "offline" with projects listed. The user selec
 Dashboard → Nodes → dead-agent (offline) → "Migrate all projects" → pick new agent
 ```
 
-This uses the existing migration infrastructure (migration.md Phase 1). The migration flow:
+This uses the existing migration infrastructure (shipped — [multi-server.md](../topics/multi-server.md)). The migration flow:
 
 1. Projects marked as "migrating"
-2. Project config transferred to new agent (compose.yaml, metadata.json — no .env)
-3. **New: restore volumes from Rustic backup** (instead of exporting from dead agent — which is dead)
-4. User places .env on new agent
-5. Deploy on new agent
-6. Cleanup stale DB references to dead agent
+2. Project config transferred to new agent (compose.yaml, metadata.json, `.env`)
+3. **New: restore project files and volumes from the Rustic snapshot** (instead of exporting from the dead agent — which is dead)
+4. Deploy on new agent
+5. Cleanup stale DB references to dead agent
 
 **3. Restore from Rustic backup (new step)**
 
@@ -250,7 +253,7 @@ When `source: "backup"`:
 4. Restored volumes populated on target agent
 5. Continue normal deploy flow
 
-**Prerequisite:** The target agent must have Rustic configured with the same S3/R2 repo. This is handled by the orchestrator pushing backup config to agents (already planned in project-backup.md).
+**Prerequisite:** The Rustic repository holds the dead agent's snapshots (the external tool wrote them). The target agent needs the repository URL and password to restore — carried in the migrate request, the same way backup jobs carry them today.
 
 ### What If Rustic Backup Doesn't Exist?
 
@@ -260,7 +263,7 @@ If the user never configured S3/R2 for Rustic (only local backup), and the agent
 - **Docker volumes are lost** — local backup on a dead server is gone
 - **Dashboard shows:** "No backup found for this project. Volumes will be empty. You may need to re-import data from your application's own export tools."
 
-The user deploys with empty volumes and re-imports data from their app (e.g., `pg_restore`, database dump, upload files). One escape hatch already shipped: **export bundles** — a bundle taken before the failure (`exports/` folder or downloaded) restores the whole project, volumes included, on the rebuilt master via `POST /imports` ([multi-server.md](../topics/multi-server.md)). Bundles are manual snapshots, not scheduled backups — that's the rustic plan's job.
+The user deploys with empty volumes and re-imports data from their app (e.g., `pg_restore`, database dump, upload files). Two escape hatches already shipped: **export bundles** — a bundle taken before the failure (`exports/` folder or downloaded) restores the whole project, volumes included, on the rebuilt master via `POST /imports` ([multi-server.md](../topics/multi-server.md)); and a **flat bundle rebuilt from a stored Rustic snapshot**, which imports the same way. Bundles are manual snapshots, not scheduled backups — scheduling is the external tool's job.
 
 ### Bulk Agent Recovery
 
@@ -343,20 +346,21 @@ Agent Recovery:
 | Both master AND all agents die | Full restore from S3/R2 (Litestream + Rustic). Install master first, then agents, then restore projects. |
 | S3/R2 is also unavailable | No recovery possible. This is why S3/R2 with cross-region replication (e.g., Cloudflare R2 which replicates automatically) is recommended. |
 | Certificates/CA lost | Not backed up. New master generates new CA. Agents reconnect with new certs. |
-| `.env` files lost | Never backed up (core LiteBin principle). User must recreate from their own records/secrets manager. |
-| Docker images lost | Registry images can be re-pulled. `sha256:` uploaded images need the image vault (project-backup.md). |
+| `.env` files lost | Included in Rustic backups and export bundles by default (unless `include_env` is off) — so a repository or bundle is as sensitive as the secrets themselves. If they were excluded, the user recreates them from their own records/secrets manager. |
+| Docker images lost | Registry images can be re-pulled. `sha256:` uploaded images are captured by `/project-backup/projects/{id}/images` and inside export bundles — without one, they are gone and the project must be redeployed from source. |
 
 ---
 
 ## Implementation Order
 
-| # | Task | Depends On | Complexity |
-|---|---|---|---|
-| 1 | `install.sh master --restore` — S3/R2 prompts, Litestream restore, DB patching | Litestream S3/R2 (Phase 3) | Low |
-| 2 | `install.sh agent --reconnect` — fetch new CA, generate new cert, update config | New master install | Low |
-| 3 | Dead-agent migration (`source: "backup"`) — restore volumes from Rustic instead of live agent | Rustic backup (project-backup.md) | Medium |
-| 4 | Bulk agent recovery (`POST /nodes/:id/recover`) | 3 | Medium |
-| 5 | Post-recovery summary in dashboard | 1, 4 | Low |
-| 6 | `l8b node recover` CLI command | 4 | Low |
+| # | Task | Depends On | Complexity | Status |
+|---|---|---|---|---|
+| 1 | `install.sh master --restore` — S3/R2 prompts, Litestream restore, DB patching | Litestream S3/R2 (shipped) | Low | Not started |
+| 2 | `install.sh agent --reconnect` — fetch new CA, generate new cert, update config | New master install | Low | Not started |
+| 3 | Restore a snapshot into an **existing** project (replace files + volumes) | Rustic hooks (shipped) | Medium | Not started — also the missing half of project backup |
+| 4 | Dead-agent migration (`source: "backup"`) — restore from a snapshot instead of a live agent | 3 | Medium | Not started |
+| 5 | Bulk agent recovery (`POST /nodes/:id/recover`) | 4 | Medium | Not started |
+| 6 | Post-recovery summary in dashboard | 1, 5 | Low | Not started |
+| 7 | `l8b node recover` CLI command | 5 | Low | Not started |
 
-Items 1-2 are the most impactful (master DR) and lowest effort. Items 3-4 are for the agent scenario and build on the Rustic backup work.
+Items 1–2 are the most impactful (master DR) and lowest effort. Item 3 unblocks 4–5 and completes the backup story on its own.

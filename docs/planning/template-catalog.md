@@ -1,12 +1,11 @@
-> **Status: NOT STARTED — roadmap Phase 5 / item 7** · verified 2026-10-13
-
+---
+status: not-started
+---
 # Template Catalog
 
 A template system for one-click project deployment. Users pick a template (or paste any compose file), fill in env vars, and get a running multi-service or single-service project.
 
-**Philosophy:** No vendor lock-in. A template is just a standard docker-compose.yml — the same file you'd use with `docker compose up` anywhere. Bring your own compose files from Docker Hub, GitHub, or any self-hosted community. LiteBin parses it in the browser to auto-generate a setup form for env vars and image tags, then deploys it as-is. Your compose file stays untouched; your secrets stay in your browser and are never sent through the server.
-
-**Status:** Post-MVP
+**Philosophy:** No vendor lock-in. A template is just a standard docker-compose.yml — the same file you'd use with `docker compose up` anywhere. Bring your own compose files from Docker Hub, GitHub, or any self-hosted community. LiteBin parses it in the browser to auto-generate a setup form for env vars and image tags, then deploys it as-is. Your compose file stays untouched: secrets are kept out of it and pushed through the runtime env API instead.
 
 ---
 
@@ -83,14 +82,15 @@ From any docker-compose.yml:
 
 No special library needed — just a YAML parser (`js-yaml`) + walking the object. ~100-150 lines of TypeScript.
 
-### Env vars stay in browser
+### Env vars go through the runtime env API
 
-LiteBin's core principle: `.env` files are never sent through the server. For templates:
+Template compose files keep secrets out of the file itself:
 
 1. Compose.yml is sent to the deploy endpoint **with env var values replaced by `${VAR_NAME}` references** — no secrets in the compose
-2. The `.env` content is generated in the browser from user's form inputs
-3. Dashboard shows a **read-only `.env` preview** during template creation — user copies it manually to the project's `.env` on the agent
-4. `.env` never touches the orchestrator, never travels over the network
+2. The values from the form are pushed with `PUT /projects/{id}/env` (write-only — values are never read back) as soon as the project exists and before it starts
+3. The dashboard's **Environment** view and `l8b env list` show the keys afterwards (masked previews only)
+
+This reuses the shipped runtime-env path (dashboard env editor, `l8b env push`) — no manual copying, nothing to hand-place on the node, and the same write-only guarantees everywhere.
 
 ```
 Template compose.yml:
@@ -99,8 +99,7 @@ Template compose.yml:
 Deployed compose.yml:
   MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
 
-.env (generated in browser, user copies to agent):
-  MYSQL_ROOT_PASSWORD=mySecurePass123
+PUT /projects/{id}/env   { "env": { "MYSQL_ROOT_PASSWORD": "mySecurePass123" }, "mode": "replace" }
 ```
 
 ### Template sources
@@ -124,13 +123,12 @@ All sources go through the same parser. No LiteBin-specific format needed.
 3. Dashboard shows auto-generated form (env vars, image tags, service toggles)
 4. User fills in values
 5. Frontend transforms compose.yml: hardcoded env values → ${VAR_NAME} references
-6. Frontend generates .env content from user inputs (stays in browser)
-7. Dashboard shows .env preview — user copies to project's .env on agent
-8. Deployed compose.yml (with ${VAR} refs) sent to orchestrator deploy endpoint
-9. Validate via compose-bollard (topological sort, cycle detection)
-10. Store compose.yml at projects/{id}/compose.yml
-11. Deploy (same multi-service deploy flow)
-12. Project is running
+6. Create the project, then push the form values with `PUT /projects/{id}/env` (before the first start)
+7. Deployed compose.yml (with ${VAR} refs) sent to orchestrator deploy endpoint
+8. Validate via compose-bollard (topological sort, cycle detection)
+9. Store compose.yml at projects/{id}/compose.yml
+10. Deploy (same multi-service deploy flow)
+11. Project is running
 ```
 
 After deploy, the project is a normal multi-service project. The stored `compose.yml` is the source of truth — the template is not referenced again. Users can freely modify the compose file.
@@ -229,8 +227,7 @@ The dashboard handles compose parsing and form generation client-side. The orche
 ```
 l8b deploy --template wordpress my-blog
 # → shows parsed env vars from compose, prompts for values
-# → generates .env preview for user to copy
-# → deploys
+# → pushes them with l8b env push --stdin, then deploys
 
 l8b deploy --compose ./my-stack.yml my-project
 # → same flow, just from a local file instead of bundled template
@@ -246,8 +243,8 @@ l8b template info wordpress
 Template picker on the deploy page:
 1. Grid of template cards (name, description, service count)
 2. Click template → modal with auto-generated form (env vars, image tags)
-3. Fill values → see .env preview (read-only, copy button)
-4. Copy .env to agent → deploy
+3. Fill values → review (password fields masked)
+4. Deploy — values are pushed to the project's runtime env, never written into the compose file
 5. Redirect to project page
 
 Users can also paste/upload any compose.yml directly — same form, same flow.
@@ -346,7 +343,7 @@ If the catalog URL requires authentication, set the `token` config. LiteBin send
 | compose-bollard | Template compose files parsed by compose-bollard (same as manual compose) |
 | Custom Routes | Routes created via same `project_routes` CRUD (same as manual compose) |
 | Multi-service deploy | Same deploy flow — compose file comes from a template instead of user upload |
-| Per-project .env | `.env` generated in browser, user copies to agent (never over network) |
+| Per-project .env | Form values pushed through `PUT /projects/{id}/env` (write-only); the compose file keeps `${VAR}` references |
 
 ---
 
@@ -354,7 +351,7 @@ If the catalog URL requires authentication, set the `token` config. LiteBin send
 
 | File | Change |
 |---|---|
-| `dashboard/src/` | Compose parser, auto-form generator, .env preview, template picker UI |
+| `dashboard/src/` | Compose parser, auto-form generator, template picker UI |
 | `dashboard/static/templates/` | Bundled docker-compose.yml files |
 | `cli/src/` | `--template` and `--compose` flags, compose parser for CLI |
 | `orchestrator/src/routes/deploy.rs` | No changes needed — receives standard compose.yml |
@@ -369,7 +366,7 @@ No changes to `litebin-common` or the orchestrator — all template logic is fro
 
 - Compose parser (frontend): extract services, images, ports, env vars
 - Auto-form generator: env var fields, image tag editing, service toggles
-- `.env` generator: extracts env vars from compose, pre-fills defaults, user fills in values, generates .env file to copy to agent (future: swap manual copy with secret storage once implemented)
+- Env push: extracts env vars from compose, pre-fills defaults, user fills in values, values go to the project's runtime env via the shipped env API (`l8b env push --stdin` on the CLI side)
 - Built-in templates: postgres, mysql, redis, mongodb, wordpress, n8n, uptime-kuma, grafana, nextcloud
 - Template sources: bundled, paste, upload
 - Build server integration (config, build flow)

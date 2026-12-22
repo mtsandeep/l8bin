@@ -149,7 +149,7 @@ litebin-agent-x86_64-windows.exe
 litebin-orchestrator-x86_64-windows.exe
 ```
 
-### 3. Test the Installer Locally
+#### Test the Installer Locally
 
 **Linux / macOS** (after running `setup/build.sh`):
 ```bash
@@ -170,7 +170,7 @@ powershell -ExecutionPolicy ByPass -File .\install-windows.ps1 cli
 powershell -ExecutionPolicy ByPass -File .\install-windows.ps1
 ```
 
-### 4. Test the Update Flow (Linux/macOS)
+#### Test the Update Flow (Linux/macOS)
 
 Builds orchestrator + dashboard and stages into `local-release/`:
 ```bash
@@ -211,11 +211,10 @@ cp .env.example .env
 
 ### Local Dev Compose (Windows / any platform)
 
-The `litebin/docker-compose.yml` fronts everything with Caddy; the orchestrator port is not published to the host.
+The `master` profile is the same stack on any platform — the root `docker-compose.yml` fronts everything with Caddy, and the orchestrator port is not published to the host. Without a profile only Caddy starts.
 
 ```bash
-cd litebin
-docker compose up -d --build
+docker compose --profile master up -d --build
 ```
 
 This gives you:
@@ -347,7 +346,9 @@ See [Configuration](../topics/configuration.md) for the full reference.
 
 ## Adding a New API Endpoint
 
-Add the axum route in `orchestrator/src/app.rs` and its handler — that's it. The orchestrator is the sole router for the dashboard host: Caddy sends it everything, registered routes serve the API, and the `waker::wake` fallback streams anything else to the dashboard SPA (`DASHBOARD_UPSTREAM`).
+Add the axum route in `orchestrator/src/app.rs` and its handler, and annotate the handler with `#[utoipa::path]`, listed in [`orchestrator/src/openapi.rs`](../../orchestrator/src/openapi.rs). The OpenAPI spec (`/openapi.json`, rendered by the Scalar UI at `/docs`) is built from those annotations only, so an unannotated route works but is missing from the docs. A test in [`orchestrator/src/tests/openapi_auth_tests.rs`](../../orchestrator/src/tests/openapi_auth_tests.rs) fails when a documented operation's `security` disagrees with the auth its route group enforces, or when a documented path has no route.
+
+The orchestrator is the sole router for the dashboard host: Caddy sends it everything, registered routes serve the API, and the `waker::wake` fallback streams anything else to the dashboard SPA (`DASHBOARD_UPSTREAM`).
 
 ---
 
@@ -375,11 +376,8 @@ powershell -ExecutionPolicy ByPass -File setup\build.ps1
 # Build orchestrator + dashboard for local update testing
 bash setup/prepare-local-release.sh
 
-# Start full stack with Docker (Linux)
+# Start full stack with Docker (any platform)
 docker compose --profile master up -d --build
-
-# Start simplified stack (Windows/local dev)
-cd litebin && docker compose up -d --build
 
 # Generate mTLS certs
 bash setup/generate-certs.sh
@@ -398,7 +396,7 @@ The orchestrator ↔ agent internal protocol is defined once, in code, and share
 | `build_batch_run_payload` | `orchestrator/src/routes/manage/multi_service/helpers.rs` | Single implementation of the batch-run payload (service resource overrides + global defaults read once), shared by start/recreate/deploy/stage |
 | Agent handlers | `agent/src/routes/*` | Extract/respond with the shared DTOs directly (local struct definitions re-export from `agent_api`) |
 
-`AgentClient::resolve(state, node_id)` performs the DB lookup + client pool lookup + base-URL derivation that was previously repeated at every call site.
+`AgentClient::resolve(state, node_id)` does the DB lookup, client-pool lookup, and base-URL derivation in one place.
 
 **Error convention:** `Transport` → 503 (agent unreachable), `Status { code, body }` → 502 (agent answered non-success), `Parse` → 500 (response didn't match the DTO). `ApiError::from(error)` applies it in a handler; `litebin_common::error::error_message(&body)` reads the agent's `error` field out of a body you are showing to a user. An `ApiError` is logged when it is rendered, with the request it answered: the orchestrator's `TraceLayer` puts that in the log line's span, and the agent routers layer `litebin_common::error::label_request` for it. Call sites with special semantics match variants directly (e.g. reconciliation treats `Status` with 404 as "container gone"; the waker falls back to recreate when `/containers/start` fails).
 
@@ -411,10 +409,34 @@ The orchestrator ↔ agent internal protocol is defined once, in code, and share
 
 ---
 
+## Docs metadata
+
+Planning docs (`docs/planning/`) start with front matter that holds one field:
+
+```yaml
+---
+status: not-started
+---
+```
+
+- `status` is one word: `not-started`, `in-progress`, `partially-shipped`, `ongoing`. Evidence and caveats belong in the body, not in the metadata.
+- No dates, anywhere. When a doc was created or last changed is in git history (`git log --follow -- <file>`); a date typed into the file only goes stale.
+- Other docs carry no front matter. The roadmap has none either — its phases and "What We Have Today" *are* its status.
+- Start from the [roadmap](../planning/roadmap.md): it orders the work and links every open plan.
+- The docs site publishes the user-facing guides named in `landing/docs/src/render.js` (`DOC_MAP`) and `.github/workflows/deploy-landing.yml`; the two lists name the same files, and the site's sidebar (`landing/docs/index.html`) lists them too. To publish a doc, add it to all three. `docs/planning/` and `docs/dev/` stay on GitHub only.
+- The site build (`landing/docs/build.mjs`) gives every guide a page of its own, `/docs/<name>`, with the guide already in the HTML — so search engines can read it — and writes the sitemap. The page's title and description come from the guide's first heading and opening sentences. Guides are read from `landing/public/docs/guides/`, which the deploy workflow fills before building; a guide missing there fails the build.
+- Write links as ordinary relative paths. The site matches a link to a published doc by filename (whatever folder it is written in) and opens anything else — planning and dev docs, source files — at its place in the repository on GitHub. A doc with an equivalent page but none of its own (`api-reference.md`, `cli.md`) is mapped to that page in `DOC_ALIAS`.
+- The site's renderer works line by line, so in a published doc an inline code span and an emphasis span each stay on one line, every backtick is closed (a stray one pairs with the next one anywhere on the page), table cells hold no `|`, and lists are flat: an item indented under another is not nested.
+- `docs/reference/cli-reference.md` is generated at release time; never edit it by hand.
+- A landing page written by hand is added to the page list in `landing/docs/build.mjs` (the sitemap is written from it) and carries a canonical link for the same address. No address ends in a slash except the home page: a page that is a folder (`docs`, `live`) is served by nginx at the plain address, and its slash form redirects there. A folder page added to the site goes into the redirect rule in `landing/nginx.conf` and into `FOLDER_PAGES` in `build.mjs`, which is what the `vite` dev server goes by.
+
+---
+
 ## Further Reading
 
 - [Architecture](../architecture/architecture.md) — system overview and component responsibilities
 - [Configuration](../topics/configuration.md) — all environment variables
 - [Release Process](release.md) — versioning and publishing releases
+- [Platform Domain & Settings](platform-domain.md) — how the platform domain is stored, changed, and synced
 - [API Reference](../reference/api-reference.md) — orchestrator API endpoints
 - [CLI Guide](../reference/cli.md) — `l8b` command documentation

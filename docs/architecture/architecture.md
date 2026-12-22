@@ -111,7 +111,7 @@ All waker responses use consistent HTML templates (same in both modes):
 
 | Page | Status | Shown when |
 |---|---|---|
-| Loading | 200 (HTML) / 503 (JSON) | Container is being started |
+| Loading | 503 + `Retry-After: 5` | Container is being started; the page long-polls and reloads once it answers |
 | Error | 503 | Container failed to start (30s auto-retry) |
 | Offline | 503 | `auto_start_enabled` is disabled |
 | Not Found | 404 | Project doesn't exist or was removed |
@@ -136,9 +136,9 @@ The agent persists three files to `data/` for restart resilience:
 
 | File | Content | Updated by |
 |---|---|---|
-| `agent-state.json` | Node registration (node_id, secret, domain, wake_report_url) | `/internal/register` |
+| `agent-state.json` | Node registration (node_id, secret, domain, wake_report_url, heartbeat_url) | `/internal/register` |
 | `caddy-config.json` | Last orchestrator-pushed Caddy JSON config | `/caddy/sync` |
-| `project-meta.json` | Project ID → `auto_start_enabled` mapping | `/internal/project-meta` |
+| `project-meta.json` | Per project: auto-start flag, background flag, granted capabilities, default resource limits, path routes | `/internal/project-meta` |
 
 ### Caddy Config Merge (Agent Local Wake)
 
@@ -152,7 +152,7 @@ After waking a container, the agent rebuilds Caddy locally starting from the per
 
 ### Project Metadata Push
 
-The orchestrator pushes `auto_start_enabled` flags to agents via `POST /internal/project-meta`. Pushed on two triggers:
+The orchestrator pushes per-project metadata to agents via `POST /internal/project-meta`: the auto-start flag, whether the project is a background worker, its granted capabilities, the default resource limits, and path routes. Pushed on two triggers:
 
 1. **Route sync** — covers deploy, stop, start, custom domain changes
 2. **Settings toggle** — immediate push when `auto_start_enabled` is changed in dashboard
@@ -212,14 +212,17 @@ Orchestrator ↔ agent traffic is mutually authenticated TLS (both sides verify 
 | agent_port | INTEGER | Host port the agent API is published on (installer default 5083 → container 8443) |
 | agent_secret | TEXT | Per-node HMAC secret for agent → master wake/heartbeat |
 | region | TEXT | Optional metadata |
-| status | TEXT | `online`, `offline`, `draining`, `pending_setup` |
+| status | TEXT | `online`, `offline`, `pending_setup`, `decommissioned` |
 | total_memory | INTEGER | Bytes, reported by agent |
 | total_cpu | REAL | Cores, reported by agent |
-| memory_used | INTEGER | Bytes currently used |
-| memory_total | INTEGER | Bytes total |
-| cpu_percent | REAL | CPU usage percentage |
+| available_memory | INTEGER | Bytes free, reported by agent |
 | container_count | INTEGER | Number of containers running |
 | disk_total | INTEGER | Disk space in bytes |
+| disk_free | INTEGER | Disk free in bytes |
+| architecture | TEXT | e.g. `linux/arm64` |
+| version | TEXT | Agent version |
+| protocol_version | INTEGER | Agent wire-protocol version |
+| backup_capable | INTEGER | 1 once a project backup has succeeded on this node |
 | last_seen_at | INTEGER | Unix timestamp of last heartbeat |
 | fail_count | INTEGER | Consecutive missed heartbeats (>= 3 -> offline) |
 | created_at | INTEGER | |
@@ -238,7 +241,7 @@ Orchestrator ↔ agent traffic is mutually authenticated TLS (both sides verify 
 | mapped_port | INTEGER | Host-mapped port (assigned at runtime) |
 | container_id | TEXT | Docker container ID |
 | node_id | TEXT FK | Which node this runs on |
-| status | TEXT | `pending`, `unconfigured`, `deploying`, `running`, `stopped`, `stopping`, `error`, `degraded` |
+| status | TEXT | `pending`, `unconfigured`, `deploying`, `starting`, `running`, `stopped`, `stopping`, `importing`, `migrating`, `exporting`, `error`, `degraded`, `completed` |
 | volumes | TEXT | Volume configuration |
 | service_count | INTEGER DEFAULT 1 | Number of services (multi-service) |
 | service_summary | TEXT | Summary of services |
@@ -253,7 +256,7 @@ Orchestrator ↔ agent traffic is mutually authenticated TLS (both sides verify 
 | created_at | INTEGER | |
 | updated_at | INTEGER | |
 
-Additional tables: `users`, `deploy_tokens`, `settings`, `project_services`, `project_volumes`, `project_routes`.
+The table lists the core columns. Additional tables: `users`, `tower_sessions`, `device_codes`, `deploy_tokens`, `registries`, `settings`, `dns_records`, `project_services`, `project_volumes`, `project_routes`, `project_capabilities`, `project_github_config`, `github_connection`, `github_installations`, `demo_config`, `demo_sessions`, `demo_baseline_volumes`, `backup_points`, `image_layers`, `node_layers`.
 
 See [security.md](../topics/security.md) for the full security architecture and threat model.
 

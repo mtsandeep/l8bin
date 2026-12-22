@@ -41,7 +41,7 @@ Agents no longer need `AGENT_NODE_ID`, `AGENT_SECRET`, `AGENT_DOMAIN`, or `AGENT
 1. Agent starts with only cert paths + port
 2. Orchestrator creates node with `status = 'pending_setup'`
 3. Heartbeat auto-detects agent is up, or user clicks "Connect" in dashboard
-4. Orchestrator pushes config via `POST /internal/register` over mTLS: `{node_id, secret, domain, wake_report_url}`
+4. Orchestrator pushes config via `POST /internal/register` over mTLS: `{node_id, secret, domain, wake_report_url, heartbeat_url}`
 5. Agent persists to `data/agent-state.json` for restarts
 6. Node status set to `online`
 
@@ -53,7 +53,7 @@ This means agents are zero-config — just certs and they're ready.
 
 ### Idle State
 
-- Project exists in DB with `status = "stopped"`, has a `container_id` and `mapped_port` from last run
+- Project exists in DB with `status = "stopped"`, has a `container_id` from last run
 - Caddy has **no** per-project route — only the catch-all `*.{domain} → orchestrator`
 - If the project has a custom domain, Caddy has an explicit route: `{custom_domain} → orchestrator` with `Host` header rewritten to `{project_id}.{domain}` (and the www variant)
 
@@ -94,8 +94,8 @@ wake() receives request with Host: myapp.l8b.in
 
 **Held requests — every client class** — the request is held, not answered with a poll loop. The silent-hold budget (`WAKE_HOLD_SECS`, default 2s) applies to everyone; what differs is the fallback past it, by client class ([`classify_wake_client`](../../litebin-common/src/proxy.rs) — based on `Sec-Fetch-Dest` and `Accept`):
 
-- **Document** (browser navigation): silent hold → if ready, the real app response proxied in that one request. Past the budget: the **waiting page**, rendered once, no meta-refresh loop (the old 1s re-render restarted the spinner every second). Its JS long-polls `GET /__l8b_wake_wait` (10s abort timeout, noscript fallback refreshes 1s); the waker holds that fetch until the wake finishes, then the page performs a single `location.reload()`. If the app itself answers the poll (route already synced), the missing `X-L8b-Wake` marker header tells the JS to reload too.
-- **Asset** (browser subresource, `Sec-Fetch-Dest: style/script/image/...`): held up to **30s** past the silent budget — a cached-HTML revisit must not render unstyled while the app wakes; the asset is proxied once the app is ready. 503 on failure/timeout.
+- **Document** (browser navigation): silent hold → if ready, the real app response proxied in that one request. Past the budget: the **waiting page**, rendered once, no meta-refresh loop. Its JS long-polls `GET /__l8b_wake_wait` (10s abort timeout, noscript fallback refreshes 1s); the waker holds that fetch until the wake finishes, then the page performs a single `location.reload()`. If the app itself answers the poll (route already synced), the missing `X-L8b-Wake` marker header tells the JS to reload too.
+- **Asset** (browser subresource, `Sec-Fetch-Dest: style/script/image/...`): held up to **30s** in total — a cached-HTML revisit must not render unstyled while the app wakes; the asset is proxied once the app is ready. 503 on failure/timeout.
 - **Api** (curl, SDKs, `fetch()`/EventSource, bots): held for the silent budget (a fast wake serves the real response — also eliminating 503→retry double-POSTs), then the standard `503 + Retry-After: 5`.
 
 Wake failure (including the readiness probe failing) → error page immediately for Documents, 503 for the rest. Offline projects (auto-start disabled) return 503 **without** `Retry-After` — the app is down until a human re-enables it. All waker pages carry `X-Robots-Tag: noindex` so fetchers never cache "Starting…" as content.
@@ -109,7 +109,7 @@ A completed wake guard survives for 60s so late waiters still see the outcome in
 ### Background Wake — Local Project
 
 ```
-start_stopped_container(state, project)
+start_services(state, project)
   │
   ├─ Compare .env hash vs .env.l8bin snapshot hash
   │   ├─ SAME → docker start (fast path, instant)
@@ -122,7 +122,7 @@ start_stopped_container(state, project)
   │       └─ UPDATE projects SET status='running', container_id=?, mapped_port=?
   │
   └─ route_sync_tx.send(()) → debounced route sync task rebuilds full Caddy config with per-project route:
-      {host: "myapp.l8b.in"} → reverse_proxy → host.docker.internal:32771
+      {host: "myapp.l8b.in"} → reverse_proxy → litebin-myapp:3000
 ```
 
 See [Environment Secrets](../topics/env-secrets.md) for details on the `.env` / `.env.l8bin` snapshot system.
@@ -148,7 +148,7 @@ start_stopped_container(state, project)
   │            → inspect port → return {container_id, mapped_port}
   │   └─ UPDATE projects with new container_id + mapped_port
   │
-  └─ route_sync_tx.send(()) → debounced route sync task: Caddy gets {host: "myapp.l8b.in"} → 10.0.1.5:32771
+  └─ route_sync_tx.send(()) → debounced route sync task: Caddy gets {host: "myapp.l8b.in"} → 10.0.1.5:443
 ```
 
 ### Mode A Timeline
@@ -256,12 +256,13 @@ wake() background task
   │   ├─ Merge: keep orchestrator-pushed routes (TLS config, etc.)
   │   │         + add/update running container subdomain routes from Docker (correct ports)
   │   │         + upgrade sleeping custom domain routes for running containers to direct proxy
-  │   │   {host: "myapp.l8b.in"}          → reverse_proxy → localhost:32771  (from Docker)
-  │   │   {host: "other.l8b.in"}          → reverse_proxy → localhost:32772  (from Docker)
-  │   │   {host: "app.example.com"}       → reverse_proxy → localhost:32771  (upgraded from sleeping CD)
-  │   │   {host: "www.app.example.com"}   → reverse_proxy → localhost:32771  (upgraded from sleeping CD)
-  │   │   {host: "sleeping.example.com"} → reverse_proxy → localhost:8443  (Host rewrite, still sleeping)
-  │   │   {host: "*.{domain}"}            → reverse_proxy → localhost:{agent_port}  (wake handler)
+  │   │   {host: "myapp.l8b.in"}          → reverse_proxy → litebin-myapp:3000  (from Docker)
+  │   │   {host: "other.l8b.in"}          → reverse_proxy → litebin-other:3000  (from Docker)
+  │   │   {host: "app.example.com"}       → reverse_proxy → litebin-myapp:3000  (upgraded from sleeping CD)
+  │   │   {host: "www.app.example.com"}   → reverse_proxy → litebin-myapp:3000  (upgraded from sleeping CD)
+  │   │   {host: "sleeping.example.com"} → reverse_proxy → litebin-agent:8444  (Host rewrite, still sleeping)
+  │   │   {host: "*.{domain}"}            → static 502 (master Caddy's handle_response
+  │   │                                     fallback catches it and triggers the waker)
   │   ├─ POST /load to local Caddy Admin API
   │   └─ Save updated config to data/caddy-config.json
   │
@@ -339,17 +340,19 @@ The waker code is unchanged — it always extracts the subdomain from the Host h
   "match": [{ "host": ["app.example.com"] }],
   "handle": [{
     "handler": "reverse_proxy",
-    "upstreams": [{ "dial": "litebin-orchestrator:3000" }],
+    "upstreams": [{ "dial": "litebin-orchestrator:5080" }],
     "headers": { "request": { "set": { "Host": ["myapp.l8b.in"] } } }
   }]
 }
 ```
 
+In Mode A this route dials the orchestrator; in Mode B the agent's route dials its own internal wake server (`litebin-agent:8444`) instead.
+
 **Running custom domain** (no rewrite, direct proxy):
 ```json
 {
   "match": [{ "host": ["app.example.com"] }],
-  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.1.5:32771" }] }]
+  "handle": [{ "handler": "reverse_proxy", "upstreams": [{ "dial": "10.0.1.5:443" }] }]
 }
 ```
 
@@ -370,7 +373,7 @@ The switch from sleeping → running route happens automatically when `sync_rout
 | `POST /containers/recreate` | Remove old, create fresh (no pull), reads `.env`, writes `.env.l8bin` snapshot + `metadata.json`, auto-assign port, waits for readiness, return `{container_id, mapped_port}` |
 | `POST /containers/run` | Pull image + create + start, auto-assign port, return `{container_id, mapped_port}` |
 | `POST /caddy/sync` | Accept Caddy JSON config, persist to `data/caddy-config.json`, push to local Caddy Admin API |
-| `POST /internal/register` | Receive config from orchestrator (mTLS auth): `{node_id, secret, domain, wake_report_url}`. Persists to `data/agent-state.json`. |
+| `POST /internal/register` | Receive config from orchestrator (mTLS auth): `{node_id, secret, domain, wake_report_url, heartbeat_url}`. Persists to `data/agent-state.json`. |
 | `GET /health` | Report node resource usage, no registration needed |
 | `fallback()` | Catch-all wake handler — starts stopped containers, rebuilds local Caddy |
 
@@ -393,11 +396,13 @@ Background wake fails (Docker error, timeout, image gone)
   │
   ├─ guard.finish(false) — held requests and wait-endpoint polls
   │   get the error page immediately ("Failed to start the website.
-  │   Retrying in 30 seconds..." — the waiting page swaps it in place)
-  ├─ Lock stays held (NOT removed)
-  ├─ Auto-cleanup spawned: remove guard + lock after 60s
+  │   Retrying in 30 seconds...")
+  ├─ Orchestrator: the failure is remembered for 60s — repeat visits get the
+  │   error page instead of a new wake; the guard is removed after 60s
+  ├─ Agent: the failed wake lock is removed by the next request (which gets
+  │   the error page), so the visit after that starts a fresh wake
   │
-  After 60s → guard auto-removed → next request tries fresh wake
+  After the failure window → next request tries a fresh wake
 ```
 
 ### Master is down during agent wake (Mode B)
@@ -425,9 +430,9 @@ When master comes back up:
 |---|---|---|
 | Docker daemon restarts, port drifts | Waker inspects actual port, updates DB, resyncs Caddy | Container uses `docker start` (preserves port); if stale, rebuild catches it |
 | Container pruned on agent | Remote start fails → falls back to recreate with stored image | Recreate from `metadata.json` + `.env` (no master needed) |
-| Wake fails entirely | Error page (held requests get it immediately; guard auto-clears after 60s) | Same |
+| Wake fails entirely | Error page (held requests get it immediately; guard auto-clears after 60s) | Error page; the failed wake lock is removed on the next request |
 | Concurrent requests during wake | Single-flight dedup — all hold on the same WakeGuard, all served when the app is ready | Same |
-| Background wake hangs | 60s timeout, then treated as failure | Same |
+| Background wake hangs | 60s timeout (300s for a remote compose stack), then treated as failure | Same |
 | Master is down | N/A (master IS the waker) | Agent handles locally, reports to master on recovery |
 | Sleeping custom domain wake | Caddy Host rewrite → waker extracts subdomain → wakes | Same — Caddy Host rewrite → agent waker extracts subdomain |
 | Www variant of sleeping custom domain | Same Host rewrite as canonical domain (no redirect while sleeping) | Same |
@@ -454,7 +459,7 @@ The merge logic:
 - Add/update running container subdomain routes from Docker API (correct ports)
 - **Upgrade** sleeping custom domain routes for running containers: detect routes with `headers.request.set.Host` matching a running container's subdomain, replace with direct proxy (no Host rewrite, correct port)
 - Keep sleeping custom domain routes for containers that are still stopped
-- Append the catch-all `*.{domain}` → wake handler
+- Append the catch-all `*.{domain}` as a static 502 responder (master Caddy's handle_response fallback catches it and triggers the waker)
 - Push to Caddy + save updated config
 
 When the orchestrator pushes a new config (via `/caddy/sync`), it replaces the persisted file entirely. This corrects any drift (e.g., removed custom domains, changed upstreams).
@@ -488,7 +493,7 @@ request held (2s silent) → app response proxied directly
 
 ### Why not proxy through the orchestrator?
 
-Previously, all multi-service traffic went through the orchestrator so it could health-check services on every request. This broke WebSocket, gRPC, SSE, and other non-HTTP protocols. With direct Caddy→container routing, all protocols work. Service health is handled by Docker's `restart: unless-stopped` policy.
+All multi-service traffic goes directly from Caddy to the public service container, so WebSocket, gRPC, SSE, and other non-HTTP protocols work natively. Service health is handled by Docker's `restart: unless-stopped` policy.
 
 ### Multi-Service Wake vs Single-Service Wake
 
@@ -547,7 +552,8 @@ Caddy (master)
        ├─ Parse each line, extract request.host
        ├─ Collect unique hosts in HashSet (deduped)
        └─ Every 60s → UPDATE projects SET last_active_at = now
-            WHERE status = 'running'
+            WHERE is_background = 0
+              AND status = 'running'
               AND auto_stop_enabled = 1
               AND (id IN (...) OR custom_domain IN (...))
 ```
@@ -656,7 +662,7 @@ The activity tracker extracts `request.host`, strips the port if present, and ad
 |---|---|---|
 | Janitor interval | 5 minutes | Orchestrator env: `JANITOR_INTERVAL_SECS` |
 | Auto-stop timeout | 15 minutes | Per-project: `auto_stop_timeout_mins` |
-| Auto-stop enabled | Yes (opt-in per project) | Per-project: `auto_stop_enabled` |
+| Auto-stop enabled | Yes (default on; opt-out per project) | Per-project: `auto_stop_enabled` |
 
 ### Decision Flow
 
@@ -664,16 +670,20 @@ The activity tracker extracts `request.host`, strips the port if present, and ad
 Janitor runs every 5 minutes
   │
   ├─ SELECT * FROM projects
-  │   WHERE status = 'running'
+  │   WHERE is_background = 0
+  │     AND status = 'running'
   │     AND auto_stop_enabled = 1
-  │     AND last_active_at < (now - auto_stop_timeout_mins)
+  │   (idle filter applied per project: last_active_at older than
+  │   auto_stop_timeout_mins, or NULL, counts as idle)
   │
-  ├─ For each idle project (local or via the node agent over mTLS):
-  │   ├─ docker stop {container_id} — the container is KEPT (fast `docker start` wake);
-  │   │   only the Docker-observation proxy sidecar (if present) is removed
-  │   ├─ UPDATE projects SET status = 'stopped'  (container_id kept)
-  │   └─ Send route_sync signal → Caddy removes the per-project route
-  │       (DNS sync is skipped — no Cloudflare API calls during periodic checks)
+  ├─ UPDATE projects SET status = 'stopped' for each idle project
+  │   (container_id kept, mapped_port cleared)
+  ├─ Sync Caddy directly — stopped projects are excluded, so requests hit
+  │   the waker instead of a dead upstream
+  │   (DNS sync is skipped — no Cloudflare API calls during periodic checks)
+  ├─ For each idle project (local docker stop or via the node agent over mTLS):
+  │   the container is KEPT (fast `docker start` wake); only the
+  │   Docker-observation proxy sidecar (if present) is removed
   │
   └─ Log: "janitor: container stopped (idle)" per project
 ```

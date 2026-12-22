@@ -26,7 +26,7 @@ All capability changes take effect on the next container **recreate**. Grants an
 Publishes explicit `HOST:CONTAINER` Compose ports directly on the host (`0.0.0.0`). Required for non-HTTP services that external clients must reach on a real node port — databases (`"3306:3306"`), game servers (`"25565:25565/udp"`).
 
 - **Risk:** medium — opens host ports and can conflict with other services; [LiteBin-reserved ports](faq.md#litebin-reserved-ports-even-with-allow-raw-ports) are always blocked.
-- **Avoid it when you can:** services inside the stack reach each other over the managed network without any mapping. Container-only syntax (`"8080"`) never publishes and never needs the capability. The deploy prompt can rewrite your mappings for you ("Remove host ports"; CI: `--strip-host-ports"), and the Settings → Capabilities tab offers the same fix on the raw-ports card for an already-deployed project — see [Why is my deploy asking for raw-ports?](faq.md#why-is-my-deploy-asking-for-raw-ports-host-ports).
+- **Avoid it when you can:** services inside the stack reach each other over the managed network without any mapping. Container-only syntax (`"8080"`) never publishes and never needs the capability. The deploy prompt can rewrite your mappings for you ("Remove host ports"; CI: `--strip-host-ports`), and the Settings → Capabilities tab offers the same fix on the raw-ports card for an already-deployed project — see [Why is my deploy asking for raw-ports?](faq.md#why-is-my-deploy-asking-for-raw-ports-host-ports).
 - **Revoke:** running containers keep their existing bindings until the next recreate, which then requires the capability again — a revoked-and-stopped project will not start until re-granted.
 
 ### Docker observation (`docker-observe`)

@@ -30,12 +30,12 @@ When you run `cargo-release`, it:
 2. Bumps the version in **all** `Cargo.toml` files
 3. Updates `Cargo.lock` and `npm/package.json` (the `l8bin-mcp` shim version)
 4. Commits: `chore: release v<version>`
-5. Creates git tag `v<version>`
-6. Pushes the commit and tag to remote
+5. Creates git tag `v<version>` locally (`release.toml` sets `push = false`)
+6. **You push** the commit and tag (`git push --follow-tags`) — nothing is published until you do
 7. The `release.yml` GitHub Action picks up the tag and builds all artifacts
 8. The `publish-npm.yml` workflow publishes the `l8bin-mcp` npm shim with the same version (via npm Trusted Publishing — no token secret; prereleases are skipped). It chains on the Release workflow via `workflow_run`, because releases created with `GITHUB_TOKEN` do not fire `release` events
 
-**You do not need to manually tag commits or edit the changelog header.** `cargo-release` handles everything.
+**You do not need to manually tag commits or edit the changelog header.** `cargo-release` handles the changelog, the versions, the commit, and the tag; pushing is the one step left to you.
 
 ## Changelog
 
@@ -137,6 +137,8 @@ The GitHub Action (`release.yml`) builds on tag push (`v*`):
 | Dashboard (tar.gz + zip) | Static assets |
 | Docker images (`mtsandeep/l8bin:<tag>-orchestrator`, `-agent`, `-dashboard`) | linux amd64, linux arm64 |
 | Manual Docker Compose bundle (`docker-compose.yml`, `env.example`, `Caddyfile`) | Version-stamped release assets |
+| Generated docs (`openapi.json`, `cli-reference.md`, `llms-full.txt`) | Produced from the release binaries; the docs site and agents read them from the release |
+| `checksums.txt`, `install.sh`, `install-windows.ps1` | SHA-256 sums for every asset, and the installer scripts |
 
 ### Docker Hub repository
 
@@ -145,8 +147,8 @@ The `publish-images` job pushes the runtime images to the public Docker Hub repo
 ## Version in running services
 
 - **CLI**: `l8b --version`
-- **Orchestrator**: `GET /health` returns `{ version: "0.1.1" }`
-- **Agent**: `GET /health` returns `{ version: "0.1.1" }` in the `HealthReport`
+- **Orchestrator**: `GET /meta` returns `version` (`GET /health` returns only `{ status }`)
+- **Agent**: `GET /health` returns `version` in the `HealthReport`
 
 All use `env!("CARGO_PKG_VERSION")` which is set at compile time from the workspace version.
 

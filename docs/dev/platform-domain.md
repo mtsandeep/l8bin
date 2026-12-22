@@ -58,16 +58,18 @@ Two paths, for when the dashboard is reachable or not:
 
 ## DNS record ledger
 
-Every Cloudflare record LiteBin creates is recorded in the `dns_records` table (name → record ID + zone; [`orchestrator/src/dns_ledger.rs`](../../orchestrator/src/dns_ledger.rs)). All deletion decisions — stale-record cleanup during syncs and *Remove + delete records* — are made from this ledger, never by suffix-sweeping the zone: records you created yourself (e.g. `mail.{domain}` at a zone apex) are never touched. Rows carry the zone because sync is zone-aware: custom-domain records live in their own zone and are compared/re-pointed there. A "record does not exist" (81047) response drops the stale row silently.
+Every Cloudflare record LiteBin creates is recorded in the `dns_records` table (name → record ID + zone; [`orchestrator/src/dns_ledger.rs`](../../orchestrator/src/dns_ledger.rs)). All deletion decisions — stale-record cleanup during syncs and *Remove + delete records* — are made from this ledger, never by suffix-sweeping the zone: records you created yourself (e.g. `mail.{domain}` at a zone apex) are never touched. Rows carry the zone because sync is zone-aware: custom-domain records live in their own zone and are compared/re-pointed there. A "record does not exist" (81044) response drops the stale row silently.
 
 ## API surface
 
-Routes in [`orchestrator/src/routes/global_settings/`](../../orchestrator/src/routes/global_settings) (`mod.rs`, `domain_job.rs`, `dns_ops.rs`), admin scope:
+Routes in [`orchestrator/src/routes/global_settings/`](../../orchestrator/src/routes/global_settings) (`mod.rs`, `domain_job.rs`, `dns_ops.rs`, `split_dns.rs`), admin scope:
 
 | Method | Path | Role |
 |---|---|---|
 | `GET` | `/settings` | Live domain + `tryout` flag |
 | `PATCH` | `/settings` | Rejects `domain`; dashboard subdomain → sync routes + re-register agents |
+| `POST` | `/settings/sync-dns` | Reconcile Cloudflare records for the platform domain and project custom domains |
+| `POST` | `/settings/cleanup-dns` | Delete the records LiteBin created (per its ledger); user-created records are left alone |
 | `POST` | `/settings/domain/preflight` | `{ domain, routing_mode?, cf creds? }` → `{ ok, errors[], warnings[], checks[], plan? }` |
 | `POST` | `/settings/domain/apply` | `{ domain, acknowledge_dns?, sslip?, routing_mode?, cf creds? }` → `{ job_id }` (409 if a job is pending/running) |
 | `GET` | `/settings/domain/jobs/active` | The running/pending job, if any (re-attach after reload) |
@@ -76,6 +78,7 @@ Routes in [`orchestrator/src/routes/global_settings/`](../../orchestrator/src/ro
 | `GET` | `/settings/domain/sslip` | The server's sslip.io domain (null when the IP is unknown) |
 | `POST` | `/settings/domain/retire-previous` | Retire the grace-window domain now |
 | `POST` | `/settings/cloudflare/validate` | Validate typed-or-saved CF credentials |
+| `GET` / `PUT` | `/settings/split-dns` | Same-host reachability (split DNS): status, and enable / disable the sidecar — see [same-host-reachability.md](../architecture/same-host-reachability.md) |
 
 Job steps, in order: `prepare_routes` (stage alongside) → `prepare_verify` (15s sanity when acked / 3-min wait otherwise) → `persist` (domain + grace bookkeeping) → `routes` → `agents` → `agent_caddy` → `dns` (CF sync; `Skipped` in master_proxy) → completed.
 

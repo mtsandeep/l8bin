@@ -1,5 +1,6 @@
-> **Status: TODO list — publishing l8bin-mcp to registries** · verified 2026-10-13
-
+---
+status: in-progress
+---
 # Publishing l8bin-mcp
 
 npm publishing is automated: `publish-npm.yml` runs when the Release workflow

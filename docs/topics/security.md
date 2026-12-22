@@ -110,8 +110,8 @@ Production installs distribute the same agent cert bundle to every worker via `b
 | `security_opt` | `no-new-privileges` |
 | `pids_limit` | 4096 |
 | `log_config` | max-size 10m, max-file 3 |
-| `memory` | 256 MiB default, per-project override |
-| `nano_cpus` | 0.5 cores default, per-project override |
+| `memory` | 1 GiB default (256 MiB on hosts with under 1 GiB RAM), per-project override |
+| `nano_cpus` | 1.0 cores default (0.5 on those hosts), per-project override |
 | `network_mode` | Managed project bridge by default; approved background services may use `host` |
 | `restart_policy` | `no` (orchestrator manages lifecycle) |
 
@@ -190,8 +190,8 @@ Agent → orchestrator wake reports use two security layers:
 
 | Resource | Default | Per-project | Config |
 |---|---|---|---|
-| Memory | 256 MiB | Yes | `memory_limit_mb` in deploy request |
-| CPU | 0.5 cores | Yes | `cpu_limit` in deploy request |
+| Memory | 1 GiB (256 MiB on hosts with under 1 GiB RAM) | Yes | Platform default in Settings; `memory_limit_mb` in deploy request |
+| CPU | 1.0 cores (0.5 on those hosts) | Yes | Platform default in Settings; `cpu_limit` in deploy request |
 | Processes | 4096 | No | `pids_limit` |
 | Auto-stop | 15 min idle | Yes | `auto_stop_timeout_mins` per project |
 

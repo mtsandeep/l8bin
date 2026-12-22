@@ -24,7 +24,7 @@ The CLI scans the project root for files matching `.env*` (excluding `.env.examp
 
 ### 2. How Files Reach the Build
 - **Dockerfile builds**: the selected files are re-included in the Docker build context via a transient `<Dockerfile>.dockerignore` (removed after the build). Your files themselves are never touched. Note that a `COPY . .` in your Dockerfile **does bake them into image layers** — keep real secrets in runtime env (below).
-- **Railpack builds** (no Dockerfile): the selected files are parsed and passed to Railpack as native build-time env. Values are supplied to build steps via BuildKit secret mounts and are **never written to the image or its layers**.
+- **Railpack builds** (no Dockerfile): the selected files are parsed and passed to Railpack as build-time env — names on the command line, values through the CLI's environment. LiteBin itself writes none of them into the image; keep real secrets in runtime env (below).
 
 ### 3. Multi-Service (compose) Builds
 - Services built by Railpack receive the union of root and service-directory env vars.

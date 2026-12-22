@@ -6,7 +6,7 @@ LiteBin supports running across multiple servers (nodes). One server acts as the
 
 - A master server set up via `curl -fsSL https://l8b.in | bash`
 - One or more agent servers (any Linux box — the installer sets up Docker if it's missing)
-- Root CA certificates generated during master setup (used for mTLS between master and agents)
+- A cert bundle from the master (printed by the master installer's *Multi-server certs* step; `bash -s certs` shows it again) — used for mTLS between master and agents
 
 ## Adding an Agent
 
@@ -15,20 +15,18 @@ LiteBin supports running across multiple servers (nodes). One server acts as the
 curl -fsSL https://l8b.in | bash -s agent
 ```
 
-The installer will prompt for:
+The installer prompts for:
 
 | Prompt | Description | Default |
 |--------|-------------|---------|
-| Master dashboard URL | Your master's dashboard URL (e.g. `https://l8bin.example.com`) | — |
-| Node name | A name for this worker (e.g. `worker-1`) | — |
-| Agent port | Host port for the agent | `5083` |
-| Cert bundle | Paste the cert bundle from the master's multi-node setup | — |
+| Agent API port | Host port the master uses to reach this agent | `5083` |
+| Cert bundle | The base64 bundle printed by the master. To show it again, run the installer on the master with `certs --show-bundle` | — |
 
-This installs the agent binary, generates mTLS certs (signed by the master's Root CA), and starts:
+This installs the agent binary, unpacks the cert bundle, and starts:
 - **Agent app** — API server on container port 8443 (mTLS, orchestrator-only); the installer publishes it on host port **5083**
 - **Agent Caddy sidecar** — Reverse proxy on ports 80/443 (handles app traffic)
 
-After setup, register the node on the master: **Dashboard → Nodes → Add Node**, enter the node name and the worker's public IP, then click **Connect**. You can also start here — **Add Node** shows the install command to copy.
+Register the node on the master: **Dashboard → Nodes → Add Node** — enter a name and the worker's IP (the install command is shown there, pinned to the master's version), then click **Add agent** to verify and register the agent.
 
 ### Regenerating certificates
 
@@ -88,7 +86,7 @@ This is essentially what Cloudflare DNS mode automates — the manual version re
 
 Limitations of manual DNS without Cloudflare:
 - No automatic DNS record management
-- On-demand TLS requires a permission endpoint — the orchestrator pushes the agent's own `/internal/caddy-ask` endpoint by default (works without master), or the orchestrator's `/caddy/ask` endpoint if configured (requires master reachable from agent)
+- On-demand TLS uses the agent's own `/internal/caddy-ask` permission endpoint (Docker network only) — it needs no contact with the master
 - Custom domains need manual DNS setup per domain
 
 ## Agent Independence
@@ -139,7 +137,7 @@ Agent Caddy ←------------------------→ Agent API
 - **Port 80/443 (HTTPS)**: User-facing traffic. In master_proxy mode, master Caddy proxies to agent Caddy here.
 - **Port 8444 (HTTP, internal only)**: Agent Caddy ↔ Agent wake handler and on-demand TLS permission endpoint. Plain HTTP, no TLS — only reachable from the Docker network, not exposed on the host. Serves two purposes:
   1. Wake trigger for sleeping containers (cloudflare_dns mode)
-  2. On-demand TLS permission check via `/internal/caddy-ask` — returns 200 for subdomains of the configured domain and known custom domain routes, 403 otherwise
+  2. On-demand TLS permission check via `/internal/caddy-ask` — returns 200 for the subdomain of a project registered on this node and for hosts with a route in the current config, 403 otherwise
 
 ## Request Flow (Master Proxy Mode)
 
@@ -231,14 +229,14 @@ User → Agent Caddy (SNI=myapp.l8b.in)
      → No matching cert in load_pem (agent cert has SAN=agent, not *.l8b.in)
      → On-demand TLS triggers
      → Caddy calls permission endpoint: GET http://litebin-agent:8444/internal/caddy-ask?domain=myapp.l8b.in
-     → Permission check: is myapp.l8b.in a subdomain of the configured domain? → Yes → 200 OK
+     → Permission check: is myapp.l8b.in the subdomain of a project on this node? → Yes → 200 OK
      → Caddy provisions cert via ACME (Let's Encrypt, HTTP-01 challenge on port 80)
      → Cert cached, served for future requests
 ```
 
 | Domain type | Permission check | Allowed? |
 |---|---|---|
-| `{project_id}.{domain}` | Subdomain of configured domain | Yes |
+| `{project_id}.{domain}` | Subdomain of a project registered on this node (background workers excluded) | Yes |
 | Custom domain (e.g. `app.mycompany.com`) | Has a route in current Caddy config (pushed by orchestrator) | Yes |
 | Arbitrary domain | Neither check passes | No |
 
@@ -308,7 +306,7 @@ The agent reports its IP in every `/health` response. The orchestrator only writ
 3. Set `ROUTING_MODE=cloudflare_dns`
 4. Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID` in master `.env`
 5. Ensure `PUBLIC_IP` is set correctly (auto-detected at startup, or set manually in `.env` if behind NAT)
-6. Create DNS-only A records for `{DASHBOARD_SUBDOMAIN}.{domain}` and `{POKE_SUBDOMAIN}.{domain}` pointing to master IP
+6. Create DNS-only A records for `{DASHBOARD_SUBDOMAIN}.{domain}` and `{POKE_SUBDOMAIN}.{domain}` pointing to master IP (needed to reach the dashboard; the DNS sync keeps them current afterwards)
 7. Do NOT create a wildcard (`*`) record — app subdomains are managed automatically via the Cloudflare API
 8. Ensure all agents are reachable from the internet on port 80/443
 
@@ -320,6 +318,54 @@ The agent reports its IP in every `/health` response. The orchestrator only writ
 5. Ensure agent ports 80/443 are open on the firewall
 
 ---
+
+## Moving a Project to Another Node (Migration)
+
+Migration moves a project between nodes of the **same** master — for rebalancing, server upgrades, or getting projects off the master. Dashboard: project settings → **Migrate to node** → pick the target. API:
+
+```
+POST /projects/{id}/migrate   { "target_node_id": "<node>", "migrate_volumes": true }
+                             → 202 { message, warnings[], status: "migrating" }
+```
+
+There is no CLI command. The project shows as **Migrating** until the background job finishes; reconciliation leaves it alone meanwhile.
+
+**What happens, in order:**
+
+1. Stop the project on the source node.
+2. Transfer the project directory — `compose.yaml`, metadata, `.env`, and relative bind-mount data.
+3. Transfer named volumes, if `migrate_volumes` is set.
+4. Transfer uploaded `sha256:` images (docker save → load). Registry images are never transferred; the target pulls them.
+5. Remove the source containers, network, and project directory. **Source volumes are left in place.**
+6. Point the project at the target node and clear its container state.
+7. Start it on the target, then refresh agent metadata and rebuild routes.
+
+**Rules:**
+
+- The target must be online and different from the source; the project must not be deploying, migrating, exporting, or stopping (`409`).
+- `migrate_volumes` defaults to `false` in the API; the dashboard's **Move volume data** checkbox is on by default. With it off, named volumes start empty on the target.
+- **Cross-architecture moves** with uploaded `sha256:` images are rejected (`400`) — redeploy from source on the target instead. With registry images they are allowed with a warning: the images must be multi-arch.
+- A volume that fails to transfer is **skipped** — the orchestrator logs it and the migration continues, so that volume starts empty on the target. Check the orchestrator log after migrating a project with several volumes. Any other failure stops the migration and marks the project `error`.
+- The 202 response lists `warnings` for data that does not travel: anonymous volume mounts (name them in compose to persist), absolute bind mounts (their data stays on the source server), and raw host ports (which will bind on the target node).
+- `.env` travels inside the project directory.
+- In `master_proxy` mode Caddy is rebuilt from the database; in Cloudflare DNS mode the project's A record is re-pointed at the target's IP. With manual DNS, re-point the records yourself.
+
+**Limits:** each transfer is a single tar stream over the mTLS channel with no resume — a failed transfer starts over — and is bounded by a 30-minute per-request timeout. That makes the practical ceiling roughly 20 GB on a 100 Mbps link (more on faster links). The project is stopped for the whole transfer, so large volumes mean noticeable downtime.
+
+## Duplicating a Project
+
+Duplication creates an independent copy — a staging twin, a template project, or a snapshot before a risky change — and never touches the source. Dashboard: project settings → **Duplicate…**. API:
+
+```
+POST /projects/{id}/duplicate
+  { "new_id": "my-app-staging", "name": "My App (staging)", "target_node_id": "<node>",
+    "copy_volumes": true, "include_env": true, "start_after": true }
+```
+
+- `new_id` defaults to `{id}-copy`; a taken id gets a numeric suffix. The new project's subdomain follows the new id.
+- `target_node_id` defaults to the source's node — a same-node copy is allowed.
+- `copy_volumes`, `include_env`, and `start_after` all default to `true`. A duplicate is meant to be runnable, so `.env` is carried unless you turn it off.
+- Architecture rules match migration: cross-arch with uploaded images is rejected; cross-arch with registry images warns. Raw host ports produce a warning — the copy binds the same host port(s) on its node.
 
 ## Moving Projects to Another Master (Export / Import)
 
@@ -337,10 +383,14 @@ full (cold) project backup.
    *Import from bundle* page lists them).
 3. On the **target** master: *Import from bundle* (archive icon in the
    toolbar) or plain API:
-   `curl -X POST https://target/imports -H 'Content-Type: application/json' \
-   -d '{"file":"app.l8b.tar.gz","target_node_id":"local"}'`
-   — optionally with `new_id` (taken ids get a `-2` suffix), `name`,
-   `include_env`, `include_volumes`, `start_after_import`.
+
+```bash
+curl -X POST https://target/imports -H 'Content-Type: application/json' \
+  -d '{"file":"app.l8b.tar.gz","target_node_id":"local"}'
+```
+
+Also accepts `new_id` (taken ids get a `-2` suffix), `name`, `description`,
+`include_env`, `include_volumes`, `start_after_import`, `delete_after_import`.
 4. Repeat per project, then decommission the old master.
 
 Export toggles: `include_volumes` (named-volume data), `include_env`
@@ -357,7 +407,25 @@ unless another project already holds them); re-point the custom domain's DNS
 at the new master. Deploy tokens and GitHub links do not transfer; re-link
 them on the target. `.env` travels inside the bundle unless excluded at
 export — treat the file as a secret. Same-node staging copies without any
-bundle: project settings → **Duplicate…**.
+bundle: project settings → **Duplicate…** (see above).
+
+**Encryption:** pass `age_recipient` (an `age1…` public key) and the archive
+is encrypted as it is written, landing as `{id}-{date}.l8b.tar.gz.age`.
+Decrypt it before import.
+
+**Bundle format (flat, manifest v4):** one gzip'd tar — `manifest.json` (the
+project's durable settings, services, volumes, routes, capabilities, and
+image list), then flat `project/`, `volumes/<name>/`, and `images/` trees,
+then `manifest.footer.json` with a SHA-256 and size for each tree. Import
+accepts this format only. Details: [Image layers](image-layers.md).
+
+**API:** `POST /projects/{id}/export` takes `include_env`, `include_volumes`,
+`include_images` (all default true) and optional `age_recipient`; it returns
+202 and runs as a job polled at `GET /exports/jobs/{id}`. `GET /exports`
+lists finished bundles, `GET /exports/{file}` downloads one,
+`DELETE /exports/{file}` removes one. On the target, `POST /imports` imports
+a file already in `imports/`, `POST /imports/upload` streams one up, and
+`GET /imports` lists what is waiting.
 
 ---
 

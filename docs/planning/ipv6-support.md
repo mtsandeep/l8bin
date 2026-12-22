@@ -1,12 +1,13 @@
-> **Status: M1a shipped (0.4.18) and verified on t1 — M1b/M2/M3 not started** · code audit verified 2026-10-28
-
+---
+status: partially-shipped
+---
 # IPv6 / IPv6-only Support
 
 First-class IPv6 support across three tiers: (1) correct behavior on any host where Docker IPv6 is enabled, (2) installable on IPv6-only VPSes (the cheapest tier: Vultr $2.50, Hetzner v6-only, free tiers), (3) IPv6 nodes + AAAA routing in multi-server. No competing self-hosting PaaS (Coolify, Dokploy, CapRover) supports IPv6-only today — the ecosystem answer is "add an IPv4" ([representative thread](https://community.n8n.io/t/self-hosted-n8n-on-coolify-in-a-hetzner-vps-cant-connect-to-google-services/83245/9)).
 
 ---
 
-## Case study that drove this (2026-10-28, Vultr t1)
+## Case study that drove this (Vultr t1)
 
 IPv6-only VPS, full install required five manual host fixes:
 
@@ -18,101 +19,44 @@ IPv6-only VPS, full install required five manual host fixes:
 | Installer IP detection | Tryout domain built from the **NAT64 gateway's** IPv4 (`159-69-108-193.sslip.io`) | `set-domain` + `.env` to dashed-IPv6 sslip host |
 | Dashboard proxy | 502s — nginx binds `0.0.0.0:80`, orchestrator dials AAAA-first with no fallback | patched `nginx.conf` `listen [::]:80;` (local only) |
 
-Final state works; the nginx patch and compose/network/daemon tweaks are all clobbered by the next installer update (see §5). t1 remains as the test rig for this track.
+Final state works; the nginx patch and compose/network/daemon tweaks are all clobbered by the next installer update (see the installer bullet under *What is still open*). t1 remains as the test rig for this track.
 
 Key runtime discovery: on IPv6-enabled Docker networks, names resolve **AAAA-first**; our Rust clients dial the AAAA and do **not** fall back to A, while most listeners bind IPv4-only. That mismatch — not anything IPv6-specific — is the root defect class for M1.
 
 ---
 
-## Code audit findings
+## What shipped in M1a
 
-Zero `"AAAA"`, `Ipv6Addr`, `ipv6`, or `daemon.json` matches anywhere in the Rust codebase or installer. Everything IPv4-shaped:
+- **Address-family fallback for every internal HTTP client.** `litebin-common/src/net.rs` holds an IPv4-first resolver and a shared `client_builder()`. On an IPv6-enabled Docker network names resolve AAAA-first and stock reqwest does not fall back to A; the resolver merges both families so a refused one falls through to the other. It is wired into the orchestrator and agent `proxy_client`s, the Caddy admin client, and the per-node agent clients — including `resolve_node_addr`. **New clients must use `client_builder()`, not `reqwest::Client::new()`.**
+- **Dual-stack binds.** `HOST` defaults to `[::]`, the agent's listeners use `wildcard_addr()` (dual-stack, falling back to `0.0.0.0` when the kernel has no IPv6), and the dashboard nginx listens on `[::]:80` as well as `:80`. The Caddy admin listener was already dual-stack.
+- **Readiness accepts either family.** `wait_for_network_ready` takes `GlobalIPv6Address` as well as the IPv4 address.
+- **FAQ host-prep guide** for IPv6-only VPSes ([faq.md](../topics/faq.md)).
 
-### 1. HTTP clients — no address-family fallback anywhere
+The IPv6-only VPS (t1) acceptance run is folded into M2 below.
 
-No reqwest client in orchestrator/agent/common sets `happy_eyeballs`, `dns_resolver`, or any resolver option (the only custom resolver in the repo is the CLI's `LocalhostAware`, [cli/src/http.rs:50](../../cli/src/http.rs) — precedent to copy).
+## What is still open
 
-Victims on an IPv6-enabled network (dial by container name → AAAA-first → target is v4-only):
+Grouped by layer; each item is picked up by a milestone below.
 
-| Client | Dials | Breaks |
-|---|---|---|
-| `proxy_client` (orchestrator [main.rs:359](../../orchestrator/src/main.rs), `reqwest::Client::new()`, zero config) | `dashboard:80`, `litebin-{id}:{port}`, readiness probes | dashboard proxy (observed 502 on t1), every project waker/probe dial |
-| `proxy_client` (agent [main.rs:102](../../agent/src/main.rs)) | `litebin-{id}:{port}` | agent-side wake + readiness probes |
-| `CaddyClient` ([litebin-common/src/caddy.rs:21](../../litebin-common/src/caddy.rs)) | `localhost:2019` / `caddy:2019` | route sync push (observed on t1) — admin binds `0.0.0.0:2019` |
-| per-node `build_node_client` ([nodes/client.rs:49](../../orchestrator/src/nodes/client.rs)) | `{node.host}:{agent_port}` | all agent control traffic on IPv6-first DNS |
-| `build_remote_proxy_client` ([client.rs:72](../../orchestrator/src/nodes/client.rs)) | `resolve_node_addr` [client.rs:96-102](../../orchestrator/src/nodes/client.rs) takes **first** `lookup_host` answer only and pins it via `.resolve("agent", addr)` | silently pins the wrong family for the master→agent mTLS proxy |
-| `wake_wait.rs` readiness probes ([litebin-common/src/wake_wait.rs:133](../../litebin-common/src/wake_wait.rs)) | `http://{container:port}/` | deploys/wakes never go ready (v6 name, v4-only app) |
+- **Address formatting — no bracket helpers.** `format!("{}:{}", host, port)` and `host.split(':').next()` sites still assume IPv4: `agent_base_url` and the remote upstream dials (`orchestrator/src/nodes/client.rs`, `routing_helpers.rs`), direct-upload base URLs (`routes/images.rs`, `cli/src/upload.rs`), the agent-caddy ask endpoint, Host-header port stripping in the wakers and heartbeat code, registry host parsing, and `localhost` special cases with no `::1`. The GitHub webhook reachability scan is IPv4-literal-only.
+- **Public-IP detection is IPv4-only.** `detect_public_ip()` queries IPv4-only providers, so `public_ip` stays empty on an IPv6-only host — DNS sync is skipped and direct upload is disabled. Escape hatches today: `PUBLIC_IP` / `AGENT_PUBLIC_IP`, the `dns_target` setting, manual `set-domain`.
+- **The DNS layer is A-only.** Record type `"A"` is hard-coded in the Cloudflare sync and the domain job; the `dns_records` ledger has no record-type column; preflight string-compares against an IPv4-only expected value. Orange-cloud proxied records work in front of Caddy's on-demand TLS, so `proxied` is a plumbing question, not a design risk.
+- **Docker IPv6 is never configured.** Network creation passes no `EnableIPv6` / IPAM; `DOCKER_HOST` injections and loopback dials use `127.0.0.1`; raw-port publishes bind `0.0.0.0` only. Intra-node addressing itself is sound — deterministic container names plus Docker DNS aliases, never container IPs.
+- **Installer.** No `daemon.json` handling, no `enable_ipv6` emission, DNS hints print A records only, the tryout sslip transform assumes IPv4 (and on NAT64 hosts captures the gateway's IPv4), and the update flow regenerates compose / Caddyfile / nginx in ways that clobber manual IPv6 fixes.
 
-### 2. Binds — IPv4-only listeners
-
-| Site | Bind |
-|---|---|
-| Orchestrator HTTP — `HOST` default `"0.0.0.0"` ([config.rs:36](../../orchestrator/src/config.rs), seeded by installer `.env`) | v4-only |
-| Agent ×3 — wake `8444`, upload `8445`, mTLS `agent_port` — all `SocketAddr::from(([0,0,0,0], p))` ([agent/main.rs:164,196,234](../../agent/src/main.rs)) | v4-only |
-| Caddy admin `"0.0.0.0:2019"` — [routing.rs:378](../../litebin-common/src/routing.rs), [caddy_config.rs:196,396](../../orchestrator/src/cloudflare_router/caddy_config.rs), [agent waker/caddy.rs:409,443](../../agent/src/routes/waker/caddy.rs), bootstrap `Caddyfile:2`, agent Caddyfile [install.sh:1371](../../install.sh) | **dual-stack already** — Caddy normalizes the `0.0.0.0` wildcard (verified 2026-10-29: binds `:::2019`); no change needed |
-| Dashboard nginx `listen 80;` ([dashboard/nginx.conf:2](../../dashboard/nginx.conf)) | v4-only (t1's observed 502) |
-| Raw-port publishes `host_ip: Some("0.0.0.0")` ([run.rs:108-114](../../litebin-common/src/docker/container/run.rs)) | v4-only host side |
-| Public-port / managed-proxy loopback publish `127.0.0.1` ([run.rs:14-21,74-77](../../litebin-common/src/docker/container/run.rs)) | v4 loopback |
-
-(Caddy app listeners `:80`/`:443` and the haproxy `*:2375` are already dual-stack.)
-
-### 3. Public-IP detection — hard IPv4 filter
-
-- [litebin-common/src/net.rs:35](../../litebin-common/src/net.rs): `parse::<Ipv4Addr>()` gate — IPv6 responses discarded; providers are 3-of-4 explicitly v4. On an IPv6-only host `public_ip` stays empty → DNS sync skipped, direct upload disabled, agent-caddy ask endpoint falls back.
-- Installer mirror: [install.sh:848-854](../../install.sh) (same providers, no validation) → sslip transform `tr '.' '-'` [install.sh:876-879](../../install.sh) produces an invalid hostname for an IPv6 string, and on NAT64 hosts captures the gateway's IPv4 (t1 bug).
-- Escape hatches that exist today: `PUBLIC_IP` / `AGENT_PUBLIC_IP` env overrides; `dns_target` setting; manual `set-domain`.
-
-### 4. Address-as-string formatting — no IPv6 bracket handling
-
-`format!("{}:{}", host, port)` and `https://{ip}` sites that produce invalid/broken strings for IPv6 literals:
-
-- `agent_base_url` [client.rs:185-191](../../orchestrator/src/nodes/client.rs) — all AgentClient URLs
-- remote upstream dials `{}:443` [routing_helpers.rs:137,267](../../orchestrator/src/routing_helpers.rs) → Caddy `dial` strings
-- direct-upload `base_url` [images.rs:287-294](../../orchestrator/src/routes/images.rs) (+ CLI round-trip [upload.rs:72](../../cli/src/upload.rs))
-- agent-caddy ask endpoint from `public_ip` [caddy_config.rs:386-391](../../orchestrator/src/cloudflare_router/caddy_config.rs)
-- orchestrator bind concat [main.rs:505-507](../../orchestrator/src/main.rs)
-- Host-header port-stripping `host.split(':').next()` — [waker/handler.rs:799,852](../../orchestrator/src/routes/waker/handler.rs), [agent wake.rs:354,711](../../agent/src/routes/waker/wake.rs), [heartbeat.rs:55](../../litebin-common/src/heartbeat.rs), [wake_wait.rs:114](../../litebin-common/src/wake_wait.rs) — mangles `[v6]:port`
-- registry host parsing [registry.rs:96-103](../../litebin-common/src/registry.rs)
-- `localhost`-special-cases without `::1`: [handler.rs:803](../../orchestrator/src/routes/waker/handler.rs), [cli ship/ui.rs:54](../../cli/src/ship/ui.rs); dev-mode wake/heartbeat URLs use `http://localhost:{port}` against v4-bound orchestrator ([connect.rs:159-176](../../orchestrator/src/routes/nodes/connect.rs))
-- github webhook reachability scan is IPv4-literal-only ([github/manifest.rs:38-67](../../orchestrator/src/github/manifest.rs)) — an IPv6 sslip-style host is misclassified as reachable
-
-### 5. DNS layer — A-only, unproxied
-
-- Record type `"A"` hard-coded at [cloudflare_router/dns.rs:142,176](../../orchestrator/src/cloudflare_router/dns.rs) and [domain_job.rs:90](../../orchestrator/src/routes/global_settings/domain_job.rs); `upsert_record(..., ttl=1, proxied=false)` always grey-cloud.
-- `dns_records` ledger has no record-type column ([dns_ledger.rs:13-16](../../orchestrator/src/dns_ledger.rs)); existing-record detection is type-filtered to A, so a pre-existing AAAA for a desired name is invisible.
-- Record content = `config.public_ip` / `nodes.public_ip` — strings that can only be IPv4 today.
-- Platform-domain preflight ([domain_job.rs:103-131](../../orchestrator/src/routes/global_settings/domain_job.rs)): resolves via `lookup_host` (family-agnostic) but string-compares against the IPv4-only expected value.
-- Orange-cloud proxied records work in front of Caddy's on-demand TLS (verified on t1's master-proxy path), so `proxied` support is a config/plumbing question, not a design risk.
-
-### 6. Docker integration — IPv6 never configured, v4 field assumed
-
-- Network creation passes `..Default::default()` — no `EnableIPv6`, no IPAM ([docker/image.rs:38-54,292-308](../../litebin-common/src/docker/image.rs)); compose template networks likewise ([install.sh:673-676](../../install.sh)); `ensure_agent_network` raw `docker network create` ([install.sh:427-431](../../install.sh)).
-- `wait_for_network_ready` polls only the inspect **IPv4** `ip_address` field ([container/wait.rs:74-99](../../litebin-common/src/docker/container/wait.rs)) — v6-only-attached containers never appear ready.
-- DOCKER_HOST injections `tcp://127.0.0.1:{port}` ([compose_run.rs:256-263](../../litebin-common/src/compose_run.rs) + 3 agent/orchestrator mirrors); `is_port_ready` dials `127.0.0.1` ([docker/mod.rs:291-294](../../litebin-common/src/docker/mod.rs)).
-- Intra-node addressing is otherwise sound: deterministic container names + Docker DNS aliases, never container IPs — nothing to change in the addressing model itself.
-
-### 7. Installer — IPv4-biased output, update flow clobbers manual IPv6 fixes
-
-- No `daemon.json` handling anywhere; no `enable_ipv6` emission; DNS hints print **A** records only ([install.sh:1016-1032](../../install.sh)).
-- Tryout sslip path assumes IPv4 (§3); non-root/firewall hints are family-neutral (ports only).
-- No post-install HTTP health check (only `docker inspect`), so family failures surface late.
-- Update flow: compose regen **overwrites** manual edits after a diff prompt ([install.sh:1576-1603](../../install.sh)); Caddyfile regenerated **silently** ([install.sh:502-514](../../install.sh)); `dashboard/nginx.conf` deleted and re-extracted every update ([install.sh:709-730](../../install.sh)). `.env` survives. Windows installer mirrors the Caddyfile clobber.
-- Agent containers recreated from hard-coded `docker run` flags — manual network tweaks lost.
-
----
 
 ## Design decisions
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | Client family-fallback strategy | One shared client-builder helper in `litebin-common` with a custom `dns_resolver` (extend the CLI's `LocalhostAware` precedent) that orders/merges A+AAAA so a refused family falls through to the other. Verify hyper-util happy-eyeballs behavior empirically first — t1 proved stock reqwest does **not** fall back. Route every client in §1 through it. |
-| D2 | Bind strategy | Dual-stack everywhere: `HOST` default → `[::]` (Linux dual-stack accepts v4), agent's three `SocketAddrV4` → `SocketAddr::new(IpAddr::from(Ipv6Addr::UNSPECIFIED), p)`, Caddy admin → `[::]:2019` in all six config sites + bootstrap Caddyfiles, nginx `listen [::]:80;`. |
-| D3 | Address formatting | Small helpers in `litebin-common`: `format_host_port(host, port)` (brackets when host parses as IPv6) + `split_host_port`/Host-header parser (bracket-aware). Replace every site in §4. Envelope: accept and canonicalize IPv6-literal `nodes.host`. |
+| D1 | Client family-fallback strategy — **done (M1a)** | One shared client-builder helper in `litebin-common` with a custom resolver that orders/merges A+AAAA so a refused family falls through to the other. Stock reqwest does **not** fall back. Every new client goes through it. |
+| D2 | Bind strategy — **done (M1a)** | Dual-stack everywhere: `HOST` default `[::]`, agent listeners via `wildcard_addr()`, nginx `listen [::]:80;`. The Caddy admin listener was already dual-stack. |
+| D3 | Address formatting | Small helpers in `litebin-common`: `format_host_port(host, port)` (brackets when host parses as IPv6) + `split_host_port` / Host-header parser (bracket-aware). Replace every site listed under "still open". Envelope: accept and canonicalize IPv6-literal `nodes.host`. |
 | D4 | Public-IP detection | `detect_public_ip()` returns `IpAddr`: add `api64.ipify.org` / `ipv6.icanhazip.com`, keep v4 preference on dual-stack (A-record ecosystem), accept v6 when it's all there is. Installer mirrors; sslip transform handles both forms (dashed v6). |
 | D5 | DNS record family | Type follows the node's `public_ip` family: A for v4, AAAA for v6; both records when both known. Add `record_type` to the ledger + list/upsert paths. `proxied` becomes a routing setting (default off; required on for IPv6-only nodes to serve IPv4 visitors via Cloudflare). Preflight compares family-correctly. |
-| D6 | Docker IPv6 networks | Conditional: only emit `enable_ipv6` / `EnableIPv6` when the host is IPv6-only (or user opts in). Hard precondition: M1a landed — enabling v6 today breaks every waker/probe dial to v4-only containers. IPv6-only hosts must get it; dual-stack hosts should not silently change behavior. |
-| D7 | Update-flow preservation | Compose regen preserves an existing `enable_ipv6` key; nginx `[::]` fix ships upstream so the local patch dies; Caddyfile regen diff-prompts like compose instead of silent overwrite (general fix, IPv6 is just the first casualty). |
-| D8 | Readiness gating | `wait_for_network_ready` accepts either `ip_address` or `GlobalIPv6Address`; loopback dials (`127.0.0.1` → `localhost` or `[::1]` alternative) go through the D3 helper. |
+| D6 | Docker IPv6 networks | Conditional: only emit `enable_ipv6` / `EnableIPv6` when the host is IPv6-only (or user opts in). With M1a's family fallback in place, enabling v6 does not break waker/probe dials to v4-only containers. IPv6-only hosts must get it; dual-stack hosts should not silently change behavior. |
+| D7 | Update-flow preservation | Compose regen preserves an existing `enable_ipv6` key; Caddyfile regen diff-prompts like compose instead of silent overwrite (general fix, IPv6 is just the first casualty). The nginx `[::]` listen is part of M1a. |
+| D8 | Readiness gating — **IP field done (M1a)** | `wait_for_network_ready` accepts either `ip_address` or `GlobalIPv6Address`. Still open: loopback dials (`127.0.0.1` → `localhost` or `[::1]` alternative) go through the D3 helper. |
 
 ---
 
@@ -120,17 +64,9 @@ Victims on an IPv6-enabled network (dial by container name → AAAA-first → ta
 
 Claim ladder: **M1a** → "IPv6-only hosts supported (with documented host prep)" · **M2+M3** → "IPv6-only hosts fully supported" (zero manual steps; residual limits are inherent to the box, see test plan).
 
-### M1a — Minimal: IPv6-only works with documented host prep
+### M1a — Minimal: IPv6-only works with documented host prep — SHIPPED
 
-The smallest code set that makes the five host-prep steps below sufficient — without it, no host prep is enough (proven on t1: the 502s were code behavior, not host config). Roughly two PRs.
-
-Code:
-
-1. D1 shared client builder + resolver, wired into the four critical clients: orchestrator `proxy_client`, agent `proxy_client`, `CaddyClient` (admin dials), node clients — including the `resolve_node_addr` first-answer-only bug.
-2. D2 essential binds, one-liners each: nginx `listen [::]:80;`, orchestrator `HOST` default, agent ×3 listeners. Caddy admin needed nothing — already dual-stack (see §2).
-3. D8 readiness gating — `wait_for_network_ready` accepts `GlobalIPv6Address`.
-
-Implemented 2026-10-29 (uncommitted): resolver + `client_builder()` in [net.rs](../../litebin-common/src/net.rs) with fallback tests both directions; the four clients wired; `resolve_node_addr` probes candidates IPv4-first instead of taking the first answer; binds as above (installer/.env.example `HOST=[::]` too); readiness accepts either family. Workspace tests green (431). Verified on a local dual-stack rig (`docker-compose.ipv6test.yml`, isolated project/network with `enable_ipv6`): AAAA-first resolution confirmed, caddy sync, dashboard 200, v4-only `nginx:alpine` deploy → serves, sleep→wake 0.5s. Drive-by fix from the rig: `wake_for_host` now strips the port from Host (`app.localhost:8081` previously missed the domain-suffix match and 404'd). Remaining for M1a: release + t1 acceptance run (IPv6-only egress half — NAT64, sslip dashed-v6, LE over IPv6).
+The smallest code set that makes the five host-prep steps below sufficient — without it, no host prep is enough: the 502s came from code behavior, not host config. See [What shipped in M1a](#what-shipped-in-m1a).
 
 Host prep the FAQ entry documents (user-side, permanent characteristics of an IPv4-less box):
 
@@ -144,14 +80,14 @@ Host prep the FAQ entry documents (user-side, permanent characteristics of an IP
 
 ### M1b — Remaining sweep (dual-stack parity, no host-prep dependency)
 
-1. D3 bracket helpers + replace every formatting/Host-parsing site in §4 (IPv6-literal `nodes.host`, Host headers, registry hosts, upload URLs).
-2. Remaining §1 clients through the D1 builder: registries ad-hoc client, capabilities self-test, agent activity/wake-report reporters.
+1. D3 bracket helpers + replace every formatting/Host-parsing site listed under *still open* (IPv6-literal `nodes.host`, Host headers, registry hosts, upload URLs).
+2. Remaining clients through the D1 builder: registries ad-hoc client, capabilities self-test, agent activity/wake-report reporters.
 3. `::1` localhost special-cases; dev-mode `http://localhost:{port}` report URLs against the now-`[::]`-bound orchestrator.
 4. Raw-port publishes dual-stack ([run.rs](../../litebin-common/src/docker/container/run.rs) `host_ip: Some("0.0.0.0")` sites).
 5. Loopback-family cleanup for DOCKER_HOST injections and `is_port_ready`.
 6. GitHub manifest IPv6-sslip reachability scan (else defer to M4).
 
-**Done when:** the same dual-stack host with `enable_ipv6` hand-applied passes the checklist including IPv6-literal `nodes.host` and raw ports; nothing in §1/§4 remains unconverted.
+**Done when:** the same dual-stack host with `enable_ipv6` hand-applied passes the checklist including IPv6-literal `nodes.host` and raw ports; no site from the client list or the address-formatting bullet remains unconverted.
 
 ### M2 — IPv6-only master install
 
@@ -188,4 +124,4 @@ Host prep the FAQ entry documents (user-side, permanent characteristics of an IP
 
 ## Docs to touch
 
-- New FAQ entry (M2), `multi-server.md` AAAA/IPv6-agent section (M3), `configuration.md` `PUBLIC_IP`/`dns_target` family notes, installer hint strings, this doc's status line per milestone.
+- FAQ IPv6-only entry is live (shipped with M1a). Remaining: `multi-server.md` AAAA/IPv6-agent section (M3), `configuration.md` `PUBLIC_IP`/`dns_target` family notes, installer hint strings, this doc's status line per milestone.

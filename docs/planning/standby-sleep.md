@@ -1,5 +1,6 @@
-> **Status: NOT STARTED** · verified 2026-10-13
-
+---
+status: not-started
+---
 # Standby Sleep (Pressure-Based Eviction)
 
 ## Context

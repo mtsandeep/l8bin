@@ -32,10 +32,10 @@ User clicks Start. Container starts via fast path (`docker start`, not recreate)
 User clicks Start. All service containers start via fast path (`docker start` each). Falls back to recreate if a container was manually deleted.
 
 ### S3. Stop a running single-service project
-User clicks Stop. Container stops. Site shows offline page. Container preserved for fast restart.
+User clicks Stop. Container stops. The next visit auto-wakes the project (offline page only when auto-start is disabled). Container preserved for fast restart.
 
 ### S4. Stop a running multi-service project
-User clicks Stop. All service containers stop. Site shows offline page. Containers preserved.
+User clicks Stop. All service containers stop. The next visit auto-wakes the project (offline page only when auto-start is disabled). Containers preserved.
 
 ### S5. Stop an individual service in a multi-service project
 User clicks Stop on one service (e.g., backend). Other services keep running. Public service stays accessible. Next visit detects the down service and recovers it silently in background.
@@ -281,7 +281,7 @@ Heartbeat from agent resumes. Wake reports update DB. Reconciliation corrects st
 ## Static Assets / Sub-resources
 
 ### F1. CSS/JS/image requests while project is starting
-Browser subresources (`Sec-Fetch-Dest: style/script/image/...`) are held like everything else and keep waiting up to 30s past the silent hold — so a cached-HTML revisit renders styled once the app is up instead of getting stuck on 503s. API-shaped requests (no `Sec-Fetch-Dest`, no `Accept: text/html`) get the 503 JSON after the silent hold.
+Browser subresources (`Sec-Fetch-Dest: style/script/image/...`) are held like everything else and keep waiting up to 30s in total — so a cached-HTML revisit renders styled once the app is up instead of getting stuck on 503s. API-shaped requests (no `Sec-Fetch-Dest`, no `Accept: text/html`) get the 503 JSON after the silent hold.
 
 ### F2. CSS/JS/image requests while project is running
 Proxied normally (or directly by the waker if the Caddy route is momentarily stale), no loading page.

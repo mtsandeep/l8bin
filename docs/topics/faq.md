@@ -10,9 +10,9 @@
 - [IPv6-Only VPS](#ipv6-only-vps)
 - [Environment Variables (.env)](#environment-variables-env)
 - [Docker Compose / Multi-Service](#docker-compose--multi-service)
-- [Build Context & .dockerignore](#build-context--dockerignore)
-- [Docker Socket Access](#docker-socket-access)
+- [Docker Socket Access](#my-app-uses-docker-socket-varrundockersock-but-its-not-working)
 - [Non-HTTP ports and auto-wake](#non-http-ports-and-auto-wake)
+- [Build Context & .dockerignore](#build-context--dockerignore)
 - [Volumes & Persistent Data](#volumes--persistent-data)
 - [Custom Routes Not Working](#custom-routes-not-working)
 - [Custom Domains & www](#custom-domains--www)
@@ -148,7 +148,7 @@ docker logs litebin-orchestrator --tail 50 2>&1 | grep -i "heartbeat\|agent unre
 
 ### Common cause
 
-The orchestrator calls agents sequentially with a 30-minute timeout. If any agent is unreachable, each request blocks for ~30 seconds before timing out.
+Endpoints that fan out to agents wait on every node the dashboard believes is online. `/nodes/image-stats` asks them all at once with a 5-second limit per node, so an agent that is unreachable but not yet marked offline costs about 5 seconds per call — until three failed heartbeats (30 s apart) take it offline.
 
 ### Debug
 
@@ -207,12 +207,12 @@ docker logs litebin-orchestrator --tail 100 2>&1 | grep -i "image"
 | Log message | Meaning |
 |-------------|---------|
 | `heartbeat: node online` | Agent health check succeeded, node is healthy |
-| `heartbeat: agent unreachable` | Cannot connect to agent (network/firewall issue) |
-| `heartbeat: node marked offline` | 3 consecutive heartbeat failures, node is now offline |
+| `heartbeat: node poll failed` | A health check did not succeed; the line carries the running `fail_count` |
+| `heartbeat: node marked offline, triggering reconciliation` | 3 consecutive heartbeat failures, node is now offline |
 | `heartbeat: attempting to connect pending_setup node` | Trying to push config to a new agent |
 | `heartbeat: config pushed to agent` | Agent registration succeeded |
-| `failed to get image stats from remote node` | Agent unreachable when fetching image stats |
-| `no client for remote node` | Agent was never registered (missing mTLS client in pool) |
+| `agent returned non-success for image stats` | An agent answered the image-stats health check with an error status; that node is left out |
+| `node '<id>' not found in client pool` | The agent has no mTLS client yet — it was never registered, or the orchestrator restarted and the heartbeat hasn't reconnected it |
 
 ---
 
@@ -298,7 +298,7 @@ IP6=$(curl -6 -s https://api64.ipify.org)
 echo "${IP6//:/-}.sslip.io"   # e.g. 2001-19f0-...-4369.sslip.io
 ```
 
-The dashboard then lives at `https://dash.<that-host>`.
+The dashboard then lives at `https://l8bin.<that-host>` (or whichever dashboard subdomain you chose).
 
 ### 5. Real domains — Cloudflare AAAA + proxy
 
@@ -343,8 +343,8 @@ LiteBin auto-detects file changes and recreates the container with the new value
 
 1. If you pushed via `l8b env push` without `--apply`, the changes apply on the next container start — run `l8b restart myapp` or push with `--apply`.
 2. If you edited the file directly, make sure it's on the correct machine (the one running the container) at `litebin/projects/<project_id>/.env`.
-3. `l8b env list myapp` shows `pending: true` while changes are not yet applied.
-4. Build-time env vars (from `l8b ship --secret .env`) are baked into the image and separate from runtime vars.
+3. `l8b env list myapp` prints a *Pending* line while changes are not yet applied (the API field is `pending_apply`).
+4. Build-time env vars (from `l8b ship --secret .env`) are supplied to the build only and are separate from runtime vars — see [env-secrets.md](env-secrets.md).
 
 ### Can I use `${VAR}` in my docker-compose.yml?
 
@@ -455,12 +455,13 @@ The following ports are reserved for LiteBin's own services and are **never boun
 | 5080 | Orchestrator HTTP | `PORT` env var, default 5080 |
 | 5083 | Agent host port | Conventional install-script mapping |
 | 8443 | Agent internal HTTPS | `AGENT_PORT` env var, default 8443 |
+| 53 | Split-DNS sidecar (when same-host reachability is enabled) | Fixed |
 
 The reservation applies to the **host** side of a mapping. If your compose declares a reserved host port (e.g., `ports: - "443:8080/tcp"`), that binding is silently skipped with a warning log — everything else about the deploy is unaffected. This includes the public service: its Caddy route (the project subdomain) always works, and an explicit `HOST:CONTAINER` mapping publishes the chosen host port directly, alongside the route. Apps that need raw external access (game servers, non-HTTP databases) should simply pick a host port outside the reserved list.
 
 ### Networks defined in my compose file are ignored
 
-LiteBin creates and manages a single Docker network per project (`litebin_<project_id>`) and connects bridged services to it. Custom Compose networks are not created. Background services may instead request `network_mode: host` with the `host-network` capability; this requires a Linux Docker engine in rootful mode and cannot be combined with Compose `ports` or custom networks.
+LiteBin creates and manages a single Docker network per project (`litebin-{project_id}`) and connects bridged services to it. Custom Compose networks are not created. Background services may instead request `network_mode: host` with the `host-network` capability; this requires a Linux Docker engine in rootful mode and cannot be combined with Compose `ports` or custom networks.
 
 Docker Desktop requires version 4.34 or newer with **Settings → Resources → Network → Enable host networking** turned on. Apply the setting and restart Docker Desktop before deploying the project. Only Linux containers are supported, and Enhanced Container Isolation must be disabled.
 
@@ -479,7 +480,7 @@ For an approved host-network service, the HAProxy sidecar stays bridged and Lite
 
 ### Non-HTTP ports and auto-wake
 
-Auto-wake (sleep on idle, start on request) only works for **HTTP traffic** routed through Caddy. Ports bound directly on the host (via "Allow raw ports") bypass Caddy entirely, so services listening on those ports are **always running** — they won't auto-sleep, and incoming TCP/UDP traffic won't wake a stopped container.
+Auto-wake (sleep on idle, start on request) only works for **HTTP traffic** routed through Caddy. Ports bound directly on the host (via "Allow raw ports") bypass Caddy entirely, so incoming TCP/UDP traffic cannot wake a stopped container. Idle detection only sees Caddy traffic, so a project with raw ports still goes to sleep after the idle timeout even while those ports are busy — turn **Auto-stop** off for the project if they must stay reachable.
 
 ### My compose build context isn't found
 
@@ -539,7 +540,7 @@ If you already have your own `<Dockerfile>.dockerignore`, the CLI leaves it comp
 
 ---
 
-
+## Volumes & Persistent Data
 
 ### "Permission denied" when my app writes to a volume
 
@@ -615,8 +616,6 @@ curl -X DELETE https://l8bin.example.com/projects/myapp/volumes \
 
 ---
 
-## Volumes & Persistent Data
-
 ### What are anonymous volumes, and why does LiteBin call them ephemeral?
 
 A compose mount with no name (`- /var/lib/postgresql/data` — target path only)
@@ -679,7 +678,7 @@ The domain you enter is the canonical one; the other variant gets a 301 redirect
 | `domain.com` | `domain.com` | `www.domain.com` → `domain.com` |
 | `www.domain.com` | `www.domain.com` | `domain.com` → `www.domain.com` |
 
-Set it with `l8b domain set myapp domain.com` or in the dashboard's project settings. A sleeping project wakes on either variant; the redirect applies once it's running.
+Set it with `l8b domain set domain.com --project myapp` or in the dashboard's project settings. A sleeping project wakes on either variant; the redirect applies once it's running.
 
 ### DNS entries
 
@@ -737,7 +736,7 @@ docker image prune -a
 
 ### How much RAM does LiteBin itself use?
 
-The platform (orchestrator + dashboard + Caddy proxy) idles at ~45MB on a small VPS — the landing page's memory card is live telemetry from the 512MB VPS that serves it. A 512MB VPS runs the platform plus several sleeping apps comfortably.
+The platform (orchestrator + dashboard + Caddy proxy) idles at ~58MB — the landing page's memory card is live telemetry from the 512MB VPS that serves it, so you can check the current reading there. A 512MB VPS runs the platform plus several sleeping apps comfortably.
 
 ### Why does my server show more than 58MB?
 

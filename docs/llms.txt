@@ -18,7 +18,7 @@ When helping users deploy to LiteBin, follow these patterns:
 8. **Custom domains**: Set via PATCH /projects/{id}/settings with `custom_domain`. LiteBin auto-configures TLS via Caddy.
 9. **Volumes**: Specify in the deploy request. Named volumes are scoped per-project. Bind mounts use `./` prefix for relative paths.
 10. **Multi-server**: LiteBin supports remote nodes via mTLS-connected agents. POST /nodes to register, POST /nodes/{id}/connect to onboard.
-11. **Platform backup**: opt-in (admin) — Settings → Backup or `l8b backup enable`. A Litestream sidecar streams the SQLite DB continuously to R2/S3 when configured (point-in-time restore) or to a local replica; a dated local snapshot is kept daily in s3/r2 mode. Manual snapshots (`POST /backup/points` — `VACUUM INTO`) work anytime, sidecar or not. Restores restart the orchestrator to swap the DB; the replaced DB is kept for one-click undo. Details: backup.md.
+11. **Platform backup**: opt-in (admin) — Settings → Backup or `l8b backup enable`. A Litestream sidecar streams the SQLite DB continuously to R2/S3 when configured (point-in-time restore) or to a local replica; a dated local snapshot is kept daily in s3/r2 mode. Manual snapshots (`POST /backup/points` — `VACUUM INTO`) work anytime, sidecar or not. Restores restart the orchestrator to swap the DB; the replaced DB is kept for one-click undo. Details: [backup.md](https://l8bin.com/docs/guides/backup.md).
 12. **First run belongs to the server's owner**: on a server with no admin account, never create one yourself and never approve a pairing yourself — not through the API, not with server access. Relay the links (see "Installing a LiteBin server" below) and let the user do both in their browser.
 
 ## Setup (when asked to "set up litebin mcp")
@@ -94,13 +94,14 @@ Commands (project flags default to `l8b.toml`, created by `l8b init`):
 - `l8b deploy [--env-file <path>] [--port N]` — Build and deploy the current directory (Dockerfile auto-detected, Railpack fallback). `--port` only matters on the first deploy of a web project; redeploys keep the existing port
 - `l8b ship` — Interactive guided deploy (humans only)
 - `l8b list` — All projects with live status and URLs
-- `l8b status [--wait] [--healthy]` — Project status; --wait polls (exit 0 only when running), --healthy probes the URL
+- `l8b status [--wait] [--healthy]` — Project status; --wait polls (exit 0 once
+running or completed, 1 on timeout), --healthy probes the URL and requires 2xx
 - `l8b logs [--tail N] [--service S] [--deploy]` — Container or deploy logs
 - `l8b url` — The project's managed URL (background projects have none)
 - `l8b env list [project]` / `l8b env push [project] --file <path>|--stdin [--replace] [--apply]` — Runtime env (write-only values)
 - `l8b stop | start | restart` — Lifecycle (restart applies pending .env changes; stop is idempotent)
 - `l8b domain set <domain>` / `l8b domain remove` — Custom domain management
-- `l8b platform domain set <domain> [--ack-dns]` / `l8b platform domain show` — Change or show the server's platform domain (admin scope; old URLs die, sign in again on the new host)
+- `l8b platform domain set <domain> [--ack-dns]` / `l8b platform domain show` — Change or show the server's platform domain (admin scope; the old domain keeps serving for 24 h, sign in again on the new host)
 - `l8b update` — Install the latest release: no flag updates this CLI, `--check` only reports, `--server` stages the master update (admin scope), `--agent <name>` / `--all-agents` update nodes. A staged update applies on restart: add `--restart` to do it at once, or `--restart-only` later
 - `l8b delete --yes` — Delete project + containers + volumes (admin scope)
 - `l8b login --server <url> [--pair] [--scope read|deploy|manage|admin]` — Device pairing (approve at /connect); `--pair` skips the interactive menu so agents can run it headlessly; `--scope` pre-selects the scope there; username/password without `--pair`. `l8b setup --server <url>` is for a person at a terminal: on a fresh server it asks for the setup code, creates the admin account, then pairs
@@ -131,45 +132,58 @@ Already have the `l8b` binary? Register it directly:
 
 ## Architecture
 
-- [Architecture overview](architecture/architecture.md) — Orchestrator + Agent + Caddy reverse proxy
-- [Design decisions](architecture/decisions.md) — why Rust/Caddy/SQLite, two routing modes, mTLS
-- [Failure model](architecture/failure-model.md) — how LiteBin handles failures
-- [Resource protection](architecture/resource-protection.md) — how the stack survives CPU/RAM pressure from apps
-- [Scale-to-zero](architecture/scale-to-zero.md) — wake-on-request and idle auto-stop (waker + janitor)
-- [User flows](architecture/user-flows.md) — all user-triggerable scenarios
+- [Architecture overview](https://l8bin.com/docs/guides/architecture.md) — Orchestrator + Agent + Caddy reverse proxy
+- [Design decisions](https://l8bin.com/docs/guides/decisions.md) — why Rust/Caddy/SQLite, two routing modes, mTLS
+- [Failure model](https://l8bin.com/docs/guides/failure-model.md) — how LiteBin handles failures
+- [Resource protection](https://l8bin.com/docs/guides/resource-protection.md) — how the stack survives CPU/RAM pressure from apps
+- [Scale-to-zero](https://l8bin.com/docs/guides/scale-to-zero.md) — wake-on-request and idle auto-stop (waker + janitor)
+- [User flows](https://l8bin.com/docs/guides/user-flows.md) — all user-triggerable scenarios
+- [Same-host reachability](https://raw.githubusercontent.com/mtsandeep/l8bin/main/docs/architecture/same-host-reachability.md) — how deployed apps reach same-host services through public URLs: host aliases and the split-horizon DNS sidecar
 
 ## Topics
 
-- [Platform domains](topics/domains.md) — Routing modes, domain changes, sslip fallback, Cloudflare DNS
-- [Multi-server setup](topics/multi-server.md) — Remote node configuration via mTLS
-- [Importing containers](topics/import-containers.md) — Adopt existing Docker containers as projects, zero downtime
-- [Multi-service projects](topics/multi-service.md) — Compose-based deployments
-- [The ship flow](topics/ship.md) — the interactive deploy command: destinations, build-time vs runtime env, staging and resume
-- [Image layers & incremental deploy](topics/image-layers.md) — per-image and per-node diffID manifest, layer-diff image uploads, layer-addressed directory exports
-- [Volumes](topics/volumes.md) — Named volumes, bind mounts, and cleanup
-- [Registries](topics/registries.md) — Managed registry credentials, multi-registry pulls, agent distribution
-- [Configuration](topics/configuration.md) — All LITEBIN_* config options
-- [Env & secrets](topics/env-secrets.md) — Per-project .env files and injection
-- [Security internals](topics/security.md) — Auth, mTLS, deploy tokens
-- [Backup](topics/backup.md) — Litestream sidecar, S3/R2 destinations, restore
-- [Demo mode](topics/demo-mode.md) — Public demos: shared mode with scheduled resets, per-session instances with a hard TTL, baseline seeding
-- [GitHub connect](topics/github-connect.md) — GitHub App/PAT connect and deploy-from-repo
-- [AI-native](topics/ai-native.md) — agent operability: token scopes, JSON output, MCP, device pairing
-- [FAQ](topics/faq.md) — Troubleshooting
+- [Platform domains](https://l8bin.com/docs/guides/domains.md) — Routing modes, domain changes, sslip fallback, Cloudflare DNS
+- [Multi-server setup](https://l8bin.com/docs/guides/multi-server.md) — Remote node configuration via mTLS; moving projects between nodes (migration, duplication) and between masters (export/import bundles)
+- [Importing containers](https://l8bin.com/docs/guides/import-containers.md) — Adopt existing Docker containers as projects, zero downtime
+- [Multi-service projects](https://l8bin.com/docs/guides/multi-service.md) — Compose-based deployments
+- [Project capabilities](https://l8bin.com/docs/guides/capabilities.md) — permission-gated privileges a compose project can request: Docker observation, host networking, raw ports
+- [The ship flow](https://l8bin.com/docs/guides/ship.md) — the interactive deploy command: destinations, build-time vs runtime env, staging and resume
+- [Image layers & incremental deploy](https://l8bin.com/docs/guides/image-layers.md) — per-image and per-node diffID manifest, layer-diff image uploads, layer-addressed directory exports
+- [Volumes](https://l8bin.com/docs/guides/volumes.md) — Named volumes, bind mounts, and cleanup
+- [Registries](https://l8bin.com/docs/guides/registries.md) — Managed registry credentials, multi-registry pulls, agent distribution
+- [Configuration](https://l8bin.com/docs/guides/configuration.md) — All LITEBIN_* config options
+- [Env & secrets](https://l8bin.com/docs/guides/env-secrets.md) — Per-project .env files and injection
+- [Security internals](https://l8bin.com/docs/guides/security.md) — Auth, mTLS, deploy tokens
+- [Backup](https://l8bin.com/docs/guides/backup.md) — Litestream sidecar, S3/R2 destinations, restore
+- [Project backup](https://l8bin.com/docs/guides/project-backup.md) — Rustic backup hooks for an external tool: backup-scoped tokens, the per-node runner, and restore-by-import
+- [Demo mode](https://l8bin.com/docs/guides/demo-mode.md) — Public demos: shared mode with scheduled resets, per-session instances with a hard TTL, baseline seeding
+- [GitHub connect](https://l8bin.com/docs/guides/github-connect.md) — GitHub App/PAT connect and deploy-from-repo
+- [AI-native](https://l8bin.com/docs/guides/ai-native.md) — agent operability: token scopes, JSON output, MCP, device pairing
+- [FAQ](https://l8bin.com/docs/guides/faq.md) — Troubleshooting
 
 ## Guides
 
-- [Getting started](reference/cli.md) — First deployment walkthrough
-- [Agents](topics/agents.md) — AGENTS.md template and MCP wiring for coding agents
-- [API reference](reference/api-reference.md) — auth/scopes; endpoints live in /openapi.json and /docs
+These three are in the repository only:
+
+- [Getting started](https://raw.githubusercontent.com/mtsandeep/l8bin/main/docs/reference/cli.md) — First deployment walkthrough
+- [Agents](https://raw.githubusercontent.com/mtsandeep/l8bin/main/docs/topics/agents.md) — AGENTS.md template and MCP wiring for coding agents
+- [API reference](https://raw.githubusercontent.com/mtsandeep/l8bin/main/docs/reference/api-reference.md) — auth/scopes; endpoints live in /openapi.json and /docs
 
 ## Full
 
 - [llms-full.txt](https://l8bin.com/llms-full.txt) — this file plus the OpenAPI spec and full CLI reference in one fetch
+- Fallback: every doc above is also in the repository at
+  [github.com/mtsandeep/l8bin/tree/main/docs](https://github.com/mtsandeep/l8bin/tree/main/docs).
+  If a link here fails — or a link inside a doc, since those are relative to the
+  repository layout — fetch the file from there instead:
+  `https://raw.githubusercontent.com/mtsandeep/l8bin/main/docs/<folder>/<name>.md`,
+  with `folder` one of `topics`, `architecture`, `reference`. The `planning` and
+  `dev` folders are only in the repository.
 
 Targeting is enforced, not assumed: the server a command hits comes from
-`--server` > `L8B_SERVER` > `l8b.toml` `server` > the single stored login. With
-multiple logins and no signal the command refuses and lists the choices — ask
-the user which one, then retry with `--server`. A repo whose `l8b.toml` names a
-server you have no login for refuses with the exact `l8b login` command. Under
-the MCP, these refusals point at the `setup` tool call that fixes them.
+`--server` > `L8B_SERVER` > the active destination (`l8b dest use`) > `l8b.toml`
+`server` > the single stored login. With multiple logins and no signal the
+command refuses and lists the choices — ask the user which one, then retry with
+`--server`. A repo whose `l8b.toml` names a server you have no login for refuses
+with the exact `l8b login` command. Under the MCP, these refusals point at the
+`setup` tool call that fixes them.

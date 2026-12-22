@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" class="scroll-smooth">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -15,7 +15,8 @@
   <meta property="og:site_name" content="LiteBin" />
   <meta property="og:title" content="Docs - LiteBin" />
   <meta property="og:description" content="LiteBin API reference and documentation. Self-hosted app manager for side projects: deploy from dashboard, CLI, or GitHub Actions." />
-  <meta property="og:url" content="https://l8bin.com/docs/" />
+  <link rel="canonical" href="https://l8bin.com/docs" />
+  <meta property="og:url" content="https://l8bin.com/docs" />
   <meta property="og:image" content="https://l8bin.com/social-preview-brand.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
@@ -26,7 +27,6 @@
   <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;800&family=Outfit:wght@400;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/docs/src/style.css" />
-  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
   <script type="module" src="/docs/src/main.js"></script>
   <script type="module" src="/src/nav.js"></script>
   <link rel="stylesheet" href="/src/nav.css" />
@@ -43,7 +43,7 @@
         <a href="/#ship" class="nav-link hover:text-white transition">Ship</a>
         <a href="/#fleet" class="nav-link hover:text-white transition">Fleet</a>
         <a href="/agents" class="nav-link hover:text-white transition">Agents</a>
-        <a href="/docs/" class="nav-link hover:text-white transition">Docs</a>
+        <a href="/docs" class="nav-link hover:text-white transition">Docs</a>
       </div>
       <div class="flex items-center gap-3">
         <a href="https://github.com/mtsandeep/l8bin" class="text-xs font-mono px-3 py-1.5 border border-white/10 rounded-lg hover:bg-white/5 transition text-zinc-400 hover:text-white inline-flex items-center gap-1.5"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/></svg>GitHub</a>
@@ -62,7 +62,7 @@
         <a href="/#ship" class="py-3 text-sm text-zinc-400 hover:text-white border-b border-white/5 transition">Ship</a>
         <a href="/#fleet" class="py-3 text-sm text-zinc-400 hover:text-white border-b border-white/5 transition">Fleet</a>
         <a href="/agents" class="py-3 text-sm text-zinc-400 hover:text-white border-b border-white/5 transition">Agents</a>
-        <a href="/docs/" class="py-3 text-sm text-zinc-400 hover:text-white border-b border-white/5 transition">Docs</a>
+        <a href="/docs" class="py-3 text-sm text-zinc-400 hover:text-white border-b border-white/5 transition">Docs</a>
         <a href="/quickstart" class="mt-4 sm:hidden text-xs font-mono px-3 py-2.5 bg-violet-600 hover:bg-violet-500 transition rounded-lg text-white font-bold text-center">Quick Start</a>
       </div>
     </div>
@@ -74,48 +74,52 @@
       <div class="mb-8">
         <h2 class="text-[0.65rem] font-bold text-zinc-500 uppercase tracking-widest mb-4">Reference</h2>
         <ul class="space-y-1">
-          <li><a href="#api" data-nav="api" class="nav-item active">API Reference</a></li>
-          <li><a href="#cli-reference" data-nav="cli-reference" class="nav-item">CLI Reference</a></li>
+          <li><a href="/docs#api" data-nav="api" class="nav-item active">API Reference</a></li>
+          <li><a href="/docs/cli-reference" data-nav="cli-reference" class="nav-item">CLI Reference</a></li>
         </ul>
       </div>
 
       <div class="mb-8">
         <h2 class="text-[0.65rem] font-bold text-zinc-500 uppercase tracking-widest mb-4">Guides</h2>
         <ul class="space-y-1">
-          <li><a href="#quickstart" data-nav="quickstart" class="nav-item"><span>Quick Start</span><svg class="w-3 h-3 text-zinc-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M7 7h10v10" /></svg></a></li>
-          <li><a href="#agents" data-nav="agents" class="nav-item"><span>For Agents</span><svg class="w-3 h-3 text-zinc-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M7 7h10v10" /></svg></a></li>
+          <li><a href="/quickstart" class="nav-item" target="_blank" rel="noopener"><span>Quick Start</span><svg class="w-3 h-3 text-zinc-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M7 7h10v10" /></svg></a></li>
+          <li><a href="/agents" class="nav-item" target="_blank" rel="noopener"><span>For Agents</span><svg class="w-3 h-3 text-zinc-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M7 7h10v10" /></svg></a></li>
         </ul>
       </div>
 
       <div class="mb-8">
         <h2 class="text-[0.65rem] font-bold text-zinc-500 uppercase tracking-widest mb-4">Docs</h2>
         <ul class="space-y-1">
-          <li><a href="#configuration" data-nav="configuration" class="nav-item">Configuration</a></li>
-          <li><a href="#env-secrets" data-nav="env-secrets" class="nav-item">Env &amp; Secrets</a></li>
-          <li><a href="#security" data-nav="security" class="nav-item">Security</a></li>
-          <li><a href="#volumes" data-nav="volumes" class="nav-item">Volumes</a></li>
-          <li><a href="#ship" data-nav="ship" class="nav-item">Ship Flow</a></li>
-          <li><a href="#multi-service" data-nav="multi-service" class="nav-item">Multi-Service</a></li>
-          <li><a href="#multi-server" data-nav="multi-server" class="nav-item">Multi-Server</a></li>
-          <li><a href="#import-containers" data-nav="import-containers" class="nav-item">Import Containers</a></li>
-          <li><a href="#backup" data-nav="backup" class="nav-item">Backup</a></li>
-          <li><a href="#registries" data-nav="registries" class="nav-item">Registries</a></li>
-          <li><a href="#image-layers" data-nav="image-layers" class="nav-item">Image Layers</a></li>
-          <li><a href="#demo-mode" data-nav="demo-mode" class="nav-item">Demo Mode</a></li>
-          <li><a href="#github-connect" data-nav="github-connect" class="nav-item">GitHub Connect</a></li>
-          <li><a href="#ai-native" data-nav="ai-native" class="nav-item">AI-Native</a></li>
-          <li><a href="#faq" data-nav="faq" class="nav-item">FAQ</a></li>
+          <li><a href="/docs/configuration" data-nav="configuration" class="nav-item">Configuration</a></li>
+          <li><a href="/docs/env-secrets" data-nav="env-secrets" class="nav-item">Env &amp; Secrets</a></li>
+          <li><a href="/docs/security" data-nav="security" class="nav-item">Security</a></li>
+          <li><a href="/docs/capabilities" data-nav="capabilities" class="nav-item">Capabilities</a></li>
+          <li><a href="/docs/volumes" data-nav="volumes" class="nav-item">Volumes</a></li>
+          <li><a href="/docs/ship" data-nav="ship" class="nav-item">Ship Flow</a></li>
+          <li><a href="/docs/multi-service" data-nav="multi-service" class="nav-item">Multi-Service</a></li>
+          <li><a href="/docs/multi-server" data-nav="multi-server" class="nav-item">Multi-Server</a></li>
+          <li><a href="/docs/domains" data-nav="domains" class="nav-item">Domains</a></li>
+          <li><a href="/docs/import-containers" data-nav="import-containers" class="nav-item">Import Containers</a></li>
+          <li><a href="/docs/backup" data-nav="backup" class="nav-item">Backup</a></li>
+          <li><a href="/docs/project-backup" data-nav="project-backup" class="nav-item">Project Backup</a></li>
+          <li><a href="/docs/registries" data-nav="registries" class="nav-item">Registries</a></li>
+          <li><a href="/docs/image-layers" data-nav="image-layers" class="nav-item">Image Layers</a></li>
+          <li><a href="/docs/demo-mode" data-nav="demo-mode" class="nav-item">Demo Mode</a></li>
+          <li><a href="/docs/github-connect" data-nav="github-connect" class="nav-item">GitHub Connect</a></li>
+          <li><a href="/docs/ai-native" data-nav="ai-native" class="nav-item">AI-Native</a></li>
+          <li><a href="/docs/faq" data-nav="faq" class="nav-item">FAQ</a></li>
         </ul>
       </div>
 
       <div>
         <h2 class="text-[0.65rem] font-bold text-zinc-500 uppercase tracking-widest mb-4">Architecture</h2>
         <ul class="space-y-1">
-          <li><a href="#architecture" data-nav="architecture" class="nav-item">Overview</a></li>
-          <li><a href="#decisions" data-nav="decisions" class="nav-item">Design Decisions</a></li>
-          <li><a href="#failure-model" data-nav="failure-model" class="nav-item">Failure Model</a></li>
-          <li><a href="#scale-to-zero" data-nav="scale-to-zero" class="nav-item">Scale-to-Zero</a></li>
-          <li><a href="#user-flows" data-nav="user-flows" class="nav-item">User Flows</a></li>
+          <li><a href="/docs/architecture" data-nav="architecture" class="nav-item">Overview</a></li>
+          <li><a href="/docs/decisions" data-nav="decisions" class="nav-item">Design Decisions</a></li>
+          <li><a href="/docs/failure-model" data-nav="failure-model" class="nav-item">Failure Model</a></li>
+          <li><a href="/docs/resource-protection" data-nav="resource-protection" class="nav-item">Resource Protection</a></li>
+          <li><a href="/docs/scale-to-zero" data-nav="scale-to-zero" class="nav-item">Scale-to-Zero</a></li>
+          <li><a href="/docs/user-flows" data-nav="user-flows" class="nav-item">User Flows</a></li>
         </ul>
       </div>
     </aside>
@@ -127,14 +131,14 @@
 
     <!-- Main content -->
     <main id="content" class="flex-1 min-w-0 lg:ml-64">
-      <!-- Scalar API docs (default view) -->
-      <div id="view-api" class="h-[calc(100vh-56px)]">
+      <!-- Scalar API docs (default view). The box is one screen high and scrolls inside itself, so the top bar stays put. -->
+      <div id="view-api" class="h-[calc(100vh-56px)] overflow-y-auto">
         <div id="scalar-app"></div>
       </div>
 
       <!-- Markdown doc view (hidden by default) -->
       <div id="view-docs" class="hidden p-8 lg:p-12 max-w-4xl">
-        <a id="doc-back" href="#api" class="inline-flex items-center gap-2 text-xs font-mono text-zinc-500 hover:text-violet-400 transition mb-8">
+        <a id="doc-back" href="/docs#api" class="inline-flex items-center gap-2 text-xs font-mono text-zinc-500 hover:text-violet-400 transition mb-8">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" /></svg>
           Back to API Reference
         </a>

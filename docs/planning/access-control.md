@@ -1,5 +1,6 @@
-> **Status: NOT STARTED — roadmap Phase 3** · verified 2026-10-13
-
+---
+status: not-started
+---
 # Access Control: Maintenance Mode + Password Protection
 
 Per-project access control with two modes. Both share the same password backend — the only difference is which HTML template Caddy serves.
@@ -197,14 +198,9 @@ The JS on the password page sets the cookie from the response and reloads. Faile
 
 ---
 
-## Relationship to Migration (Phase 2)
+## Relationship to Migration
 
-Maintenance mode was originally designed as part of the migration flow (Phase 2). With access control as a standalone feature:
-
-- Maintenance mode is now a **general-purpose feature** available on any project, not just during migration
-- The migration flow can still enable maintenance mode automatically (`access_mode: 'maintenance'` in the migrate request), but it's no longer tightly coupled
-- The `migrated` flag and migration-specific logic remain in Phase 2
-- Phase 2 migration plan references this doc for maintenance mode implementation details
+Access control is a **standalone feature** available on any project. Migration stops the project for the transfer, so there is no dual-run window that needs a maintenance page, and nothing here depends on migration. If master migration ([master-migration.md](master-migration.md)) ever wants to flip projects into maintenance automatically, it can set `access_mode: 'maintenance'`.
 
 ---
 

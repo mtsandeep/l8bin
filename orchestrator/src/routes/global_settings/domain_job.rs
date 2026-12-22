@@ -227,7 +227,7 @@ async fn wait_for_dashboard(host: &str, expected_ip: &str, attempts: u32) -> Res
 #[utoipa::path(
     post,
     path = "/settings/domain/retire-previous",
-    description = "Retire the retained previous domain now: drop its routes and its managed DNS records.",
+    description = "Retire the retained previous domain now: drop its routes. DNS records are left untouched.",
     responses(
         (status = 200),
         (status = 500),

@@ -64,7 +64,7 @@ Floors are sized to measured resident footprints ([memory footprint](../dev/memo
 
 ### Why no hard caps on the stack
 
-A first deploy spikes the orchestrator's RSS to ~94 MB on multi-core hosts and traffic-heavy Caddy legitimately floats to ~60 MB+ ([measurements](../dev/memory-footprint.md)). A ceiling would convert those normal bursts into self-inflicted OOM kills. Floors plus victim ordering achieve survival without restricting the stack. Apps keep their existing hard caps — default 256 MB / 0.5 CPU, per-app overrides in settings, `restart: no` so an OOM'd app stays dead until the next request wakes it — but a cap above host capacity (2 CPU on a 1-core node, 8 GB on a 1 GB host) is a no-op, so aggregate overload is always arbitrated by the stack-side mechanisms on this page.
+A first deploy spikes the orchestrator's RSS to ~94 MB on multi-core hosts and traffic-heavy Caddy legitimately floats to ~60 MB+ ([measurements](../dev/memory-footprint.md)). A ceiling would convert those normal bursts into self-inflicted OOM kills. Floors plus victim ordering achieve survival without restricting the stack. Apps keep their existing hard caps — default 1 GB / 1 CPU (256 MB / 0.5 on hosts with under 1 GiB RAM), per-app overrides in settings, `restart: no` so an OOM'd app stays dead until the next request wakes it — but a cap above host capacity (2 CPU on a 1-core node, 8 GB on a 1 GB host) is a no-op, so aggregate overload is always arbitrated by the stack-side mechanisms on this page.
 
 ---
 
@@ -74,7 +74,7 @@ A first deploy spikes the orchestrator's RSS to ~94 MB on multi-core hosts and t
 |---|---|---|
 | Stack bursts (deploy → ~100 MB orchestrator) | unaffected | grows freely; reclaim floor pauses while above it, re-engages after |
 | One app pegs CPU | slowed at most (own cap + weights) | guaranteed CPU slice; dashboard responsive |
-| One app outgrows its 256 MB cap (swap present) | grows → swaps → cgroup OOM kill → 502 → auto-wake | untouched — container-local event |
+| One app outgrows its memory cap (swap present) | grows → swaps → cgroup OOM kill → 502 → auto-wake | untouched — container-local event |
 | Many apps exhaust RAM | die fattest-first, permanently (`restart: no`) | resident + usable throughout; dies 3rd-from-last |
 | Same, no swap | die sooner, less thrash | same ordering |
 | Leak with zero apps running | n/a | survives shims/sshd/journald; only dockerd outranks it |

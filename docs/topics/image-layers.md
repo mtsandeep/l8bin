@@ -3,7 +3,7 @@
 LiteBin tracks Docker image layers by **diffID** — per image (its ordered layer stack) and per node (the diffIDs its Docker store already has). That manifest drives two features:
 
 - **Incremental image upload** — when the CLI deploys a locally built image, it sends only the layers the target node lacks instead of the whole tar.
-- **Layer-addressed directory exports** — exported projects store images as one shared OCI image layout, so shared base layers exist once on disk and external backup tools (restic) deduplicate them naturally.
+- **Layer-addressed bundle images** — export bundles store a project's uploaded images as one shared OCI image layout, so layers shared between them exist once in the archive.
 
 Both paths degrade to the whole-image flow whenever layer data is unavailable, so older CLIs, masters and agents keep working unchanged.
 
@@ -107,43 +107,30 @@ POST {base}/{token}/commit                            (image commit: assemble + 
 
 **Scope:** savings are transfer-only — the node still runs `docker load`. Registry pushes (`push_reg`) remain the incremental path when a registry push target is configured; layer upload is for the default no-registry flow.
 
-## Directory exports
+## Export bundles
 
-`POST /projects/{id}/export` accepts `layout`:
-
-| Value | Result |
-|---|---|
-| `tar` (default) | `.l8b.tar.gz` bundle only — the existing export, importable and downloadable |
-| `dir` | stable export directory `<exports>/<project-id>/` only |
-| `both` | directory plus the bundle packed from it |
-
-The dashboard export modal stays tar-only; `dir` gives external backup tools a stable tree to pull.
+`POST /projects/{id}/export` writes one flat archive (manifest v4) — the same bundle that moves projects between masters and that external backup tools pick up:
 
 ```
-<exports>/<project-id>/          stable path, replaced atomically (stage → rename)
-  manifest.json        ExportManifest v3
-  MANIFEST.sha256      sha256 of manifest.json
-  project/             project dir tree
-  volumes/<slug>/      volume data trees
-  images/              OCI image layout: oci-layout, index.json, blobs/sha256/*
-  LAST_OK              commit marker, written last
-
-<exports>/<project-id>-<ts>.l8b.tar.gz    packed from the directory (layout tar / both)
+{id}-{timestamp}.l8b.tar.gz       gzip (level 1) over a tar; .l8b.tar.gz.age when age-encrypted
+  manifest.json             ExportManifest v4 — durable project fields, services, volumes,
+                            routes, capabilities, uploaded images, per-tree payload hashes, flags
+  project/                  project directory tree (compose, metadata, .env unless excluded)
+  volumes/<scoped>/         one flat tree per named volume
+  images/                   uploaded images as one OCI image layout (oci-layout, index.json, blobs/sha256/*)
+  manifest.footer.json      per-tree SHA-256 and size, written last
 ```
 
-- **Pipeline:** build the manifest header → stop the project → capture the project tree and volume trees → release the hold and restart the source → capture images from the live Docker store (no stop needed) → write `manifest.json`, `MANIFEST.sha256` and `LAST_OK` → rename the staging dir into place → pack the bundle from it when requested. The staging dir is a hidden `.part` name inside the exports folder and is removed on any error.
-- **Bundle entries:** `project.tar` and `volumes/<slug>.tar` are tars of the directory trees using the entry prefixes import expects (`{project_id}/…`, `volume/…`). Bundle entry order is `manifest.json`, `project.tar`, volumes, images.
-- **Images:** captured layer-addressed into one OCI image layout (`images/`) — config, manifest and layer blobs keyed by digest (`blobs/sha256/<hex>`), so shared layers exist once across a project's images. Docker 25+ `docker save` already emits this layout and is split into the store; legacy `<id>/layer.tar` saves are normalized (layer tar stored under its diffID, config blob, synthesized OCI manifest). `images[].layers` records the ordered diffIDs from the config; `images[].manifest_digest` names the OCI manifest blob. The layout carries no custom annotations — `manifest.json`'s `images[].ref` ↔ `manifest_digest` is the only LiteBin mapping.
-- **Bundle image entries:** `images/<slug>.tar` is rebuilt from that directory (oci-layout + single-manifest index + docker-compat `manifest.json` + the image's blobs) and loads with `docker load`.
-- **Manifest v3:** `payloads[]` records per-payload `sha256` (canonical tree hash) and `size_bytes` for `project` and each volume. Added fields are `#[serde(default)]`, so v1/v2 bundles still import.
-- **Flags:** `include_env` (`.env.l8bin` is always excluded at the top level), `include_volumes`, `include_images` (default true; off skips image capture and sets `images[].file = None`).
-- **Exports API:** `GET /exports` lists committed directories (those with `LAST_OK`) with `kind: "dir"` beside bundles (`kind: "tar"`); hidden staging and incomplete directories are skipped. `DELETE /exports/{name}` removes either. Download is tar-only — directories are read on disk (`400` for a directory). An export job exposes `directory` when a directory was kept; `artifact` stays the tar name.
-- **Directory sync API:** `GET /exports/dirs/{dir}` returns the committed directory's entries sorted by path (`path`, `kind` file/dir/symlink, `size`, `mode`, `sha256`, symlink `target`). File hashes are computed on request; blobs under `images/blobs/sha256/<hex>` use the filename digest without reading the file. `GET /exports/dirs/{dir}/file?path=...` streams one regular file as `application/octet-stream`; absolute/traversal paths, symlinks and directories are rejected. Both endpoints are manage-scope, read-only, and refuse directories without `LAST_OK`.
+- **Pipeline:** build the manifest → stop the project → capture the project tree and volume trees into a transient stage → restart the source → capture images from the live Docker store (no stop needed) → stream the archive → delete the stage. The archive is written as `<name>.part` and renamed on success.
+- **Images:** captured layer-addressed into one OCI image layout (`images/`) — config, manifest and layer blobs keyed by digest (`blobs/sha256/<hex>`), so layers shared by a project's images exist once. `images[].layers` records the ordered diffIDs from the config; `images[].manifest_digest` names the OCI manifest blob. Registry images are never captured — they pull at import.
+- **Flags:** `include_env`, `include_volumes`, `include_images`, all default true. `.env.l8bin` is always dropped at the top level; with `include_env` off the other `.env*` files are dropped too. With images off, `images[].included` is `false` and the importing node must already have the image.
+- **Integrity:** `manifest.footer.json` carries a canonical tree hash and byte size for each of `project`, `volumes/<scoped>`, and `images`.
+- **API:** export runs as a job polled at `GET /exports/jobs/{id}`. `GET /exports` lists finished bundles, `GET /exports/{file}` downloads one, and `DELETE /exports/{file}` removes one. `POST /imports` accepts this archive and creates a new project — see [Multi-server](multi-server.md).
 
 ## Related docs
 
 - [Registries](registries.md) — registry push/pull, the alternative incremental deploy path when a push target is configured.
-- [Backup](backup.md) — LiteBin's own backup feature (platform SQLite DB via Litestream). Project export directories serve external backup tools; they are not LiteBin's platform backup.
+- [Backup](backup.md) — LiteBin's platform backup (SQLite DB via Litestream). Project export bundles are separate; see [Project backup](project-backup.md).
 - [Multi-service](multi-service.md) — `group_build_infos` shares one image build/upload across services with identical build contexts.
 - [CLI reference](../reference/cli.md) — `l8b ship`, `l8b deploy`, `l8b build` flags.
 
@@ -157,5 +144,5 @@ The dashboard export modal stays tar-only; `dir` gives external backup tools a s
 | OCI layout, upload assets, partial tar, blob verify/store | `litebin-common/src/image_layout/{mod,archive,assets}.rs` |
 | upload store (layer sessions, blob routes) | `litebin-common/src/upload.rs` |
 | upload target plan, blob handlers, assembled commit | `orchestrator/src/routes/images.rs`, `agent/src/routes/upload.rs` |
-| export directory pipeline, manifests, OCI capture, `/exports` | `orchestrator/src/copy_engine/{export_dir,tree,manifest,bundle}.rs`, `orchestrator/src/routes/manage/handlers/export.rs`, `orchestrator/src/routes/exports.rs` |
+| export bundle pipeline (staging, tree capture, manifests, OCI image capture), `/exports` | `orchestrator/src/copy_engine/{bundle,staging,tree,manifest}.rs`, `orchestrator/src/routes/manage/handlers/export.rs`, `orchestrator/src/routes/exports.rs` |
 | CLI build assets + upload flow | `cli/src/build/{mod,dockerbuild}.rs`, `cli/src/upload.rs`, `cli/src/auth.rs` |

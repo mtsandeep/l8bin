@@ -19,7 +19,7 @@ How LiteBin handles failures at every layer. What breaks, what degrades, and wha
 | Serve running apps (Mode B) | **Works** — agent Caddy handles traffic independently | Automatic |
 | Auto-stop idle apps | Broken — janitor runs on orchestrator | Restart orchestrator |
 | Activity tracking (Mode A) | Broken — log tailer runs on orchestrator | Restart orchestrator |
-| Activity tracking (Mode B) | Agents continue tailing logs but can't report to master | Master comes back, agents flush queued hosts |
+| Activity tracking (Mode B) | Agents continue tailing logs but can't report to master | Master comes back, agents resume reporting |
 | TLS certificate provisioning | **Works** in Mode B — agent issues/renews certs via its own `/internal/caddy-ask` (loopback), no master contact. Broken in Mode A (master terminates TLS) | Automatic (Mode B) |
 | Cloudflare DNS management | Broken — no API calls | Restart orchestrator |
 
@@ -31,7 +31,7 @@ How LiteBin handles failures at every layer. What breaks, what degrades, and wha
 |---|---|---|
 | Apps on that agent | Unreachable | Agent restarts, containers restart, Caddy rebuilds |
 | Heartbeat | Orchestrator marks node `offline` after 3 missed heartbeats (~90s) | Agent restarts, heartbeat resumes, status → `online` |
-| Master Caddy routes | Routes to agent IP return 502 → orchestrator waker shows error page | Agent comes back, next request succeeds |
+| Master Caddy routes | Routes to agent IP return 502 → orchestrator waker shows the waiting page (503) | Agent comes back, next request succeeds |
 | Cloudflare DNS records | Records still point to agent IP (DNS not removed on agent failure) | Manual cleanup or agent reconnect |
 | Other agents | Unaffected | N/A |
 | Local node apps | Unaffected | N/A |
@@ -62,7 +62,7 @@ How LiteBin handles failures at every layer. What breaks, what degrades, and wha
 
 SQLite WAL mode is resilient to crashes — uncommitted transactions are rolled back automatically. The most common "corruption" is a full disk, not actual data loss.
 
-**Prevention:** SQLite's WAL mode + `PRAGMA journal_mode=WAL` + `PRAGMA synchronous=NORMAL` provides crash safety with good performance. The orchestrator runs `PRAGMA busy_timeout=5000` to handle concurrent access gracefully.
+**Prevention:** SQLite's WAL mode (`PRAGMA journal_mode=WAL`) provides crash safety with good performance. The orchestrator runs `PRAGMA busy_timeout=5000` to handle concurrent access gracefully.
 
 ---
 
@@ -101,7 +101,7 @@ The full wake flows (single-flight locking, timelines, agent autonomy) live in [
 |---|---|
 | Container image doesn't exist | Error page, 30s retry, then 60s lock expiry, then fresh attempt |
 | Container fails to start | Same — error page, retry cycle |
-| Docker daemon unresponsive | Wake times out (60s), error page, retry cycle |
+| Docker daemon unresponsive | Wake times out (60s; 300s for a remote compose stack), error page, retry cycle |
 | Port conflict on restart | Orchestrator auto-assigns new port (`host_port=0`) |
 | Master down during agent wake (Mode B) | Agent serves traffic autonomously; wake-report is fire-and-forget, master reconciles DB from the next heartbeat/wake-report |
 

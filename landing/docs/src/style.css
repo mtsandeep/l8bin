@@ -35,7 +35,8 @@
   font-weight: 600;
 }
 
-/* Scalar container overrides */
+/* Scalar overrides: its document and what sits on it use the site's own dark
+   surfaces — the theme's are a mid grey, on which the violet is hard to read */
 #scalar-app {
   height: 100%;
 }
@@ -43,8 +44,27 @@
 #scalar-app .scalar-app {
   --scalar-color-1: #7c3aed;
   --scalar-background: #030308;
+  --scalar-background-1: #030308;
+  --scalar-background-2: #131222;
+  --scalar-background-3: #1a1830;
+  --scalar-border-color: rgba(255, 255, 255, 0.08);
   --scalar-sidebar-background: #030308;
   --scalar-header-color: #030308;
+}
+
+/* Scalar's styles sit in layers declared after the page's, so they outrank the
+   page's utilities. Once it has loaded it marks <body> with its mode class and
+   paints <body> and the text selection under it with its own colors. These
+   rules are outside every layer, which comes after all of them: the page keeps
+   its own look, in this view and in every guide opened after it. */
+body.dark-mode,
+body.light-mode {
+  background-color: var(--color-night-950);
+}
+
+body.dark-mode :not(.scalar-app, .scalar-app *)::selection,
+body.light-mode :not(.scalar-app, .scalar-app *)::selection {
+  background-color: revert;
 }
 
 /* Markdown prose styles */
@@ -52,6 +72,11 @@
   color: #d4d4d8;
   line-height: 1.75;
   font-size: 0.95rem;
+}
+
+/* Anchor jumps land below the sticky nav (56px + border) with room to spare */
+.prose-docs [id] {
+  scroll-margin-top: 5rem;
 }
 
 .prose-docs h1 {
@@ -206,6 +231,7 @@
 
 /* Ordered lists */
 .prose-docs ol {
+  list-style: decimal;
   margin-bottom: 1rem;
   padding-left: 1.5rem;
 }

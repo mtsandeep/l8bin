@@ -62,7 +62,7 @@ onboarding entry point), `deploy`, `status` (wait/healthy), `list`, `logs`,
 Tokens are scoped (`read → deploy → manage → admin`, optionally locked to one
 project), secrets are write-only, and everything is revocable and audited.
 
-- Docs: <https://l8bin.com/docs/>
+- Docs: <https://l8bin.com/docs>
 - Agent guide: <https://l8bin.com/agents>
 - llms.txt: <https://l8bin.com/llms.txt>
 - GitHub: <https://github.com/mtsandeep/l8bin>

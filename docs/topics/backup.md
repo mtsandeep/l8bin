@@ -54,14 +54,14 @@ The orchestrator runs *from* the database it would restore, so restore is a two-
 
 ```
 1. POST /backup/restore execs in the sidecar:
-     litestream restore -config /data/litestream.yml -o /data/litebin.db.restored -force [-timestamp T]
+     litestream restore -config /data/litestream.yml -o /data/litebin.db.restored -force /data/litebin.db [-timestamp T]
 2. On success the orchestrator responds 200 and exits (restart: unless-stopped revives it)
 3. At boot — before the DB pool opens — litebin.db.restored is swapped in:
      old db/-wal/-shm → litebin.db.pre-restore* (one-shot safety copy)
      litebin.db.restored → litebin.db
 ```
 
-The dashboard polls `/backup/status` until the orchestrator is back. Every restore checkpoints the live WAL first, and the replaced database is kept as `litebin.db.pre-restore` — "Undo last restore" stages it back through the same swap (undoing again flips back). Stale `-wal`/`-shm` files are deleted with the swap; a revert may stage its own WAL alongside (`litebin.db.restored-wal`). After any swap the orchestrator runs `REINDEX` + `PRAGMA quick_check` at boot — litestream point-in-time restores can carry stale PK index pages (upstream [#1164](https://github.com/benbjohnson/litestream/issues/1164), repro'd on 0.5.17), and rebuilding indexes repairs them.
+The dashboard polls `/backup/status` until the orchestrator is back. Every restore checkpoints the live WAL first, and the replaced database is kept as `litebin.db.pre-restore` — "Undo last restore" stages it back through the same swap (undoing again flips back). The old `-wal`/`-shm` files move aside with it (as `litebin.db.pre-restore-wal` / `-shm`), so none of the old WAL is applied to the restored file; a revert may stage its own WAL alongside (`litebin.db.restored-wal`). After any swap the orchestrator runs `REINDEX` + `PRAGMA quick_check` at boot — litestream point-in-time restores can carry stale PK index pages (upstream [#1164](https://github.com/benbjohnson/litestream/issues/1164), repro'd on 0.5.17), and rebuilding indexes repairs them.
 
 A requested time newer than the last write (e.g. after a disable gap) resolves to the last write — litestream semantics; the dashboard shows the resolved moment.
 
@@ -93,7 +93,7 @@ l8b backup revert --yes                               # undo the last restore
 
 | Component | RAM |
 |-----------|-----|
-| LiteBin idle | ~33 MB |
+| LiteBin idle (whole platform) | ~58 MB — see [Memory Usage in the FAQ](faq.md#memory-usage) |
 | Litestream (only when enabled) | ~5-10 MB |
 
 Zero containers and zero RAM for installs that never enable backup.
@@ -109,8 +109,8 @@ Zero containers and zero RAM for installs that never enable backup.
 | CLI | `cli/src/commands/backup.rs` |
 | Tests | `orchestrator/src/backup.rs` (unit), `orchestrator/src/tests/backup_tests.rs` (HTTP) |
 
-`install.sh` is unchanged — the sidecar exists only after the user enables backup.
+The installer doesn't create the sidecar — it exists only after backup is enabled.
 
 ## Not Covered Here
 
-Project data (Docker volumes, uploaded images, compose files) is not backed up by LiteBin itself yet; LiteBin provides backup enablement hooks for an external tool: [project-backup.md](../planning/project-backup.md), [agent-backup.md](../planning/agent-backup.md). Disaster recovery (dead-master restore from S3) builds on this: [disaster-recovery.md](../planning/disaster-recovery.md).
+Project data (Docker volumes, uploaded images, compose files) is backed up separately: LiteBin provides backup hooks — a Rustic runner on each node plus flat export/import — for an external tool to orchestrate. See [Project Backup](project-backup.md).

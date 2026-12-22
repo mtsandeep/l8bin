@@ -1,10 +1,10 @@
-> **Status: NOT STARTED** · verified 2026-10-13
-
+---
+status: not-started
+---
 # CLI: exact `.env` path from the server instead of a guess
 
-**Status:** planned, not implemented. Revisit later.
 **Scope:** `cli` (`ship/ui.rs`), `orchestrator` (projects route + `AgentClient`), `agent` (internal route), `litebin-common` (`types.rs`, `agent_api.rs`), `install.sh`.
-**Related:** `docs/env-secrets.md` (runtime secrets layout), `docs/agent-api.md` (typed wire contract).
+**Related:** [env-secrets.md](../topics/env-secrets.md) (runtime secrets layout), [development.md → Agent API](../dev/development.md) (typed wire contract).
 
 ## Problem
 
@@ -63,7 +63,7 @@ Master/agent normally run in Docker and see the in-container path `/app/projects
 
 ### 6. Docs + changelog
 
-- `docs/env-secrets.md`: CLI now prints the exact path; document `L8B_PROJECTS_HOST_DIR`.
+- `docs/topics/env-secrets.md`: CLI now prints the exact path; document `L8B_PROJECTS_HOST_DIR`.
 - `CHANGELOG.md` Unreleased → Added.
 
 ## Why a separate endpoint (not piggyback on deploy responses)

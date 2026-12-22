@@ -1,12 +1,12 @@
 # Importing Existing Containers
 
-Adopt Docker containers that are already running on a server into LiteBin — without redeploying them and without downtime. Scan detects non-LiteBin containers (local node or any agent node), groups them, and imports each group as a project: DB rows, managed naming, networking, and routing are set up around the running containers, which are never stopped or recreated. Admin scope; shipped in 0.3.0.
+Adopt Docker containers that are already running on a server into LiteBin — without redeploying them and without downtime. Scan detects non-LiteBin containers (local node or any agent node), groups them, and imports each group as a project: DB rows, managed naming, networking, and routing are set up around the running containers, which are never stopped or recreated. Admin scope.
 
 Typical use: you already run things with `docker compose` on a box and want LiteBin to manage them (URLs, auto-stop, logs, env) instead of starting over.
 
 ## Scan
 
-`GET /scan` lists foreign containers — anything not named `litebin-*` and not carrying the `litebin.project_id` label. `node_id=local` scans the master's Docker, a specific node id scans that agent, `all` (default) fans out to every online node in parallel. Per-node errors degrade to an empty result, they never fail the request.
+`GET /scan` lists foreign containers — anything not named `litebin-*`/`l8b-*` and not carrying the `litebin.project_id` or `litebin.sidecar` label. `node_id=local` scans the master's Docker, a specific node id scans that agent, `all` (default) fans out to every online node in parallel. Per-node errors degrade to an empty result, they never fail the request.
 
 Containers are grouped by their Compose project label (`com.docker.compose.project`); containers without one each form their own single-container group. For every group the scan reports:
 
@@ -52,9 +52,12 @@ Two consequences worth knowing: the old `docker compose` project can no longer m
 
 ```
 GET  /scan?node_id=local|all|{node}   -- foreign container groups per node
-POST /scan/import                     -- adopt groups: { groups: [{ node_id, project_id,
-                                      --  containers[], deploy_type, public_service?,
-                                      --  setup_routing, name?, description? }] }
+POST /scan/import                     -- adopt groups; each echoes its scan entry back
+                                      -- with your choices filled in:
+                                      -- { groups: [{ node_id, project_id, group_key,
+                                      --  containers[], deploy_type, compose_file_found,
+                                      --  env_file_found, compose_working_dir?,
+                                      --  public_service?, setup_routing, name?, description? }] }
 ```
 
 Related: [multi-server.md](multi-server.md) (agents carry scan/import for their node), [multi-service.md](multi-service.md) (the stored compose drives later deploys).

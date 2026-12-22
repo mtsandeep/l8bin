@@ -73,6 +73,6 @@ services:
 | `scope_volume_source()` | `litebin-common/src/types.rs` | Resolves volume source name to final form |
 | `classify_volume()` | `litebin-common/src/types.rs` | Classifies a scoped name for cleanup strategy |
 | `scope_volume_name()` | `litebin-common/src/compose_run.rs` | Applies scoping to compose volume specs |
-| `remove_volume_by_name()` | `litebin-common/src/docker.rs` | Removes a volume by classified type |
-| `cleanup_project_resources()` | `litebin-common/src/docker.rs` | Full project resource teardown |
-| `POST /containers/cleanup` | `agent/src/routes/containers.rs` | Agent endpoint for remote cleanup |
+| `remove_volume_by_name()` | `litebin-common/src/docker/image.rs` | Removes a volume by classified type |
+| `cleanup_project_resources()` | `litebin-common/src/docker/container/lifecycle.rs` | Full project resource teardown |
+| `POST /containers/cleanup` | `agent/src/routes/containers/lifecycle.rs` | Agent endpoint for remote cleanup |

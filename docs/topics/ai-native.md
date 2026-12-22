@@ -1,6 +1,6 @@
 # AI-Native LiteBin
 
-LiteBin is fully operable by a coding agent: deploy → verify → troubleshoot → set env → restart runs end-to-end with no dashboard visits and no SSH. Given root SSH to a fresh VPS it installs the server too ([llms.txt](../../llms.txt), "Installing a LiteBin server"); the owner then sets the admin password and approves the agent in a single browser visit. The recurring loop is 100% agent; one-time trust anchors stay human.
+LiteBin is fully operable by a coding agent: deploy → verify → troubleshoot → set env → restart runs end-to-end with no dashboard visits and no SSH. Given root SSH to a fresh VPS it installs the server too ([llms.txt](../llms.txt), "Installing a LiteBin server"); the owner then sets the admin password and approves the agent in a single browser visit. The recurring loop is 100% agent; one-time trust anchors stay human.
 
 | Done by agent | Done by human |
 |---|---|
@@ -14,7 +14,7 @@ Entry points: [agents.md](../topics/agents.md) (drop-in AGENTS.md template + MCP
 
 ## Token scopes
 
-`deploy_tokens.scope` is a fixed cumulative ladder: `read ⊂ deploy ⊂ manage ⊂ admin` (ordered in [`litebin-common/src/types.rs`](../../litebin-common/src/types.rs)). Tokens bind to one project (`project_id`, null = global); bound tokens only reach their project's paths. `GET /whoami` reports the active credential: token name, scope, binding (or the session user).
+`deploy_tokens.scope` is a fixed cumulative ladder: `read < deploy < manage < admin` (ordered in [`litebin-common/src/types.rs`](../../litebin-common/src/types.rs)). Tokens bind to one project (`project_id`, null = global); bound tokens only reach their project's paths. `GET /whoami` reports the active credential: token name, scope, binding (or the session user).
 
 Route groups in [`orchestrator/src/app.rs`](../../orchestrator/src/app.rs) — session-or-token, 401 JSON:
 
@@ -36,9 +36,9 @@ Rules:
 
 Every CLI command takes `--json` (or `L8B_JSON=1`). Success: one `{"ok": true, ...}` object on stdout, progress chatter on stderr, secrets never serialized. Failure: `{"ok": false, "error": {"message", "hint"}}` with exit 1 — `hint` carries the exact next command/flag.
 
-- `l8b status --wait` exits 0 only when the project reaches running; `--healthy` additionally probes the live URL (wake-tolerant) and reports `http_status` + `latency_ms`, exiting 0 only on 2xx. This is the definitive "is it up?" check.
-- Deploy timeouts exit 0 with `"status": "deploying (timed out waiting)"` — exit codes are reserved for transport/command failures; agents read the field.
-- Result structs ([`cli/src/commands/`](../../cli/src/commands)) are typed `Serialize` and are exactly what the MCP tools return — one shape, two renderings.
+- `l8b status --wait` exits 0 when the project reaches `running` (or `completed`, for one-shot jobs); a wait timeout exits 1 with `"status": "deploying (timed out waiting)"`. `--healthy` additionally probes the live URL (wake-tolerant) and reports `http_status` + `latency_ms`, exiting 0 only on 2xx. This is the definitive "is it up?" check.
+- A `l8b deploy` whose 2-minute poll expires exits 0 with `"status": "deploying"` — the deploy is still running on the server, and exit codes stay reserved for transport/command failures; agents read the field. `l8b status --wait` is the stricter check.
+- Result structs ([`cli/src/commands/`](../../cli/src/commands/)) are typed `Serialize` and are exactly what the MCP tools return — one shape, two renderings.
 
 ## Runtime env: write-only
 
@@ -50,7 +50,7 @@ No plaintext read-back endpoint exists, by design — a read-back endpoint would
 | PUT (merge/replace) requires `manage`; 0600 service-owned files; 64 KB cap; audit logs keys, never values | same |
 | Single-node writes the local `litebin/projects/<id>/.env`; remote nodes go through the agent's `/internal/env` ([`agent/src/routes/env.rs`](../../agent/src/routes/env.rs)) | [`AgentClient::write_env_file`](../../orchestrator/src/nodes/client.rs) |
 | Changes apply on next container start/recreate; `pending_apply` is surfaced until then (dashboard modal, CLI output) | same |
-| CLI input is file/stdin only (`l8b env push --file \| --stdin [--replace] [--apply]`) — `KEY=VAL` args leak via shell history and transcripts | [`cli/src/commands/env.rs`](../../cli/src/commands/env.rs) |
+| CLI input is file/stdin only (`l8b env push --file <path>` or `--stdin`, with optional `--replace` and `--apply`) — `KEY=VAL` args leak via shell history and transcripts | [`cli/src/commands/env.rs`](../../cli/src/commands/env.rs) |
 
 Recommended agent workflow: commit encrypted env to the repo and run `sops -d env.production | l8b env push <project> --stdin` — plaintext never touches git or the agent's context.
 
@@ -84,7 +84,7 @@ The MCP `setup` tool folds the code into its approval link: `{"server": url, "se
 
 ## `l8b.toml` + `init`
 
-Three keys — `project`, `node`, `server` — nothing else. Port is sticky server-side; there is deliberately no env-file mapping (`deploy --env-file` covers it). Deploys auto-write it ([`cli/src/project_config.rs`](../../cli/src/project_config.rs)); commit it, it holds no secrets. Any agent opening the repo discovers "this deploys via LiteBin" with zero arguments.
+The anchor — `project`, `node`, `server` — plus the optional `active`, `compose`, and named `destinations` that `l8b ship` manages ([ship.md](ship.md)). Port is sticky server-side; there is deliberately no env-file mapping (`deploy --env-file` covers it). Deploys auto-write the anchor keys ([`cli/src/project_config.rs`](../../cli/src/project_config.rs)); commit it, it holds no secrets. Any agent opening the repo discovers "this deploys via LiteBin" with zero arguments.
 
 `l8b init --project <id>` writes it; `--mcp` also emits the workspace `.mcp.json`; `--agents` merges a managed `## Deploying (LiteBin)` section into `AGENTS.md` (idempotent, user content untouched — [`cli/src/agents_md.rs`](../../cli/src/agents_md.rs)).
 
@@ -104,19 +104,19 @@ Every surface can set env at deploy time or after; all write the same file.
 
 | Surface | Deploy-time env | Post-deploy env |
 |---|---|---|
-| `l8b deploy` | `--env-file` — pushed (merge) after the deploy, then recreate applies it | `l8b env push --apply` |
+| `l8b deploy` | `--env-file` — pushed (merge) before the deploy's containers start: up front for an existing project; for a fresh one the deploy stages first, then the env lands and the project starts | `l8b env push --apply` |
 | `l8b ship` | "Awaiting runtime configuration" pause: push a local `.env` / start now / pause | same pause on resume |
 | Dashboard deploy dialog | env textarea (KEY=VALUE), pushed after staging | — |
 | Dashboard project view | — | env modal: masked keys, `pending_apply`, write-only editor; unconfigured projects get "Save & start" |
 | Direct file edit | `litebin/projects/<id>/.env` — unchanged | unchanged |
 
-## Deliberate divergences from the original plan
+## Design decisions
 
 - No `l8b env set` verb — merge-mode `push` (+ `--replace`) covers it.
-- Masking is constant `••••••••`, not `k•••` + length (no key-length leak).
-- GET env sits at `read` scope (masked-only listing makes it safe); the plan's table implied `manage`.
-- Token CRUD stayed session-only instead of moving to `admin` scope.
-- `deploy --env-file` pushes after the deploy completes and recreates, rather than between stage and first start.
+- Masking is a constant `••••••••`, never a prefix plus length (no key-length leak).
+- GET env sits at `read` scope — the masked-only listing makes it safe.
+- Token CRUD is session-only.
+- `deploy --env-file` lands the env before the deploy's containers start, so the first start already sees it — pushed up front for an existing project, or between stage and first start for a fresh one.
 
 ## Not built (future polish)
 

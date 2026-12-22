@@ -245,8 +245,8 @@ l8b status              # CLI status: stored logins, current server, auth identi
 Domains and server admin:
 
 ```bash
-l8b domain set app.example.com      # custom domain for the project (admin)
-l8b domain remove                   # detach it again
+l8b domain set app.example.com --project myapp   # custom domain for the project (manage)
+l8b domain remove --project myapp                # detach it again
 l8b platform domain set example.com # change the server's platform domain (admin)
 l8b platform domain show
 ```
@@ -275,23 +275,18 @@ Details and the full flow: [the `l8b ship` flow](../topics/ship.md).
 
 ### `l8b config set`
 
-Save configuration so you don't need to pass flags every time.
+Store a server's token so you don't need to pass it every time. Both flags are required together — one without the other is an error:
 
 ```bash
-# Save server URL
-l8b config set --server https://l8bin.example.com
-
-# Save deploy token
-l8b config set --token your-token-here
-
-# Save both
 l8b config set --server https://l8bin.example.com --token your-token-here
 ```
 
-Config is saved to `~/.config/litebin/config.toml`:
+Credentials live in `~/.config/litebin/config.toml`, one entry per server (a stored token, or the session cookie from `l8b login`):
 
 ```toml
-server = "https://l8bin.example.com"
+default = "https://l8bin.example.com"
+
+[servers."https://l8bin.example.com"]
 token = "your-token-here"
 ```
 
@@ -308,8 +303,8 @@ l8b config show
 Clean up leftover build artifacts (temp generated dockerignore files from interrupted builds).
 
 ```bash
-l8b cleanup
-l8b cleanup --path ./services/frontend
+l8b cleanup                       # current directory
+l8b cleanup ./services/frontend   # or a project directory
 ```
 
 ## Managing running projects
@@ -325,7 +320,7 @@ l8b start myapp                # polls until running
 l8b restart myapp              # recreates containers (applies pending .env changes)
 l8b env list myapp             # env keys, masked previews only
 l8b env push myapp --file .env.production --apply   # push secrets + apply
-l8b domain set myapp app.example.com   # custom domain (also: domain remove)
+l8b domain set app.example.com --project myapp   # custom domain (also: domain remove)
 l8b delete myapp --yes         # removes project, containers, and volumes (admin)
 ```
 
@@ -351,12 +346,13 @@ Failures print `{"ok": false, "error": {"message": "...", "hint": "<recovery com
 
 ## Configuration priority
 
-Values are resolved in this order (highest priority first):
+The server a command talks to, highest priority first:
 
 1. **CLI flags** (`--server`, `--token`)
 2. **Environment variables** (`L8B_SERVER`, `L8B_TOKEN`)
-3. **Config file** (`~/.config/litebin/config.toml`)
-4. **Saved session** (`~/.config/litebin/session.json`)
+3. **The active destination** (`l8b dest use`; see `l8b dest` above)
+4. **`l8b.toml`** in the project directory (`server`)
+5. **The stored login** — `~/.config/litebin/config.toml` keeps one entry per server, holding its token or session cookie. With several servers stored and nothing above naming one, the command refuses and lists them.
 
 ## Deploy flow
 

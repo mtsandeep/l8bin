@@ -1,4 +1,4 @@
-//! Per-project public demos (docs/planning/demo-mode.md). `shared` serves
+//! Per-project public demos (docs/topics/demo-mode.md). `shared` serves
 //! all visitors from one instance; `session` gives each visitor a private
 //! clone with a hard TTL. Instances are real projects (`demo_parent_id`, off
 //! the main grid); the parent is a pure spec template.

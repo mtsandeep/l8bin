@@ -10,7 +10,7 @@ image upload → `POST /deploy`); the VPS never builds.
 ## User Experience
 
 ```
-1. Settings → GitHub → "Connect with GitHub App"
+1. Settings → GitHub → "Create GitHub App"
    (GitHub shows a PREFILLED registration form — one confirm click)
 2. Install the app on your account, pick repos            <- same screen as any integration
 3. Home → Deploy → "GitHub repo" → browse repos (search, account picker)
@@ -36,7 +36,8 @@ after moving a project to a node with a different architecture.
 
 On GitHub Actions, cross-arch builds still work via QEMU emulation (slower)
 if a workflow predates the move, and the CLI logs `target: linux/<arch> on node '<id>'`
-(failing fast if the target architecture cannot be determined).
+(or a warning when the target architecture can't be determined — it then builds for
+the host and says the image may not run on the node).
 
 ## Connection Modes
 
@@ -75,8 +76,8 @@ stays a deliberate non-goal; the DB file and its backups are the trust boundary)
 `.github/workflows/litebin-{project_id}-deploy.yml` — one workflow file per project
 per repo:
 
-- `workflow_dispatch` + optional `push` trigger — branch-filtered **and
-  path-filtered** (`paths: [<folder>/**]` for subfolder links; root links
+- `workflow_dispatch` + optional `push` trigger — branch-filtered **and path-filtered**
+  (`paths: [<folder>/**]` for subfolder links; root links
   `paths-ignore` their own workflow file so re-links never self-trigger)
 - per-project concurrency group with cancel-in-progress
 - pinned `mtsandeep/l8bin-action@v1`, shared `L8B_SERVER` + per-project
@@ -90,9 +91,10 @@ the file says so); the auto-deploy toggle is just the push block being present.
 Unchanged re-links skip no-op commits. `L8B_SERVER` is removed only when the last
 project linked to that repo unlinks.
 
-App permissions requested: `metadata:read, contents:write, workflows:write,
-actions:write, secrets:write`. No `default_events`: installation lifecycle events are
-delivered to Apps automatically, and repo visibility is handled by live polling of
+App permissions requested:
+`metadata:read, contents:write, workflows:write, actions:write, secrets:write`.
+No `default_events`: installation lifecycle events are delivered to Apps
+automatically, and repo visibility is handled by live polling of
 `GET /app/installations`. The webhook is omitted entirely when the dashboard host
 isn't publicly reachable (localhost / private IPs) — GitHub validates webhook
 reachability at registration.

@@ -1,8 +1,11 @@
-> **Status: NOT STARTED — roadmap item 17** · verified 2026-10-13
-
+---
+status: not-started
+---
 # Auto-Update Docker Images
 
 Periodically check for new versions of `:latest` tagged images. Pull silently for stopped projects (with warm start), flag updates for running projects.
+
+Not to be confused with LiteBin **self-update** (`l8b update`, the dashboard updater, agent updates), which has shipped — this plan is about updating the *apps'* images. Today the manual path is the dashboard's **Redeploy → Pull latest image** or `l8b deploy --image <ref>`.
 
 ## Philosophy
 
@@ -80,7 +83,7 @@ Wait for resources to settle
 Update image reference in DB
 ```
 
-**Health check during warm start:** Uses the same health check config as zero-downtime deploys (Phase 7) if configured. Falls back to "container running for N seconds" if no health check is defined.
+**Health check during warm start:** Uses the per-project health check config planned for zero-downtime deploys — build that first. Falls back to "container running for N seconds" if no health check is defined.
 
 **Warm start timeout:** 60 seconds default (configurable). If the container doesn't become healthy within the timeout, stop it anyway and mark `update_available = true` (init may have failed, user should investigate before next wake). Trigger a `warm_start_failed` notification event ([notifications.md](notifications.md)): "warm start failed for {project} after image update — check app code for compatibility."
 
@@ -138,7 +141,7 @@ Two-phase approach: scheduled check (cron) + background task (always running).
 
 ### Phase 1: Scheduled Check (Cron)
 
-Runs once a day at a configured time. Uses `tokio-cron-scheduler` (same as Rustic backups). Lightweight — only registry API calls, no pulling.
+Runs once a day at a configured time. The orchestrator already runs a daily task for platform-backup snapshots — hang this on the same scheduler. Lightweight — only registry API calls, no pulling.
 
 ```
 Every day at 3 AM (configurable):
@@ -244,131 +247,13 @@ Compare with `last_updated_image_ref` in DB. If different → `update_available 
 
 ## Private Registry Authentication
 
-LiteBin's registry API calls are direct HTTP from the orchestrator/agent to the registry — they don't go through Docker. Public images work without auth. Private registries need credentials configured in LiteBin.
+Registry credentials are a shipped feature: **Settings → Registries** stores any number of registries with a URL, username/password (or token), mirrors, a default-pull flag, and a push target — see [registries.md](../topics/registries.md). The update check adds no table, no endpoints, and no CLI; it reuses what pulls already use.
 
-### How It Works
-
-Users add registry credentials in the dashboard (or CLI). LiteBin stores them and matches them against image URLs from the project DB.
-
-```
-Image from project DB: ghcr.io/myorg/myapp:latest
-                         ↓
-Match against registry configs by URL prefix
-                         ↓
-Found match: ghcr.io → use stored credentials
-                         ↓
-API call: GET https://ghcr.io/v2/myorg/myapp/manifests/latest
-         Authorization: Bearer <token>
-```
-
-### Registry Config
-
-Global registry credentials stored in the orchestrator DB. Any number of registries can be added.
-
-```sql
-CREATE TABLE registry_auth (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,                    -- display name (e.g., "My GHCR")
-  registry_url TEXT NOT NULL UNIQUE,     -- e.g., "ghcr.io", "123456789.dkr.ecr.us-east-1.amazonaws.com"
-  auth_type TEXT NOT NULL,               -- "bearer", "basic", "ecr"
-  username TEXT,                          -- for basic auth
-  password TEXT,                          -- for basic auth
-  token TEXT,                             -- for bearer auth (GHCR, GitLab, Gitea)
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
-```
-
-**Matching logic:** When checking an image, extract the registry URL from the image reference and match against `registry_auth.registry_url` by prefix:
-
-```
-Image: ghcr.io/myorg/myapp:latest
-  → registry host: ghcr.io
-  → match: ghcr.io in registry_auth → use those credentials
-
-Image: 123456789.dkr.ecr.us-east-1.amazonaws.com/myapp:latest
-  → registry host: 123456789.dkr.ecr.us-east-1.amazonaws.com
-  → match: 123456789.dkr.ecr.us-east-1.amazonaws.com in registry_auth
-```
-
-**No match:** Treat as public registry, call API without auth. If it returns 401, flag as auth error in the version catalog (don't silently fail).
-
-### Auth Types
-
-| Auth Type | Use Case | Config |
-|-----------|----------|--------|
-| `bearer` | GHCR, GitLab, Gitea, Harbor, Quay | Token only |
-| `basic` | Self-hosted `registry:2`, Harbor (some setups) | Username + password |
-| `ecr` | AWS ECR | AWS access key + secret key (LiteBin calls ECR GetAuthorizationToken API to get temporary bearer token) |
-
-### Common Registry Setup
-
-| Registry | Auth Type | How to Get Token |
-|----------|-----------|-----------------|
-| Docker Hub (private) | `bearer` | Docker Hub access token |
-| GHCR (private) | `bearer` | GitHub Personal Access Token (package:read scope) |
-| GitLab Container Registry | `bearer` | GitLab Personal Access Token (read_api or read_registry) |
-| Gitea / Forgejo | `bearer` | Gitea personal access token |
-| Harbor | `bearer` or `basic` | Robot account token |
-| AWS ECR | `ecr` | IAM access key with ecr:GetAuthorizationToken permission |
-| Self-hosted `registry:2` | `basic` | htpasswd username/password |
-| GCR / GAR | `bearer` | Google service account JSON key (parsed to extract token) |
-
-### Security
-
-- Passwords/tokens are stored in the SQLite DB. The DB itself is protected by Litestream backup (encrypted at rest via S3 SSE) and server-level security (LUKS, SSH hygiene).
-- Credentials are only used for registry API calls (manifest check, tag list). They are never logged, never included in responses, never sent to agents (registry API calls happen from the orchestrator, not agents — orchestrator passes the results to agents that need to pull).
-- Dashboard shows registry name and URL but masks the token/password.
-- ECR tokens are temporary — LiteBin calls `GetAuthorizationToken` before each check cycle, gets a 12-hour bearer token, uses it for API calls, discards it.
-
-### Dashboard
-
-Settings page shows configured registries:
-
-```
-Registry Credentials
-─────────────────────────────────────────────────────
-Registry              URL                                              Auth    Status
-─────────────────────────────────────────────────────
-My GHCR               ghcr.io                                          Bearer  ✓ (connected)
-AWS ECR               123456789.dkr.ecr.us-east-1.amazonaws.com        ECR     ✓ (connected)
-My Harbor             harbor.mycompany.com                             Basic   ✓ (connected)
-
-[+ Add Registry]
-```
-
-Clicking a registry shows: edit credentials, test connection, delete.
-
-### CLI
-
-```bash
-# Add a registry
-l8b registry add ghcr.io --token ghp_xxxxx --name "My GHCR"
-
-# Add AWS ECR
-l8b registry add 123456789.dkr.ecr.us-east-1.amazonaws.com --ecr --access-key AKIA... --secret-key xxxxx
-
-# Add self-hosted registry with basic auth
-l8b registry add harbor.mycompany.com --username robot --password xxxxx
-
-# List configured registries
-l8b registry list
-
-# Test connection
-l8b registry test ghcr.io
-
-# Remove
-l8b registry remove ghcr.io
-```
-
-### API Endpoints
-
-```
-GET    /admin/registries              — List configured registries (credentials masked)
-POST   /admin/registries              — Add registry
-PUT    /admin/registries/:id          — Update registry credentials
-DELETE /admin/registries/:id          — Remove registry
-POST   /admin/registries/:id/test     — Test registry connection
-```
+- **Matching:** take the registry host from the image reference the same way pulls do (`litebin-common/src/registry.rs` — host from the name, falling back to the default registry for host-less names, canonicalized). Use the matched registry's credentials; with no match, call anonymously.
+- **Auth:** the registry **Test** button already completes the token exchange the way `docker login` does (`orchestrator/src/routes/registries.rs`). Reuse that to obtain a bearer token, then `GET /v2/<name>/manifests/<reference>` and read `Docker-Content-Digest`.
+- **Failures:** a `401` on an anonymous call, or a rejected credential, is surfaced as an auth error on the project's update status — never a silent "no update".
+- **Agents:** checks run on the orchestrator, which holds the credentials. Agents are told only what to pull, as today.
+- **Not covered by the shipped feature:** AWS ECR's temporary-token exchange. Leave it out unless someone asks.
 
 ---
 

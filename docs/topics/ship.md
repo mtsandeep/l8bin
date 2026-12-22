@@ -36,22 +36,20 @@ project = "myapp-edge"
 node = "eu-agent-1"
 ```
 
-`l8b.local.toml` appears on its own the first time you save a destination — from `l8b dest add`, from the ship menu's *Add a destination…*, from the save prompt after deploying somewhere new, or from `l8b dest use`. Plain deploys to the anchor never create it. Neither file holds secrets; runtime env lives on the server (`l8b env push`).
+`l8b.local.toml` appears on its own the first time you save a destination — from `l8b dest add`, from the save prompt after deploying somewhere new, or from `l8b dest use`. Plain deploys to the anchor never create it. Neither file holds secrets; runtime env lives on the server (`l8b env push`).
 
 ### Choosing at ship time
 
-- **No destinations** — the anchor (or stored login) is used, as before.
-- **One destination** — used silently.
-- **Several** — ship lists them (cursor on `active`), plus *Add a destination…* and *Other server (not saved)…*:
+Without `--server` (or `L8B_SERVER`), ship shows a **Server** menu: every destination (cursor on `active`), the anchor, other servers you are logged in to, and *Add a new server…*:
 
 ```
-? Deploy to: › sandbox  http://localhost:5080  myapp-sandbox
-              prod     https://dash.example.com  myapp
-              Add a destination…
-              Other server (not saved)…
+? Server: › sandbox  http://localhost:5080  myapp-sandbox
+            prod     https://dash.example.com  myapp
+            http://localhost:5080  myapp (from l8b.toml)
+            Add a new server…
 ```
 
-Picking one moves `active`, so the next `l8b deploy`, `l8b status`, or `l8b env` command follows it. Deploying to an unsaved server ends with:
+Picking a destination moves `active`, so the next `l8b deploy` or `l8b env` command follows it. *Add a new server…* asks for a URL and logs in; it saves nothing by itself. Deploying to an unsaved server ends with:
 
 ```
 Save 'https://staging.example.com' as a destination for this repo? (Y/n)

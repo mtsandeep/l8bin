@@ -35,6 +35,8 @@ After a change, the previous domain keeps serving everything (dashboard, project
 
 A second domain change while one is running is refused until the job finishes; reopening the wizard re-attaches to a running job (e.g. after a page reload).
 
+How the staged job, the DNS record ledger, and the settings store fit together: [Platform Domain & Settings](../dev/platform-domain.md).
+
 ### The apex
 
 The bare domain (`example.com` itself) serves a small default landing page bundled with the orchestrator — nothing about the install is exposed (no version, app count, or dashboard link). On sslip.io hosts the title shows the server IP. Claim the apex as a **project custom domain** to serve your own site there instead; removing the claim brings the landing page back. The page lives in the orchestrator source (`orchestrator/src/routes/apex_page.html`) and ships with each release.
@@ -74,6 +76,8 @@ A deployed app that calls a service hosted on the **same server** through its pu
 Notes: adoption is lazy (containers pick entries up on their next deploy/recreate), the DNS port 53 is reserved (apps can't publish it), and on agent nodes the sidecar is opt-out via `L8B_DISABLE_SPLIT_DNS=1` (on `master_proxy` agents it only forwards — the records point at the master, a different host, so there is no hairpin to fix there). Reaching host services over `host.docker.internal` on other ports requires a matching firewall allowance — the installer opens 80/443 from Docker's ranges; anything else (e.g. a host database) needs its own rule.
 
 Zone behavior by routing mode: `master_proxy` wildcards the whole platform domain on the master; `cloudflare_dns` gives each node an exact-name zone covering only the projects it hosts (a cross-node name must keep resolving to its real IP, or the local Caddy would black-hole it). Per-node zones are pushed from the master over the agent API and persist locally — agent resolution keeps working when the master is down. Split DNS requires a rootful Linux Docker host (Docker Desktop cannot host the bridge-IP publish; the toggle shows the bind error there).
+
+Split DNS is off by default. How it works inside — zones, sidecar lifecycle, degradation, firewall requirements — is in [Same-Host Reachability](../architecture/same-host-reachability.md).
 
 ## CLI
 

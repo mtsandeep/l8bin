@@ -1,10 +1,13 @@
 import tailwindcss from '@tailwindcss/vite'
 import { defineConfig } from 'vite'
 import { resolve } from 'path'
+import docsPages from './docs/build.mjs'
 
 export default defineConfig({
   plugins: [
     tailwindcss(),
+    // A page per guide, and the sitemap
+    docsPages(),
     // Serve text/plain as UTF-8 (llms.txt) — vite omits the charset and the
     // browser falls back to a legacy codepage, mojibake-ing the em-dashes.
     {

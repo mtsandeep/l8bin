@@ -4,10 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Each docs guide is a page of its own** — every guide has its own address at `l8bin.com/docs/<name>`, with its content, title, and description in the page for search engines to read; the sitemap and `robots.txt` are written at build time. The earlier `/docs/#guide` addresses still open the guide and are replaced by its own.
+
+### Changed
+
+- **Site addresses without a trailing slash** — `/docs` and `/live` replace `/docs/` and `/live/`; the old forms redirect.
+- **Docs brought up to date** — the guides and API descriptions are corrected against the code, including the retire-domain endpoint, which leaves DNS records untouched; the project-migration and backup-enablement plans, both shipped, are replaced by the `master-migration` plan and the Project Backup guide; the split-horizon DNS plan by a Same-Host Reachability architecture doc and its open-items plan.
+
 ### Fixed
 
 - **Agent "Update" badge stayed stale until browser refresh** — `invalidateUpdateChecks()` now clears the 5-minute client-side `checkUpdates()` cache on update/restart triggers, manual refreshes, and `AgentUpdateModal` close/completion.
 - **Local Rustic backups failed on rootless project files** — backup helpers now retain the minimal capabilities needed to read container-owned `0600` files and preserve ownership on the staged copy.
+- **Docs page styling around the API reference** — the reference no longer turns the page grey and recolors text selection once it has loaded; it is now always dark (the light/dark switch is gone) on the site's dark colors, it scrolls inside its own area so the top bar stays in place, and section links open below the top bar without scroll animation.
 
 ## [0.5.2] - 2026-12-21
 

@@ -143,9 +143,9 @@ All running projects route directly to their container:
 
 ### Why direct routing
 
-Previously, multi-service projects routed through the orchestrator so it could health-check all services on every request. This broke WebSocket, gRPC, SSE, and other non-HTTP protocols because the orchestrator's proxy (reqwest) only supports standard HTTP.
+Multi-service traffic goes straight from Caddy to the public service container. Routing it through the orchestrator would confine it to the orchestrator's proxy (reqwest), which speaks standard HTTP only; direct routing lets WebSocket, gRPC, SSE, and other protocols work natively.
 
-With direct Caddy→container routing, all protocols work natively. Service health is handled by:
+Service health is handled by:
 
 - **Docker restart policy** (`restart: unless-stopped`) — crashed containers auto-restart
 - **Caddy 502 fallback** — if the public service container is down, Caddy falls back to the orchestrator which wakes all services
@@ -227,7 +227,7 @@ services:
 
 ### Rollback on failure
 
-When `rollback_on_failure` is true (deploy only), if any service fails to start, all previously started containers in the project are stopped and removed.
+When `rollback_on_failure` is true (deploy and dashboard recreate), if any service fails to start, all previously started containers in the project are stopped and removed.
 
 ---
 
@@ -276,7 +276,7 @@ CREATE TABLE project_services (
     mapped_port     INTEGER,
     memory_limit_mb INTEGER,
     cpu_limit       REAL,
-    status          TEXT NOT NULL DEFAULT 'stopped',  -- pending|unconfigured|deploying|running|stopped|error
+    status          TEXT NOT NULL DEFAULT 'stopped',  -- pending|unconfigured|deploying|running|stopped|error|completed
     instance_id     TEXT DEFAULT NULL,
     PRIMARY KEY (project_id, service_name)
 );
@@ -306,7 +306,7 @@ Denormalized fields on `projects` for the fast health-check path (no JOINs neede
 | `cap_add` / `cap_drop` | Supported |
 | `read_only` / `tmpfs` / `extra_hosts` | Supported |
 
-Unknown fields are silently captured (`#[serde(flatten)]`) for forward compatibility.
+Unknown fields are captured by the parser (`#[serde(flatten)]`) and then reported as `unsupported` by validation, which blocks the deploy.
 
 ### Variable interpolation
 
@@ -336,11 +336,13 @@ pub async fn start_services(
 ) -> Result<(), Response>
 
 pub struct StartServicesOpts {
-    pub force_recreate: bool,        // deploy/recreate → true, wake/dashboard → false
-    pub pull_images: bool,            // deploy → true, others → false
-    pub services: Option<HashSet<String>>,  // selective recreate, None = all
+    pub force_recreate: bool,        // deploy/recreate → true, wake/dashboard start → false
+    pub pull_images: bool,           // wake/dashboard start → true, deploy → false (pulled beforehand)
+    pub force_pull: bool,            // registry pull even when the image exists locally
+    pub services: Option<HashSet<String>>,  // selective start/recreate, None = all
     pub connect_orchestrator: bool,   // always true
-    pub rollback_on_failure: bool,    // deploy → true, others → false
+    pub rollback_on_failure: bool,    // deploy and dashboard recreate → true, others → false
+    pub skip_dns_wait: bool,          // waker only: skip the trailing DNS wait
 }
 ```
 
@@ -362,11 +364,11 @@ For each service level (parallel within level):
 
 | Caller | force_recreate | pull_images | services | rollback |
 |---|:---:|:---:|---|:---:|
-| Wake (auto-start) | false | true | None | false |
-| Dashboard start project | false | false | None | false |
+| Wake (auto-start) | false | true | None (stopped set for a partial start) | false |
+| Dashboard start project | first start only | true | None | false |
 | Dashboard start service | true | false | Some({svc}) | false |
 | Dashboard restart service | true | false | Some({svc}) | false |
-| Dashboard recreate | true | false | Some/None | false |
+| Dashboard recreate | true | false | None | true |
 | Deploy compose | true | false | None | true |
 
 ---
