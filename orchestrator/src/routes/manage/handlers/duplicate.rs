@@ -276,7 +276,7 @@ async fn insert_copy_rows(
         )
         .bind(new_id)
         .bind(service_name)
-        .bind(copy_engine::rescope_volume(&scoped_name, &source.id, new_id))
+        .bind(litebin_common::types::rescope_volume(&scoped_name, &source.id, new_id))
         .bind(container_path)
         .execute(&state.db)
         .await?;
@@ -351,7 +351,7 @@ async fn run_duplicate(state: &AppState, job: &DuplicateJob) -> anyhow::Result<(
 
     if job.copy_volumes {
         for volume in super::volume_list(&state.db, &project).await {
-            let to = copy_engine::rescope_volume(&volume, old_id, new_id);
+            let to = litebin_common::types::rescope_volume(&volume, old_id, new_id);
             match copy_engine::transfer_volume(state, source, target, &volume, &to).await {
                 Ok(()) => logs(state, new_id, &format!("volume '{volume}' copied")),
                 Err(e) => {

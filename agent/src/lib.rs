@@ -190,6 +190,14 @@ pub fn build_backup_router(state: AgentState) -> Router {
             get(routes::export::export_job_status).delete(routes::export::delete_export_job),
         )
         .route("/__l8b_backup/exports/{job_id}/archive", get(routes::export::download_export_archive))
+        .route(
+            "/__l8b_backup/imports",
+            post(routes::import::start_import_job).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024 * 1024)),
+        )
+        .route(
+            "/__l8b_backup/imports/{job_id}",
+            get(routes::import::import_job_status).delete(routes::import::delete_import_job),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(axum::middleware::from_fn(litebin_common::error::label_request))

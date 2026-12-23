@@ -21,6 +21,7 @@ const JOB_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 pub struct BackupToken {
     pub project_ids: HashSet<String>,
     pub expires_at: i64,
+    pub allow_import: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,17 +148,34 @@ pub async fn mint_backup_token(
     let ttl = req.ttl_seconds.clamp(60, 3600) as i64;
     let token = hex::encode(rand::random::<[u8; 32]>());
     let expires_at = now + ttl;
-    TOKENS.insert(token.clone(), BackupToken { project_ids: projects, expires_at });
-    Ok(Json(MintBackupTokenResponse { token, expires_at }))
+    TOKENS.insert(token.clone(), BackupToken { project_ids: projects, expires_at, allow_import: req.allow_import });
+    Ok(Json(MintBackupTokenResponse { token, expires_at, allow_import: req.allow_import }))
 }
 
-/// Validate a backup token and its project scope.
-pub fn check_backup_token(token: &str, project_id: &str) -> Result<(), ApiError> {
+fn token_for_project(token: &str, project_id: &str) -> Result<BackupToken, ApiError> {
     let now = chrono::Utc::now().timestamp();
     prune_expired(now);
     let entry = TOKENS.get(token).ok_or_else(|| ApiError::unauthorized("invalid or expired backup token"))?;
     if !entry.project_ids.contains(project_id) {
         return Err(ApiError::forbidden("backup token is not valid for this project"));
+    }
+    Ok(entry.clone())
+}
+
+/// Validate a backup/export token and its project scope.
+pub fn check_backup_token(token: &str, project_id: &str) -> Result<(), ApiError> {
+    let entry = token_for_project(token, project_id)?;
+    if entry.allow_import {
+        return Err(ApiError::forbidden("import token cannot access backup endpoints"));
+    }
+    Ok(())
+}
+
+/// Validate a direct-import token and its project scope.
+pub fn check_import_token(token: &str, project_id: &str) -> Result<(), ApiError> {
+    let entry = token_for_project(token, project_id)?;
+    if !entry.allow_import {
+        return Err(ApiError::forbidden("backup token cannot access import endpoints"));
     }
     Ok(())
 }
@@ -274,4 +292,27 @@ pub async fn backup_job_status(
         return Err(ApiError::unauthorized("invalid backup job token"));
     }
     Ok(Json(entry.job.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_tokens_are_scoped_to_imports() {
+        let now = chrono::Utc::now().timestamp();
+        let token = format!("test-import-token-{}", rand::random::<u64>());
+        TOKENS.insert(
+            token.clone(),
+            BackupToken {
+                project_ids: ["app".to_string()].into_iter().collect(),
+                expires_at: now + 60,
+                allow_import: true,
+            },
+        );
+        assert!(check_import_token(&token, "app").is_ok());
+        assert!(check_import_token(&token, "other").is_err());
+        assert!(check_backup_token(&token, "app").is_err());
+        TOKENS.remove(&token);
+    }
 }

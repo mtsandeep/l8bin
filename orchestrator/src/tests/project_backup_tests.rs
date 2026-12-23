@@ -144,3 +144,167 @@ async fn agent_token_rejects_local_node() {
         .await
         .assert_status(StatusCode::BAD_REQUEST);
 }
+
+fn direct_import_manifest(id: &str) -> Value {
+    json!({
+        "format": "litebin.export",
+        "version": 4,
+        "created_at": 1,
+        "source": { "master_version": "test", "node_id": "local", "architecture": null },
+        "project": {
+            "id": id,
+            "name": "Direct",
+            "description": null,
+            "is_background": false,
+            "image": "nginx:old",
+            "internal_port": 80,
+            "cmd": null,
+            "memory_limit_mb": null,
+            "cpu_limit": null,
+            "auto_stop_enabled": true,
+            "auto_stop_timeout_mins": 15,
+            "auto_start_enabled": false,
+            "allow_raw_ports": false,
+            "allow_docker_access": false,
+            "volumes": null,
+            "deploy_type": "image",
+            "custom_domain": null
+        },
+        "services": [{
+            "service_name": "web",
+            "image": "nginx:old",
+            "port": 80,
+            "cmd": null,
+            "is_public": true,
+            "depends_on": null,
+            "memory_limit_mb": null,
+            "cpu_limit": null,
+            "is_oneshot": false
+        }],
+        "volumes": [{
+            "scoped_name": format!("litebin_{id}_data"),
+            "service_name": "web",
+            "container_path": "/data"
+        }],
+        "images": [],
+        "routes": [],
+        "capabilities": [],
+        "payloads": [],
+        "flags": { "include_env": true, "include_volumes": true, "include_images": true }
+    })
+}
+
+async fn seed_direct_agent_node(db: &sqlx::SqlitePool) {
+    sqlx::query(
+        "INSERT INTO nodes (id, name, host, agent_port, status, fail_count, created_at, updated_at) \
+         VALUES ('rn', 'RN', '127.0.0.1', 1, 'online', 0, 0, 0)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn direct_import_prepare_creates_pending_agent_project() {
+    let (server, db) = logged_in_server_with_db("direct-prepare-owner").await;
+    seed_direct_agent_node(&db).await;
+    let resp = server
+        .post("/project-backup/imports/prepare")
+        .json(&json!({
+            "manifest": direct_import_manifest("src"),
+            "target_node_id": "rn",
+            "new_id": "copy"
+        }))
+        .await;
+    resp.assert_status(StatusCode::OK);
+    let body: Value = resp.json();
+    assert_eq!(body["project_id"], "copy");
+    assert_eq!(body["old_project_id"], "src");
+    assert_eq!(body["target_node_id"], "rn");
+    let row: (String, Option<String>, String) =
+        sqlx::query_as("SELECT name, node_id, status FROM projects WHERE id = 'copy'").fetch_one(&db).await.unwrap();
+    assert_eq!(row.0, "Direct");
+    assert_eq!(row.1.as_deref(), Some("rn"));
+    assert_eq!(row.2, "importing");
+    let volume: Option<String> =
+        sqlx::query_scalar("SELECT volume_name FROM project_volumes WHERE project_id = 'copy'")
+            .fetch_optional(&db)
+            .await
+            .unwrap();
+    assert_eq!(volume.as_deref(), Some("litebin_copy_data"));
+    let service_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_services WHERE project_id = 'copy'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(service_count, 1);
+}
+
+#[tokio::test]
+async fn direct_import_prepare_rejects_local_target() {
+    let (server, _db) = logged_in_server_with_db("direct-prepare-local-owner").await;
+    server
+        .post("/project-backup/imports/prepare")
+        .json(&json!({
+            "manifest": direct_import_manifest("src"),
+            "target_node_id": "local"
+        }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn direct_import_finalize_repoints_images_and_marks_stopped() {
+    let (server, db) = logged_in_server_with_db("direct-finalize-owner").await;
+    seed_direct_agent_node(&db).await;
+    server
+        .post("/project-backup/imports/prepare")
+        .json(&json!({
+            "manifest": direct_import_manifest("src"),
+            "target_node_id": "rn",
+            "new_id": "copy"
+        }))
+        .await
+        .assert_status(StatusCode::OK);
+    let resp = server
+        .post("/project-backup/imports/copy/finalize")
+        .json(&json!({
+            "start_after": false,
+            "image_repoints": [{ "from": "nginx:old", "to": "nginx:new" }]
+        }))
+        .await;
+    resp.assert_status(StatusCode::OK);
+    let body: Value = resp.json();
+    assert_eq!(body["status"], "stopped");
+    let project_image: Option<String> =
+        sqlx::query_scalar("SELECT image FROM projects WHERE id = 'copy'").fetch_one(&db).await.unwrap();
+    assert_eq!(project_image.as_deref(), Some("nginx:new"));
+    let service_image: Option<String> =
+        sqlx::query_scalar("SELECT image FROM project_services WHERE project_id = 'copy'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(service_image.as_deref(), Some("nginx:new"));
+    let project_status: String =
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = 'copy'").fetch_one(&db).await.unwrap();
+    assert_eq!(project_status, "stopped");
+}
+
+#[tokio::test]
+async fn direct_import_fail_marks_error() {
+    let (server, db) = logged_in_server_with_db("direct-fail-owner").await;
+    seed_direct_agent_node(&db).await;
+    server
+        .post("/project-backup/imports/prepare")
+        .json(&json!({
+            "manifest": direct_import_manifest("src"),
+            "target_node_id": "rn",
+            "new_id": "copy"
+        }))
+        .await
+        .assert_status(StatusCode::OK);
+    let resp = server.post("/project-backup/imports/copy/fail").json(&json!({ "error": "boom" })).await;
+    resp.assert_status(StatusCode::OK);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = 'copy'").fetch_one(&db).await.unwrap();
+    assert_eq!(status, "error");
+}

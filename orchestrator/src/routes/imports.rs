@@ -240,22 +240,83 @@ pub async fn import_bundle(
         )));
     }
 
-    if payload.target_node_id != "local" {
+    let mut warnings = validate_import_target(&state, &m, &payload.target_node_id).await?;
+    let target_ref =
+        if payload.target_node_id == "local" { NodeRef::Local } else { NodeRef::Agent(payload.target_node_id.clone()) };
+    let name = payload.name.clone().or_else(|| m.project.name.clone());
+    let description = payload.description.clone().or_else(|| m.project.description.clone());
+    let new_id = allocate_and_insert_import(
+        &state,
+        &m,
+        payload.new_id.as_deref(),
+        name.as_deref(),
+        description.as_deref(),
+        &payload.target_node_id,
+        &mut warnings,
+    )
+    .await?;
+
+    let job = ImportJob {
+        bundle_path: path.clone(),
+        old_id: m.project.id.clone(),
+        new_id: new_id.clone(),
+        target: target_ref,
+        include_env: payload.include_env && m.flags.include_env,
+        include_volumes: payload.include_volumes,
+        start_after: payload.start_after_import,
+    };
+    let state_bg = state.clone();
+    let new_id_bg = new_id.clone();
+    let delete_after = payload.delete_after_import;
+    tokio::spawn(async move {
+        let result = run_import(&state_bg, &job).await;
+        if delete_after && result.is_ok() {
+            let _ = tokio::fs::remove_file(&job.bundle_path).await;
+        }
+        if let Err(e) = result {
+            tracing::error!(project = %new_id_bg, error = %e, "import failed");
+            crate::routes::deploy::logs::push_deploy_log(&state_bg, &new_id_bg, &format!("import failed: {e}"));
+            let _ = status::transition(
+                &state_bg.db,
+                &new_id_bg,
+                ProjectStatus::Error,
+                &ProjectUpdateFields::default(),
+                None,
+            )
+            .await;
+        }
+    });
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "project_id": new_id,
+            "status": "importing",
+            "warnings": warnings,
+        })),
+    ))
+}
+
+pub(crate) async fn validate_import_target(
+    state: &AppState,
+    m: &manifest::ExportManifest,
+    target_node_id: &str,
+) -> Result<Vec<String>, ApiError> {
+    if target_node_id != "local" {
         match sqlx::query_as::<_, Node>("SELECT * FROM nodes WHERE id = ?")
-            .bind(&payload.target_node_id)
+            .bind(target_node_id)
             .fetch_optional(&state.db)
             .await?
         {
             Some(n) if n.status == litebin_common::types::NodeStatus::Online => {}
             Some(n) => return Err(ApiError::bad_request(format!("target node '{}' is not online", n.id))),
-            None => return Err(ApiError::not_found(format!("target node '{}' not found", payload.target_node_id))),
+            None => return Err(ApiError::not_found(format!("target node '{target_node_id}' not found"))),
         }
     }
     let target_ref =
-        if payload.target_node_id == "local" { NodeRef::Local } else { NodeRef::Agent(payload.target_node_id.clone()) };
-
-    let mut warnings: Vec<String> = Vec::new();
-    let target_arch = target_ref.architecture(&state).await;
+        if target_node_id == "local" { NodeRef::Local } else { NodeRef::Agent(target_node_id.to_string()) };
+    let mut warnings = Vec::new();
+    let target_arch = target_ref.architecture(state).await;
     match (&m.source.architecture, &target_arch) {
         (Some(a), Some(b)) if a != b => {
             if m.images.iter().any(|i| i.included) {
@@ -269,7 +330,6 @@ pub async fn import_bundle(
         }
         _ => {}
     }
-
     for img in m.images.iter().filter(|i| !i.included) {
         match &target_ref {
             NodeRef::Local => {
@@ -287,17 +347,21 @@ pub async fn import_bundle(
             )),
         }
     }
+    Ok(warnings)
+}
 
+pub(crate) async fn allocate_and_insert_import(
+    state: &AppState,
+    m: &manifest::ExportManifest,
+    requested: Option<&str>,
+    name: Option<&str>,
+    description: Option<&str>,
+    target_node_id: &str,
+    warnings: &mut Vec<String>,
+) -> Result<String, ApiError> {
     let reserved = [state.platform.dashboard_subdomain(), state.platform.poke_subdomain()];
     let base = m.project.id.clone();
-    let name = payload.name.clone().or_else(|| m.project.name.clone());
-    let description = payload.description.clone().or_else(|| m.project.description.clone());
-
-    // Allocate + claim the id. A concurrent import can steal it between the
-    // check and the INSERT; the unique constraint surfaces that race and the
-    // loop retries with a fresh suffix. The projects INSERT runs first, so a
-    // failed attempt leaves no partial rows behind.
-    let mut requested = payload.new_id.clone();
+    let mut requested = requested.map(str::to_string);
     let mut alloc = None;
     for _ in 0..3 {
         let candidate = copy_engine::allocate_project_id(&state.db, &reserved, requested.as_deref(), &base)
@@ -310,17 +374,7 @@ pub async fn import_bundle(
                 candidate.id
             ));
         }
-        match insert_from_manifest(
-            &state,
-            &m,
-            &candidate.id,
-            name.as_deref(),
-            description.as_deref(),
-            &payload.target_node_id,
-            &mut warnings,
-        )
-        .await
-        {
+        match insert_from_manifest(state, m, &candidate.id, name, description, target_node_id, warnings).await {
             Ok(()) => {
                 alloc = Some(candidate);
                 break;
@@ -348,44 +402,10 @@ pub async fn import_bundle(
     if m.project.allow_raw_ports {
         warnings.push("raw ports enabled — this project binds host ports on its node".into());
     }
-
-    let job = ImportJob {
-        bundle_path: path.clone(),
-        old_id: m.project.id.clone(),
-        new_id: alloc.id.clone(),
-        target: target_ref,
-        include_env: payload.include_env && m.flags.include_env,
-        include_volumes: payload.include_volumes,
-        start_after: payload.start_after_import,
-    };
-    let state_bg = state.clone();
-    let new_id = alloc.id.clone();
-    let delete_after = payload.delete_after_import;
-    tokio::spawn(async move {
-        let result = run_import(&state_bg, &job).await;
-        if delete_after && result.is_ok() {
-            let _ = tokio::fs::remove_file(&job.bundle_path).await;
-        }
-        if let Err(e) = result {
-            tracing::error!(project = %new_id, error = %e, "import failed");
-            crate::routes::deploy::logs::push_deploy_log(&state_bg, &new_id, &format!("import failed: {e}"));
-            let _ =
-                status::transition(&state_bg.db, &new_id, ProjectStatus::Error, &ProjectUpdateFields::default(), None)
-                    .await;
-        }
-    });
-
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "project_id": alloc.id,
-            "status": "importing",
-            "warnings": warnings,
-        })),
-    ))
+    Ok(alloc.id)
 }
 
-async fn insert_from_manifest(
+pub(crate) async fn insert_from_manifest(
     state: &AppState,
     m: &manifest::ExportManifest,
     new_id: &str,
@@ -494,7 +514,7 @@ async fn insert_from_manifest(
         )
         .bind(new_id)
         .bind(&vol.service_name)
-        .bind(copy_engine::rescope_volume(&vol.scoped_name, &m.project.id, new_id))
+        .bind(litebin_common::types::rescope_volume(&vol.scoped_name, &m.project.id, new_id))
         .bind(&vol.container_path)
         .execute(&state.db)
         .await?;
@@ -567,7 +587,7 @@ async fn restore_import_tree(
             let source = extract_root.join(dir_rel);
             let spool = tmp.join(format!("import-volume-{}.tar", uuid::Uuid::new_v4().simple()));
             litebin_common::export::tree::pack_tree_tar(&source, "volume", &spool)?;
-            let to = copy_engine::rescope_volume(scoped, &job.old_id, &job.new_id);
+            let to = litebin_common::types::rescope_volume(scoped, &job.old_id, &job.new_id);
             let tar = file_stream(&spool);
             let res = job.target.transfer_in(state, &litebin_common::docker::TransferKind::Volume(to), tar).await;
             let _ = tokio::fs::remove_file(&spool).await;

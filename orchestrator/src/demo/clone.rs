@@ -242,7 +242,7 @@ async fn insert_instance_rows(state: &AppState, parent: &Project, new_id: &str) 
         )
         .bind(new_id)
         .bind(service_name)
-        .bind(copy_engine::rescope_volume(&scoped_name, &parent.id, new_id))
+        .bind(litebin_common::types::rescope_volume(&scoped_name, &parent.id, new_id))
         .bind(container_path)
         .execute(&state.db)
         .await?;

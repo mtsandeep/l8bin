@@ -137,7 +137,7 @@ async fn capture_locked(state: &AppState, parent: &Project, source: &Project, no
         let parent_scoped = if source.id == parent.id {
             scoped.clone()
         } else {
-            copy_engine::rescope_volume(scoped, &source.id, &parent.id)
+            litebin_common::types::rescope_volume(scoped, &source.id, &parent.id)
         };
         rows.push((parent_scoped, seed));
     }
@@ -237,7 +237,7 @@ pub async fn restore(state: &AppState, parent_id: &str, new_id: &str, baseline: 
     let node = parent_node(&parent);
 
     for (source, seed) in &baseline.volumes {
-        let target = copy_engine::rescope_volume(source, parent_id, new_id);
+        let target = litebin_common::types::rescope_volume(source, parent_id, new_id);
         copy_engine::transfer_volume(state, &node, &node, seed, &target).await?;
     }
 

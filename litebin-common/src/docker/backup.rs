@@ -94,6 +94,7 @@ pub fn cleanup_stale_backup_stages() {
         if !name.starts_with(".l8b-backup-stage-")
             && !name.starts_with(".l8b-backup-images-")
             && !name.starts_with(".l8b-export-")
+            && !name.starts_with(".l8b-import-")
         {
             continue;
         }

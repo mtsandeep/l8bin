@@ -14,7 +14,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::Stream;
 use litebin_common::docker::TransferKind;
-use litebin_common::types::scope_volume_source;
 use tokio::sync::Semaphore;
 use tokio_util::io::StreamReader;
 
@@ -399,18 +398,6 @@ fn resolve_scoped_volume(scoped: &str, host_projects_dir: Option<&str>) -> Strin
     }
 }
 
-/// Re-scope a scoped volume/bind name from one project id to another:/// `litebin_{old}_{name}` → `litebin_{new}_{name}`, `projects/{old}/…` →
-/// `projects/{new}/…`. Absolute binds and unknown shapes pass through.
-pub fn rescope_volume(scoped: &str, old_id: &str, new_id: &str) -> String {
-    if let Some(rest) = scoped.strip_prefix(&format!("litebin_{old_id}_")) {
-        scope_volume_source(rest, new_id)
-    } else if let Some(rest) = scoped.strip_prefix(&format!("projects/{old_id}/")) {
-        format!("projects/{new_id}/{rest}")
-    } else {
-        scoped.to_string()
-    }
-}
-
 /// Directory for copy-engine spool files. Prefers the orchestrator data dir
 /// (resolved from DATABASE_URL); falls back to the system temp dir for
 /// in-memory test databases.
@@ -422,7 +409,8 @@ pub fn spool_dir(state: &AppState) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{rescope_volume, resolve_scoped_volume};
+    use super::resolve_scoped_volume;
+    use litebin_common::types::rescope_volume;
 
     #[test]
     fn rescopes_named_volumes_and_relative_binds() {

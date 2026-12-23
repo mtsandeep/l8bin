@@ -6,6 +6,7 @@ pub mod env;
 pub mod export;
 pub mod health;
 pub mod images;
+pub mod import;
 pub mod project_meta;
 pub mod register;
 pub mod update;

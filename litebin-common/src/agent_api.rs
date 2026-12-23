@@ -408,12 +408,25 @@ pub const BACKUP_TOKEN_HEADER: &str = "x-l8b-backup-token";
 pub struct MintBackupTokenRequest {
     pub project_ids: Vec<String>,
     pub ttl_seconds: u64,
+    /// Restrict the token to direct agent import endpoints.
+    #[serde(default)]
+    pub allow_import: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MintBackupTokenResponse {
     pub token: String,
     pub expires_at: i64,
+    /// True when the agent confirmed the token is import-scoped.
+    #[serde(default)]
+    pub allow_import: bool,
+}
+
+/// One loaded-image reference change after restore.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct ImageRefRepoint {
+    pub from: String,
+    pub to: String,
 }
 
 // ── Node registration & project meta (/internal/*) ───────────────────────────

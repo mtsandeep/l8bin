@@ -285,7 +285,6 @@ Medium-high — the agent is the least-tested crate despite owning container lif
 
 Remaining items after the backup hardening pass:
 
-- Restore/import to agent nodes still uploads through master (`manager → master → agent`); a token-gated direct agent import is a follow-up.
 - Uploaded images are re-exported/captured every backup even when unchanged; consider caching by digest.
 - Manager hard-kill leftovers (`data/tmp` `.part`, `data/restore/*` work dirs) need an age-based startup sweep.
 - Local backups copy project + volumes into a stage every run; reflink/direct-mode is a larger tradeoff.

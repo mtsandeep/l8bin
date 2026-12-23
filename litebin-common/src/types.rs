@@ -385,6 +385,19 @@ pub fn scope_volume_source(name: &str, project_id: &str) -> String {
     }
 }
 
+/// Re-scope a scoped volume/bind name from one project id to another:
+/// `litebin_{old}_{name}` → `litebin_{new}_{name}`, `projects/{old}/…` → `projects/{new}/…`.
+/// Absolute binds and unknown shapes pass through.
+pub fn rescope_volume(scoped: &str, old_id: &str, new_id: &str) -> String {
+    if let Some(rest) = scoped.strip_prefix(&format!("litebin_{old_id}_")) {
+        scope_volume_source(rest, new_id)
+    } else if let Some(rest) = scoped.strip_prefix(&format!("projects/{old_id}/")) {
+        format!("projects/{new_id}/{rest}")
+    } else {
+        scoped.to_string()
+    }
+}
+
 /// Classification of a volume source for cleanup purposes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VolumeKind {
