@@ -79,7 +79,7 @@ pub struct UploadQuery {
 
 /// Resolve a request file name to a path inside the imports folder, or None
 /// when the name is unsafe.
-fn import_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn import_path(name: &str) -> Option<PathBuf> {
     if !valid_file_name(name) {
         return None;
     }

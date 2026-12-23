@@ -42,6 +42,11 @@ All `/project-backup/*` routes accept a dashboard session or a backup-scoped dep
 | `GET /project-backup/projects/{id}/images` | Legacy uploaded-image archive fallback; registry images are skipped |
 | `POST /project-backup/nodes/{node_id}/agent-token` | Mint a short-lived, project-scoped backup token on a remote agent; returns the agent's `/__l8b_backup` endpoint and CA certificate |
 | `POST /project-backup/local/backup` | Run a Rustic backup for a project on the local master node; accepts optional `image_refs` and returns the project snapshot plus optional `images_snapshot_id`/`captured_images` |
+| `POST /project-backup/projects/{id}/restore` | Restore a bundle from the imports folder into an existing local project |
+| `POST /project-backup/projects/{id}/restore/prepare` | Validate and stop an existing agent project for direct restore |
+| `POST /project-backup/projects/{id}/restore/agent-token` | Mint an import token that may replace the existing agent project |
+| `POST /project-backup/projects/{id}/restore/finalize` | Apply image repoints and optionally start an existing-project restore |
+| `POST /project-backup/projects/{id}/restore/fail` | Mark an existing-project restore failed |
 
 The export and import routes are also open to backup-scoped tokens:
 
@@ -59,7 +64,7 @@ Agent-side backup endpoints are isolated from normal agent traffic:
 - `POST /__l8b_backup/exports` — starts a full flat-v4 export job for a scoped project from a caller-supplied project manifest; requires the backup token header.
 - `GET /__l8b_backup/exports/{job_id}` — polls the export job; `GET …/archive` streams the packed `.l8b.tar.gz`; both require the job status token.
 - `DELETE /__l8b_backup/exports/{job_id}` — removes the job and its staged files.
-- `POST /__l8b_backup/imports` — streams a flat-v4 bundle for an import-scoped project and starts a restore job; requires an import-scoped token.
+- `POST /__l8b_backup/imports` — streams a flat-v4 bundle for an import-scoped project and starts a restore job; requires an import-scoped token. With `replace_existing=true`, requires a restore token and replaces the existing project's selected data.
 - `GET /__l8b_backup/imports/{job_id}` — polls the import job, including image-ref repoints; `DELETE …` drops the completed job; both require the job status token.
 
 Agent jobs live in memory and expire. Import tokens are minted with `allow_import` and are rejected by backup/export endpoints (and vice versa). The external tool reaches the agent through the endpoint and CA returned by the master; the `/__l8b_backup/*` paths are served through the agent's Caddy.
@@ -74,12 +79,35 @@ Agent jobs live in memory and expire. Import tokens are minted with `allow_impor
 
 ## Restore
 
-LiteBin has no restore UI and no in-place restore API. An external tool restores by supplying a flat manifest-v4 `.l8b.tar.gz` as a **new** project:
+LiteBin has no restore UI. An external tool restores by supplying a flat manifest-v4 `.l8b.tar.gz` either as a **new** project or into an **existing** project.
+
+### New project
 
 - For a **local** target, upload to `POST /imports/upload` and call `POST /imports`.
 - For an **agent** target, the master first creates/validates the pending project from the manifest at `POST /project-backup/imports/prepare`, then mints an import-scoped agent token at `POST /project-backup/imports/{project_id}/agent-token`. The tool streams the bundle directly to the agent's `POST /__l8b_backup/imports`, polls the agent job, and calls `POST /project-backup/imports/{project_id}/finalize` on the master with the job's image-ref repoints. Failures are recorded through `POST /project-backup/imports/{project_id}/fail`. Older agents/masters fall back to the master `/imports` flow.
 
-Replacing an existing project's data from a backup is not implemented.
+### Existing project
+
+Restoring into an existing project keeps its ID, routes/domains, services, capabilities, and DB settings, and replaces only the selected data from a bundle of the **same** project id:
+
+- `include_files` (default true) — replace the project directory except live config files `compose.yaml` and `metadata.json`, which stay current.
+- `include_env` (default true) — replace top-level `.env*` from the bundle; requires `include_files`. With `include_env=false`, the current `.env*` is preserved. `.env.l8bin` is never restored.
+- `include_volumes` (default true) — replace Docker named volume contents from the bundle.
+- `include_images` (default true) — load uploaded `sha256:` images and repoint the project's image refs.
+
+At least one component must be selected. The project is stopped before changes and reported as `importing`; restore is offline.
+
+**Local project:** upload the bundle to `POST /imports/upload`, then call `POST /project-backup/projects/{id}/restore` with the bundle file name, component flags, `start_after`, and optional `delete_after_restore`. The route returns `202`; progress and completion appear in the project's deploy log.
+
+**Agent project:**
+
+1. `POST /project-backup/projects/{id}/restore/prepare` with the manifest and component flags validates the request, stops the project, and returns the target node.
+2. `POST /project-backup/projects/{id}/restore/agent-token` mints an import token with `allow_replace`; if the agent does not support in-place restore the project returns to `stopped` and the route returns `501`.
+3. Stream the bundle to the agent's `POST /__l8b_backup/imports` with `replace_existing=true` and the component flags; poll `GET /__l8b_backup/imports/{job_id}` and delete the completed job.
+4. `POST /project-backup/projects/{id}/restore/finalize` applies image repoints, refreshes compose/env metadata on the master, and optionally starts the project.
+5. `POST /project-backup/projects/{id}/restore/fail` records failure and marks the project `error`.
+
+**Rollback:** the current project directory is renamed to a temporary `.l8b-restore-old-*` directory and restored on failure. Docker volumes cannot be renamed, so each existing target volume is copied to a temporary backup volume first; the restored data replaces the original volume name and the backup is copied back if replacement fails. Backups are deleted after success. A failed volume rollback leaves the backup volume in place and names it in the error.
 
 LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle only, so producing that bundle from a stored snapshot is left to the external tool. Exports can be encrypted with `age_recipient` before they leave the master; the tool decrypts them when needed.
 
@@ -87,7 +115,7 @@ LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle
 
 - Deploy tokens carry a cumulative scope; `backup` is a dedicated capability that reaches only the backup, export, and import routes.
 - `nodes.backup_capable` records that a node supports the Rustic runner. It is set when a backup on that node succeeds.
-- Agent backup tokens, import tokens, and job status tokens are short-lived and held in memory only. Direct agent calls use HTTPS to the agent endpoint with the platform CA returned by the master; import tokens are project-scoped and cannot call backup/export endpoints.
+- Agent backup tokens, import tokens, and job status tokens are short-lived and held in memory only. Direct agent calls use HTTPS to the agent endpoint with the platform CA returned by the master; import tokens are project-scoped and cannot call backup/export endpoints. Replacing an existing project requires a token minted with `allow_replace`, which is only issued after the project is prepared and stopped.
 - Repository credentials are supplied per job and never persisted by LiteBin.
 - Rustic is exercised only by the backup APIs above. Normal export/import uses LiteBin's flat-v4 implementation directly and does not use Rustic.
 
@@ -101,7 +129,9 @@ LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle
 | mTLS token mint, `/__l8b_backup/jobs`, `/__l8b_backup/exports`, token and job stores | `agent/src/routes/backup.rs`, `agent/src/routes/export.rs` |
 | `/__l8b_backup/imports` and agent-local restore | `agent/src/routes/import.rs` |
 | Direct import prepare/token/finalize/fail master routes | `orchestrator/src/routes/project_backup.rs` |
-| Shared export bundle primitives (`manifest`, `tree`, `bundle`, staging) | `litebin-common/src/export/` |
+| Existing-project restore master routes | `orchestrator/src/routes/project_backup.rs` |
+| Shared export bundle primitives (`manifest`, `tree`, `bundle`, `restore`, staging) | `litebin-common/src/export/` |
+| In-place restore engine (directory swap, volume backup/rollback, images) | `litebin-common/src/export/restore.rs` |
 | Caddy exposure for `/__l8b_backup/*` | `agent/src/routes/waker/caddy.rs` |
 | `RusticBackupSpec`, `RusticBackupImagesSpec`, staging, and the Rustic runner | `litebin-common/src/docker/backup.rs` |
 | Flat-v4 export/import and age encryption | `orchestrator/src/routes/exports.rs`, `imports.rs`, `manage/handlers/export.rs` |

@@ -308,3 +308,77 @@ async fn direct_import_fail_marks_error() {
         sqlx::query_scalar("SELECT status FROM projects WHERE id = 'copy'").fetch_one(&db).await.unwrap();
     assert_eq!(status, "error");
 }
+
+
+#[tokio::test]
+async fn restore_existing_local_rejects_missing_bundle_and_bad_options() {
+    let (server, db) = logged_in_server_with_db("restore-local-validation-owner").await;
+    server.post("/projects").json(&json!({"id": "app"})).await.assert_status(StatusCode::CREATED);
+    sqlx::query("UPDATE projects SET status = 'stopped' WHERE id = 'app'").execute(&db).await.unwrap();
+    server
+        .post("/project-backup/projects/app/restore")
+        .json(&json!({
+            "file": "missing.l8b.tar.gz",
+            "include_files": false,
+            "include_env": true
+        }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    server
+        .post("/project-backup/projects/app/restore")
+        .json(&json!({ "file": "missing.l8b.tar.gz" }))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn restore_existing_prepare_rejects_local_and_mismatched_projects() {
+    let (server, db) = logged_in_server_with_db("restore-prepare-validation-owner").await;
+    server.post("/projects").json(&json!({"id": "app"})).await.assert_status(StatusCode::CREATED);
+    sqlx::query("UPDATE projects SET status = 'stopped' WHERE id = 'app'").execute(&db).await.unwrap();
+    server
+        .post("/project-backup/projects/app/restore/prepare")
+        .json(&json!({ "manifest": direct_import_manifest("app") }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
+    seed_direct_agent_node(&db).await;
+    sqlx::query("UPDATE projects SET node_id = 'rn' WHERE id = 'app'").execute(&db).await.unwrap();
+    server
+        .post("/project-backup/projects/app/restore/prepare")
+        .json(&json!({ "manifest": direct_import_manifest("other") }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    let status: String = sqlx::query_scalar("SELECT status FROM projects WHERE id = 'app'").fetch_one(&db).await.unwrap();
+    assert_eq!(status, "stopped");
+}
+
+#[tokio::test]
+async fn restore_existing_agent_token_requires_pending_restore() {
+    let (server, db) = logged_in_server_with_db("restore-token-validation-owner").await;
+    server.post("/projects").json(&json!({"id": "app"})).await.assert_status(StatusCode::CREATED);
+    seed_direct_agent_node(&db).await;
+    sqlx::query("UPDATE projects SET node_id = 'rn', status = 'stopped' WHERE id = 'app'")
+        .execute(&db)
+        .await
+        .unwrap();
+    server
+        .post("/project-backup/projects/app/restore/agent-token")
+        .json(&json!({ "ttl_seconds": 900 }))
+        .await
+        .assert_status(StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn restore_existing_fail_marks_error() {
+    let (server, db) = logged_in_server_with_db("restore-fail-owner").await;
+    server.post("/projects").json(&json!({"id": "app"})).await.assert_status(StatusCode::CREATED);
+    sqlx::query("UPDATE projects SET status = 'stopped' WHERE id = 'app'").execute(&db).await.unwrap();
+    let resp = server
+        .post("/project-backup/projects/app/restore/fail")
+        .json(&json!({ "error": "replace failed" }))
+        .await;
+    resp.assert_status(StatusCode::OK);
+    let status: String = sqlx::query_scalar("SELECT status FROM projects WHERE id = 'app'").fetch_one(&db).await.unwrap();
+    assert_eq!(status, "error");
+}

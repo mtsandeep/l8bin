@@ -411,6 +411,9 @@ pub struct MintBackupTokenRequest {
     /// Restrict the token to direct agent import endpoints.
     #[serde(default)]
     pub allow_import: bool,
+    /// Allow restoring into an existing project through the import endpoints.
+    #[serde(default)]
+    pub allow_replace: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -420,6 +423,9 @@ pub struct MintBackupTokenResponse {
     /// True when the agent confirmed the token is import-scoped.
     #[serde(default)]
     pub allow_import: bool,
+    /// True when the agent confirmed the token may replace an existing project.
+    #[serde(default)]
+    pub allow_replace: bool,
 }
 
 /// One loaded-image reference change after restore.

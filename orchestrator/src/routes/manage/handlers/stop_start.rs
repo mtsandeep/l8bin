@@ -237,6 +237,9 @@ pub async fn start_project(
     if project.status == ProjectStatus::Pending {
         return Err(ApiError::bad_request(format!("project '{}' has not been staged yet", project_id)));
     }
+    if project.status == ProjectStatus::Importing {
+        return Err(ApiError::conflict(format!("project '{}' is being restored", project_id)));
+    }
 
     // Capability start gate: a missing grant (deferred or revoked) must block
     // the start, not silently degrade it.

@@ -22,6 +22,7 @@ pub struct BackupToken {
     pub project_ids: HashSet<String>,
     pub expires_at: i64,
     pub allow_import: bool,
+    pub allow_replace: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,8 +149,21 @@ pub async fn mint_backup_token(
     let ttl = req.ttl_seconds.clamp(60, 3600) as i64;
     let token = hex::encode(rand::random::<[u8; 32]>());
     let expires_at = now + ttl;
-    TOKENS.insert(token.clone(), BackupToken { project_ids: projects, expires_at, allow_import: req.allow_import });
-    Ok(Json(MintBackupTokenResponse { token, expires_at, allow_import: req.allow_import }))
+    TOKENS.insert(
+        token.clone(),
+        BackupToken {
+            project_ids: projects,
+            expires_at,
+            allow_import: req.allow_import || req.allow_replace,
+            allow_replace: req.allow_replace,
+        },
+    );
+    Ok(Json(MintBackupTokenResponse {
+        token,
+        expires_at,
+        allow_import: req.allow_import || req.allow_replace,
+        allow_replace: req.allow_replace,
+    }))
 }
 
 fn token_for_project(token: &str, project_id: &str) -> Result<BackupToken, ApiError> {
@@ -176,6 +190,15 @@ pub fn check_import_token(token: &str, project_id: &str) -> Result<(), ApiError>
     let entry = token_for_project(token, project_id)?;
     if !entry.allow_import {
         return Err(ApiError::forbidden("backup token cannot access import endpoints"));
+    }
+    Ok(())
+}
+
+/// Validate an import token that may replace an existing project.
+pub fn check_restore_token(token: &str, project_id: &str) -> Result<(), ApiError> {
+    let entry = token_for_project(token, project_id)?;
+    if !entry.allow_replace {
+        return Err(ApiError::forbidden("import token cannot replace an existing project"));
     }
     Ok(())
 }
@@ -308,11 +331,42 @@ mod tests {
                 project_ids: ["app".to_string()].into_iter().collect(),
                 expires_at: now + 60,
                 allow_import: true,
+                allow_replace: false,
             },
         );
         assert!(check_import_token(&token, "app").is_ok());
         assert!(check_import_token(&token, "other").is_err());
         assert!(check_backup_token(&token, "app").is_err());
         TOKENS.remove(&token);
+    }
+
+    #[test]
+    fn restore_tokens_require_allow_replace() {
+        let now = chrono::Utc::now().timestamp();
+        let import_token = format!("test-import-token-{}", rand::random::<u64>());
+        let restore_token = format!("test-restore-token-{}", rand::random::<u64>());
+        TOKENS.insert(
+            import_token.clone(),
+            BackupToken {
+                project_ids: ["app".to_string()].into_iter().collect(),
+                expires_at: now + 60,
+                allow_import: true,
+                allow_replace: false,
+            },
+        );
+        TOKENS.insert(
+            restore_token.clone(),
+            BackupToken {
+                project_ids: ["app".to_string()].into_iter().collect(),
+                expires_at: now + 60,
+                allow_import: true,
+                allow_replace: true,
+            },
+        );
+        assert!(check_restore_token(&import_token, "app").is_err());
+        assert!(check_restore_token(&restore_token, "app").is_ok());
+        assert!(check_backup_token(&restore_token, "app").is_err());
+        TOKENS.remove(&import_token);
+        TOKENS.remove(&restore_token);
     }
 }

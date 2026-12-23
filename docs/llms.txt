@@ -155,7 +155,7 @@ Already have the `l8b` binary? Register it directly:
 - [Env & secrets](https://l8bin.com/docs/guides/env-secrets.md) — Per-project .env files and injection
 - [Security internals](https://l8bin.com/docs/guides/security.md) — Auth, mTLS, deploy tokens
 - [Backup](https://l8bin.com/docs/guides/backup.md) — Litestream sidecar, S3/R2 destinations, restore
-- [Project backup](https://l8bin.com/docs/guides/project-backup.md) — Rustic backup hooks for an external tool: backup-scoped tokens, the per-node runner, and restore-by-import
+- [Project backup](https://l8bin.com/docs/guides/project-backup.md) — Rustic backup hooks for an external tool: backup-scoped tokens, the per-node runner, restore-by-import, and existing-project restore
 - [Demo mode](https://l8bin.com/docs/guides/demo-mode.md) — Public demos: shared mode with scheduled resets, per-session instances with a hard TTL, baseline seeding
 - [GitHub connect](https://l8bin.com/docs/guides/github-connect.md) — GitHub App/PAT connect and deploy-from-repo
 - [AI-native](https://l8bin.com/docs/guides/ai-native.md) — agent operability: token scopes, JSON output, MCP, device pairing

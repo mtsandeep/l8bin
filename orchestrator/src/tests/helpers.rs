@@ -319,6 +319,17 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/project-backup/imports/{project_id}/finalize", post(routes::project_backup::direct_import_finalize))
         .route("/project-backup/imports/{project_id}/fail", post(routes::project_backup::direct_import_fail))
+        .route("/project-backup/projects/{id}/restore", post(routes::project_backup::restore_existing_local))
+        .route("/project-backup/projects/{id}/restore/prepare", post(routes::project_backup::restore_existing_prepare))
+        .route(
+            "/project-backup/projects/{id}/restore/agent-token",
+            post(routes::project_backup::restore_existing_agent_token),
+        )
+        .route(
+            "/project-backup/projects/{id}/restore/finalize",
+            post(routes::project_backup::restore_existing_finalize),
+        )
+        .route("/project-backup/projects/{id}/restore/fail", post(routes::project_backup::restore_existing_fail))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::guard::require_backup));
     let api = Router::new()
         .merge(auth_public)

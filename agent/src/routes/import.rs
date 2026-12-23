@@ -14,6 +14,7 @@ use litebin_common::agent_api::{BACKUP_TOKEN_HEADER, ImageRefRepoint};
 use litebin_common::docker::TransferKind;
 use litebin_common::error::ApiError;
 use litebin_common::export::manifest::{ExportManifest, MANIFEST_VERSION};
+use litebin_common::export::restore::{RestoreOptions, restore_existing_project};
 use litebin_common::export::{bundle, stream, tree};
 use litebin_common::image_layout::write_image_bundle_tar;
 use litebin_common::types::rescope_volume;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 use crate::AgentState;
-use crate::routes::backup::{JOB_TOKEN_HEADER, check_import_token, read_header, safe_project_id};
+use crate::routes::backup::{JOB_TOKEN_HEADER, check_import_token, check_restore_token, read_header, safe_project_id};
 
 const JOB_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 
@@ -33,6 +34,12 @@ pub struct ImportQuery {
     pub include_env: bool,
     #[serde(default = "default_true")]
     pub include_volumes: bool,
+    #[serde(default)]
+    pub replace_existing: bool,
+    #[serde(default = "default_true")]
+    pub include_files: bool,
+    #[serde(default = "default_true")]
+    pub include_images: bool,
 }
 
 fn default_true() -> bool {
@@ -76,12 +83,25 @@ pub async fn start_import_job(
     body: Body,
 ) -> Result<Json<ImportJobStartResponse>, ApiError> {
     let token = read_header(&headers, BACKUP_TOKEN_HEADER)?;
-    check_import_token(token, q.project_id.trim())?;
+    if q.replace_existing {
+        check_restore_token(token, q.project_id.trim())?;
+    } else {
+        check_import_token(token, q.project_id.trim())?;
+    }
     if !safe_project_id(&q.project_id) {
         return Err(ApiError::bad_request("invalid project_id"));
     }
     if !safe_project_id(&q.old_project_id) {
         return Err(ApiError::bad_request("invalid old_project_id"));
+    }
+    let restore_options = RestoreOptions {
+        include_files: q.include_files,
+        include_env: q.include_env,
+        include_volumes: q.include_volumes,
+        include_images: q.include_images,
+    };
+    if q.replace_existing {
+        restore_options.validate().map_err(|error| ApiError::bad_request(error.to_string()))?;
     }
 
     let now = chrono::Utc::now().timestamp();
@@ -130,7 +150,12 @@ pub async fn start_import_job(
             manifest.version
         )));
     }
-    if manifest.project.id != q.old_project_id {
+    if q.replace_existing {
+        if manifest.project.id != q.project_id {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(ApiError::bad_request("bundle project id does not match restore target"));
+        }
+    } else if manifest.project.id != q.old_project_id {
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
         return Err(ApiError::bad_request("bundle project id does not match old_project_id"));
     }
@@ -156,9 +181,25 @@ pub async fn start_import_job(
     let old_id = q.old_project_id.clone();
     let include_env = q.include_env;
     let include_volumes = q.include_volumes;
+    let replace_existing = q.replace_existing;
     tokio::spawn(async move {
-        let outcome =
-            run_import_job(&docker, &work_dir, &archive_path, &old_id, &new_id, include_env, include_volumes).await;
+        let outcome = if replace_existing {
+            run_replace_job(
+                &docker,
+                &work_dir,
+                &archive_path,
+                &new_id,
+                RestoreOptions {
+                    include_files: q.include_files,
+                    include_env: q.include_env,
+                    include_volumes: q.include_volumes,
+                    include_images: q.include_images,
+                },
+            )
+            .await
+        } else {
+            run_import_job(&docker, &work_dir, &archive_path, &old_id, &new_id, include_env, include_volumes).await
+        };
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
         let finished = chrono::Utc::now().timestamp();
         if let Some(mut entry) = IMPORT_JOBS.get_mut(&job_id_task) {
@@ -211,6 +252,26 @@ pub async fn delete_import_job(
     }
     IMPORT_JOBS.remove(&job_id);
     Ok(Json(serde_json::json!({ "deleted": job_id })))
+}
+
+async fn run_replace_job(
+    docker: &litebin_common::docker::DockerManager,
+    work_dir: &std::path::Path,
+    archive_path: &std::path::Path,
+    project_id: &str,
+    options: RestoreOptions,
+) -> anyhow::Result<Vec<ImageRefRepoint>> {
+    let extract_root = work_dir.join("extract");
+    let spool_root = work_dir.join("spool");
+    tokio::fs::create_dir_all(&spool_root).await?;
+    let (manifest, footer) = bundle::extract_flat_bundle(archive_path, &extract_root).await?;
+    if manifest.version != MANIFEST_VERSION {
+        anyhow::bail!("unsupported archive manifest v{} (expected v{MANIFEST_VERSION})", manifest.version);
+    }
+    if manifest.project.id != project_id {
+        anyhow::bail!("bundle project id does not match restore target");
+    }
+    restore_existing_project(docker, &extract_root, &spool_root, &manifest, &footer, project_id, options).await
 }
 
 async fn run_import_job(

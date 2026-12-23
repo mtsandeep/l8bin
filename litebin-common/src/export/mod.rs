@@ -2,6 +2,7 @@
 
 pub mod bundle;
 pub mod manifest;
+pub mod restore;
 pub mod staging;
 pub mod stream;
 pub mod tree;

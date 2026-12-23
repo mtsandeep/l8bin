@@ -186,6 +186,20 @@ pub(crate) fn build_app(state: AppState) -> Router {
             post(crate::routes::project_backup::direct_import_finalize),
         )
         .route("/project-backup/imports/{project_id}/fail", post(crate::routes::project_backup::direct_import_fail))
+        .route("/project-backup/projects/{id}/restore", post(crate::routes::project_backup::restore_existing_local))
+        .route(
+            "/project-backup/projects/{id}/restore/prepare",
+            post(crate::routes::project_backup::restore_existing_prepare),
+        )
+        .route(
+            "/project-backup/projects/{id}/restore/agent-token",
+            post(crate::routes::project_backup::restore_existing_agent_token),
+        )
+        .route(
+            "/project-backup/projects/{id}/restore/finalize",
+            post(crate::routes::project_backup::restore_existing_finalize),
+        )
+        .route("/project-backup/projects/{id}/restore/fail", post(crate::routes::project_backup::restore_existing_fail))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::guard::require_backup));
 
     // Routes - Deploy + image upload (session OR deploy token with scope >= deploy,

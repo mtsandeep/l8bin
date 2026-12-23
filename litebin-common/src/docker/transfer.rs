@@ -190,6 +190,23 @@ impl DockerManager {
         }
     }
 
+    /// Whether a Docker named volume exists on this node.
+    pub async fn volume_exists(&self, name: &str) -> bool {
+        self.docker.inspect_volume(name).await.is_ok()
+    }
+
+    /// Copy one Docker named volume to another name through transfer helpers.
+    pub async fn copy_volume(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        self.docker
+            .inspect_volume(from)
+            .await
+            .map_err(|error| anyhow::anyhow!("volume '{from}' not found: {error}"))?;
+        let source =
+            self.transfer_export(&TransferKind::Volume(from.to_string()), self.host_projects_dir.as_deref()).await?;
+        let tar = source.map(|chunk| chunk.unwrap_or_default());
+        self.transfer_import(&TransferKind::Volume(to.to_string()), self.host_projects_dir.as_deref(), tar).await
+    }
+
     /// Remove every transfer helper on the daemon. For process start only —
     /// helpers are never started, so any that exist were left by a killed predecessor.
     pub async fn reap_leaked_transfer_helpers(&self) {
