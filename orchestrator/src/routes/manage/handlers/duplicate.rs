@@ -93,7 +93,7 @@ pub async fn duplicate_project(
     let source_ref = node_ref(&source_node_id);
     let target_ref = node_ref(&target_node_id);
     let archs_differ = arch_mismatch(&state, &source_ref, &target_ref).await;
-    let image_refs = copy_engine::project_image_refs(&state.db, &project).await;
+    let image_refs = litebin_common::export::manifest::project_image_refs(&state.db, &project).await;
     if archs_differ {
         if image_refs.iter().any(|r| r.starts_with("sha256:")) {
             return Err(ApiError::bad_request(
@@ -283,7 +283,7 @@ async fn insert_copy_rows(
     }
 
     // Routes copy as-is; alias subdomains that are already claimed are skipped.
-    let routes: Vec<crate::copy_engine::manifest::RouteRow> = sqlx::query_as(
+    let routes: Vec<litebin_common::export::manifest::RouteRow> = sqlx::query_as(
         "SELECT route_type, path, subdomain, upstream, priority FROM project_routes WHERE project_id = ?",
     )
     .bind(&source.id)
@@ -362,7 +362,7 @@ async fn run_duplicate(state: &AppState, job: &DuplicateJob) -> anyhow::Result<(
         }
     }
 
-    for image in copy_engine::project_image_refs(&state.db, &project).await {
+    for image in litebin_common::export::manifest::project_image_refs(&state.db, &project).await {
         if image.starts_with("sha256:") {
             copy_engine::transfer_image(state, source, target, &image, new_id).await?;
             logs(state, new_id, "uploaded image copied");

@@ -22,9 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::AppState;
-use crate::copy_engine::{self, NodeRef, bundle, manifest};
+use crate::copy_engine::{self, NodeRef};
 use crate::status::{self, ProjectUpdateFields};
 use litebin_common::error::ApiError;
+use litebin_common::export::{bundle, manifest};
 use litebin_common::types::{DeployType, Node, ProjectStatus};
 
 use super::exports::valid_file_name;
@@ -547,10 +548,10 @@ async fn restore_import_tree(
         anyhow::bail!("unsupported archive manifest v{} (expected v{})", manifest.version, manifest::MANIFEST_VERSION);
     }
 
-    let project_dir = extract_root.join(crate::copy_engine::staging::PROJECT_DIR);
+    let project_dir = extract_root.join(litebin_common::export::staging::PROJECT_DIR);
     filter_project_env(&project_dir, job.include_env)?;
     let project_spool = tmp.join(format!("import-project-{}.tar", uuid::Uuid::new_v4().simple()));
-    crate::copy_engine::tree::pack_tree_tar(&project_dir, &job.new_id, &project_spool)?;
+    litebin_common::export::tree::pack_tree_tar(&project_dir, &job.new_id, &project_spool)?;
     let tar = file_stream(&project_spool);
     let transfer_result = copy_engine::import_project_dir(state, &job.target, &job.new_id, tar, tmp).await;
     let _ = tokio::fs::remove_file(&project_spool).await;
@@ -565,7 +566,7 @@ async fn restore_import_tree(
             let dir_rel = payload.dir.as_deref().unwrap_or_default();
             let source = extract_root.join(dir_rel);
             let spool = tmp.join(format!("import-volume-{}.tar", uuid::Uuid::new_v4().simple()));
-            crate::copy_engine::tree::pack_tree_tar(&source, "volume", &spool)?;
+            litebin_common::export::tree::pack_tree_tar(&source, "volume", &spool)?;
             let to = copy_engine::rescope_volume(scoped, &job.old_id, &job.new_id);
             let tar = file_stream(&spool);
             let res = job.target.transfer_in(state, &litebin_common::docker::TransferKind::Volume(to), tar).await;
@@ -593,7 +594,7 @@ async fn restore_import_tree(
 }
 
 fn manifest_images_root(extract_root: &std::path::Path, manifest: &manifest::ExportManifest) -> Option<PathBuf> {
-    let root = extract_root.join(crate::copy_engine::staging::IMAGES_DIR);
+    let root = extract_root.join(litebin_common::export::staging::IMAGES_DIR);
     (manifest.images.iter().any(|i| i.included) && root.is_dir()).then_some(root)
 }
 

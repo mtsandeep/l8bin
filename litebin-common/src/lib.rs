@@ -10,6 +10,7 @@ pub mod dns_server;
 pub mod docker;
 pub mod env_files;
 pub mod error;
+pub mod export;
 pub mod heartbeat;
 pub mod image_layout;
 pub mod net;

@@ -289,11 +289,15 @@ fn extract_flat_blocking(path: &Path, dest: &Path) -> anyhow::Result<(ExportMani
 
 #[cfg(test)]
 mod tests {
+    use super::manifest::ExportPayload;
     use super::*;
-    use crate::copy_engine::manifest::ExportPayload;
 
     fn tmp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("l8b-flat-bundle-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!(
+            "l8b-flat-bundle-{:x}{:x}",
+            rand::random::<u64>(),
+            rand::random::<u32>()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -307,8 +311,8 @@ mod tests {
         std::fs::write(stage.join("project/sub/.env"), b"SECRET=1").unwrap();
         std::fs::create_dir_all(stage.join("volumes/data")).unwrap();
         std::fs::write(stage.join("volumes/data/db.bin"), b"rows").unwrap();
-        let (ph, ps) = crate::copy_engine::tree::tree_hash(&stage.join("project")).unwrap();
-        let (vh, vs) = crate::copy_engine::tree::tree_hash(&stage.join("volumes/data")).unwrap();
+        let (ph, ps) = crate::export::tree::tree_hash(&stage.join("project")).unwrap();
+        let (vh, vs) = crate::export::tree::tree_hash(&stage.join("volumes/data")).unwrap();
 
         let manifest = serde_json::to_vec(&serde_json::json!({
             "format": manifest::MANIFEST_FORMAT,
@@ -361,7 +365,7 @@ mod tests {
 
         // Corrupt a tree after extraction: the next extract must fail verification.
         std::fs::write(extracted.join("project/compose.yaml"), b"tampered").unwrap();
-        let (ph2, _) = crate::copy_engine::tree::tree_hash(&extracted.join("project")).unwrap();
+        let (ph2, _) = crate::export::tree::tree_hash(&extracted.join("project")).unwrap();
         assert_ne!(ph, ph2);
         std::fs::remove_dir_all(&dir).ok();
     }

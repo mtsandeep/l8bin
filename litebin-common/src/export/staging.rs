@@ -9,5 +9,5 @@ pub const IMAGES_DIR: &str = "images";
 
 /// Hidden staging directory inside the exports folder.
 pub fn stage_dir(exports_dir: &Path, project_id: &str) -> PathBuf {
-    exports_dir.join(format!(".{}.part-{}", project_id, uuid::Uuid::new_v4().simple()))
+    exports_dir.join(format!(".{}.part-{}", project_id, rand::random::<u64>()))
 }

@@ -3,6 +3,7 @@ pub mod caddy;
 pub mod containers;
 pub mod dns_zone;
 pub mod env;
+pub mod export;
 pub mod health;
 pub mod images;
 pub mod project_meta;

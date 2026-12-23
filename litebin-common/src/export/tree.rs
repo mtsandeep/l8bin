@@ -174,7 +174,7 @@ mod tests {
     use super::*;
 
     fn tmp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("l8b-tree-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("l8b-tree-{:x}{:x}", rand::random::<u64>(), rand::random::<u32>()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

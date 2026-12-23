@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use litebin_common::types::Project;
+use crate::types::{DeployType, Project};
 
 pub const MANIFEST_FORMAT: &str = "litebin.export";
 /// v4: flat archive — `manifest.json`, flat `project/`, `volumes/` and `images/`
@@ -152,7 +152,21 @@ pub struct ExportFlags {
 
 /// sqlx row shapes for the manifest's tuple queries.
 type ServiceRow = (String, String, Option<i64>, Option<String>, bool, Option<String>, Option<i64>, Option<f64>, bool);
-pub(crate) type RouteRow = (String, Option<String>, Option<String>, String, i64);
+pub type RouteRow = (String, Option<String>, Option<String>, String, i64);
+
+/// Image refs a project deploys from: service rows for compose projects,
+/// the primary image otherwise.
+pub async fn project_image_refs(db: &sqlx::SqlitePool, project: &Project) -> Vec<String> {
+    if project.deploy_type == Some(DeployType::Compose) {
+        sqlx::query_scalar("SELECT image FROM project_services WHERE project_id = ? AND image IS NOT NULL")
+            .bind(&project.id)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default()
+    } else {
+        project.image.clone().into_iter().collect()
+    }
+}
 
 /// Build a manifest from the DB rows of a live project.
 pub async fn build_from_db(
@@ -186,7 +200,7 @@ pub async fn build_from_db(
             .unwrap_or_default();
     let capabilities = capabilities.into_iter().map(|(c,)| c).collect();
 
-    let images = super::project_image_refs(db, project)
+    let images = project_image_refs(db, project)
         .await
         .into_iter()
         .filter(|r| r.starts_with("sha256:"))

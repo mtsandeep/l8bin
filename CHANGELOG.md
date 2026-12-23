@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Uploaded-image backups run on the project node** — agent and local backup jobs capture `sha256:` images locally and push the companion `/images` Rustic snapshot directly to the repository; backup responses return the image snapshot id and metadata. The master `/project-backup/projects/{id}/images` archive remains as a fallback for older nodes.
+- **Agent full exports run on the agent** — the agent's `/__l8b_backup/exports` API stages project files, named volumes, and uploaded images locally, packs the flat-v4 archive, and streams it directly to the caller; the master is no longer in the bulk path for agent full archives.
 
 ## [0.5.4] - 2026-12-23
 

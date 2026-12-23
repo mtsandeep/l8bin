@@ -56,6 +56,9 @@ Agent-side backup endpoints are isolated from normal agent traffic:
 - `POST /internal/mint-backup-token` — mTLS-only; called by the master. Mints an in-memory, project-scoped token that expires.
 - `POST /__l8b_backup/jobs` — starts an asynchronous Rustic backup for a scoped project. Accepts optional `image_refs`; requires the backup token header; returns a job id and a status token.
 - `GET /__l8b_backup/jobs/{job_id}` — polls job state, including optional `images_snapshot_id` and captured image metadata; requires that job's status token.
+- `POST /__l8b_backup/exports` — starts a full flat-v4 export job for a scoped project from a caller-supplied project manifest; requires the backup token header.
+- `GET /__l8b_backup/exports/{job_id}` — polls the export job; `GET …/archive` streams the packed `.l8b.tar.gz`; both require the job status token.
+- `DELETE /__l8b_backup/exports/{job_id}` — removes the job and its staged files.
 
 Agent jobs live in memory and expire. The external tool reaches the agent through the endpoint and CA returned by the master's token-minting route; the `/__l8b_backup/*` paths are served through the agent's Caddy.
 
@@ -65,6 +68,7 @@ Agent jobs live in memory and expire. The external tool reaches the agent throug
 2. For a **local** project it calls `POST /project-backup/local/backup`. For an **agent** project it mints a token (`/project-backup/nodes/{node_id}/agent-token`), then calls `POST /__l8b_backup/jobs` on the agent with it and polls the job.
 3. On the project's node, the shared runner stages and backs up as described above.
 4. If the project has uploaded `sha256:` images, the tool passes those refs as `image_refs` with the backup request. The node captures the images locally and creates a companion Rustic snapshot at `/images`, tagged `litebin:images-for=<project-snapshot-id>`, in the same repository. The response returns `images_snapshot_id` and per-image `manifest_digest`/`layers` metadata. Older nodes ignore `image_refs`; the legacy `/project-backup/projects/{id}/images` archive remains available for that case.
+5. For a full flat-v4 archive on an agent node, the tool can fetch `/project-backup/projects/{id}/manifest` from the master, mint an agent token, and post the manifest to the agent's `/__l8b_backup/exports`. The agent stages and packs the archive locally; the tool downloads it from `/__l8b_backup/exports/{job_id}/archive` and deletes the job afterward. Local-node projects use `POST /projects/{id}/export` as before.
 
 ## Restore
 
@@ -87,7 +91,8 @@ LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle
 | `/project-backup/*` routes | `orchestrator/src/routes/project_backup.rs` |
 | Backup-capability route guard | `orchestrator/src/auth/guard.rs` |
 | Token and job header/payload types | `litebin-common/src/agent_api.rs` |
-| mTLS token mint, `/__l8b_backup/jobs`, token and job stores | `agent/src/routes/backup.rs` |
+| mTLS token mint, `/__l8b_backup/jobs`, `/__l8b_backup/exports`, token and job stores | `agent/src/routes/backup.rs`, `agent/src/routes/export.rs` |
+| Shared export bundle primitives (`manifest`, `tree`, `bundle`, staging) | `litebin-common/src/export/` |
 | Caddy exposure for `/__l8b_backup/*` | `agent/src/routes/waker/caddy.rs` |
 | `RusticBackupSpec`, `RusticBackupImagesSpec`, staging, and the Rustic runner | `litebin-common/src/docker/backup.rs` |
 | Flat-v4 export/import and age encryption | `orchestrator/src/routes/exports.rs`, `imports.rs`, `manage/handlers/export.rs`, `copy_engine/` |

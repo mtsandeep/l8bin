@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AgentState;
 
-const JOB_TOKEN_HEADER: &str = "x-l8b-job-token";
+pub(crate) const JOB_TOKEN_HEADER: &str = "x-l8b-job-token";
 const JOB_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone)]
@@ -77,7 +77,7 @@ fn prune_expired(now: i64) {
     JOBS.retain(|_, entry| entry.finished_at.map(|finished| finished + JOB_RETENTION_SECONDS > now).unwrap_or(true));
 }
 
-fn safe_project_id(id: &str) -> bool {
+pub(crate) fn safe_project_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id != "."
@@ -117,7 +117,7 @@ fn validate_job_request(req: &BackupJobRequest) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn read_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
+pub(crate) fn read_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())

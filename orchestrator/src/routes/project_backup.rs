@@ -23,8 +23,8 @@ use litebin_common::docker::{RusticBackupImagesSpec, RusticCapturedImage, Transf
 use litebin_common::error::ApiError;
 use litebin_common::types::Project;
 
-use crate::copy_engine::manifest::{ExportManifest, ExportSource, build_from_db};
 use crate::copy_engine::{self, NodeRef, oci};
+use litebin_common::export::manifest::{ExportManifest, ExportSource, build_from_db};
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct BackupSource {
@@ -355,7 +355,7 @@ pub async fn backup_project_images(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
     let mut seen_refs = HashSet::new();
-    let refs: Vec<String> = copy_engine::project_image_refs(&state.db, &project)
+    let refs: Vec<String> = litebin_common::export::manifest::project_image_refs(&state.db, &project)
         .await
         .into_iter()
         .filter(|r| r.starts_with("sha256:") && seen_refs.insert(r.clone()))

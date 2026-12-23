@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
@@ -57,6 +58,13 @@ pub struct RusticImagesBackupResult {
     pub captured_images: Vec<RusticCapturedImage>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ExportStage {
+    pub name: String,
+    pub host_dir: String,
+    pub container_dir: PathBuf,
+}
+
 /// Validate, trim and dedupe uploaded image refs (`sha256:<64 hex>`).
 pub fn validate_image_refs(image_refs: &[String]) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
@@ -83,7 +91,10 @@ pub fn cleanup_stale_backup_stages() {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with(".l8b-backup-stage-") && !name.starts_with(".l8b-backup-images-") {
+        if !name.starts_with(".l8b-backup-stage-")
+            && !name.starts_with(".l8b-backup-images-")
+            && !name.starts_with(".l8b-export-")
+        {
             continue;
         }
         let path = entry.path();
@@ -156,36 +167,7 @@ impl DockerManager {
 
         let outcome = async {
             self.preflight_image_spool(&image_refs, &spool_host).await?;
-            let mut captured_images = Vec::with_capacity(image_refs.len());
-            for (index, image_ref) in image_refs.iter().enumerate() {
-                let save_tar = spool_path.join(format!("image-{index}-{:x}.tar", rand::random::<u64>()));
-                let mut file = tokio::fs::File::create(&save_tar)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("creating image export file failed: {e}"))?;
-                let mut stream = self.docker.export_image(image_ref);
-                while let Some(chunk) = stream.next().await {
-                    let bytes = chunk.map_err(|e| anyhow::anyhow!("exporting image {image_ref} failed: {e}"))?;
-                    file.write_all(&bytes).await.map_err(|e| anyhow::anyhow!("writing image export failed: {e}"))?;
-                }
-                file.flush().await.map_err(|e| anyhow::anyhow!("flushing image export failed: {e}"))?;
-                drop(file);
-
-                let tar_path = save_tar.clone();
-                let root = images_root.clone();
-                let reference = image_ref.clone();
-                let captured = tokio::task::spawn_blocking(move || capture_image_sync(&tar_path, &reference, &root))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("image capture task failed: {e}"))?
-                    .map_err(|e| anyhow::anyhow!("capturing image {image_ref} failed: {e}"))?;
-                if let Err(error) = tokio::fs::remove_file(&save_tar).await {
-                    tracing::warn!(image_ref = %image_ref, error = %error, "failed to remove image export file");
-                }
-                captured_images.push(RusticCapturedImage {
-                    image_ref: captured.image_ref,
-                    manifest_digest: captured.manifest_digest,
-                    layers: captured.layers,
-                });
-            }
+            let captured_images = self.capture_images_to_dir(&image_refs, &images_root, &spool_path).await?;
 
             let args = vec![
                 "backup".to_string(),
@@ -215,6 +197,60 @@ impl DockerManager {
             tracing::warn!(spool = %spool_path.display(), error = %error, "failed to remove image backup spool");
         }
         outcome
+    }
+
+    /// Capture uploaded images into an OCI layout under `images_root`.
+    pub async fn capture_images_to_dir(
+        &self,
+        image_refs: &[String],
+        images_root: &Path,
+        spool_dir: &Path,
+    ) -> anyhow::Result<Vec<RusticCapturedImage>> {
+        let image_refs = validate_image_refs(image_refs)?;
+        tokio::fs::create_dir_all(images_root)
+            .await
+            .map_err(|e| anyhow::anyhow!("creating image layout failed: {e}"))?;
+        tokio::fs::create_dir_all(spool_dir).await.map_err(|e| anyhow::anyhow!("creating image spool failed: {e}"))?;
+        let mut captured_images = Vec::with_capacity(image_refs.len());
+        for (index, image_ref) in image_refs.iter().enumerate() {
+            let save_tar = spool_dir.join(format!("image-{index}-{:x}.tar", rand::random::<u64>()));
+            let mut file = tokio::fs::File::create(&save_tar)
+                .await
+                .map_err(|e| anyhow::anyhow!("creating image export file failed: {e}"))?;
+            let mut stream = self.docker.export_image(image_ref);
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(|e| anyhow::anyhow!("exporting image {image_ref} failed: {e}"))?;
+                file.write_all(&bytes).await.map_err(|e| anyhow::anyhow!("writing image export failed: {e}"))?;
+            }
+            file.flush().await.map_err(|e| anyhow::anyhow!("flushing image export failed: {e}"))?;
+            drop(file);
+
+            let tar_path = save_tar.clone();
+            let root = images_root.to_path_buf();
+            let reference = image_ref.clone();
+            let captured = tokio::task::spawn_blocking(move || capture_image_sync(&tar_path, &reference, &root))
+                .await
+                .map_err(|e| anyhow::anyhow!("image capture task failed: {e}"))?
+                .map_err(|e| anyhow::anyhow!("capturing image {image_ref} failed: {e}"))?;
+            if let Err(error) = tokio::fs::remove_file(&save_tar).await {
+                tracing::warn!(image_ref = %image_ref, error = %error, "failed to remove image export file");
+            }
+            captured_images.push(RusticCapturedImage {
+                image_ref: captured.image_ref,
+                manifest_digest: captured.manifest_digest,
+                layers: captured.layers,
+            });
+        }
+        Ok(captured_images)
+    }
+
+    /// Check free space for capturing uploaded images into `host_dir`.
+    pub async fn preflight_images(&self, image_refs: &[String], host_dir: &str) -> anyhow::Result<()> {
+        let image_refs = validate_image_refs(image_refs)?;
+        if image_refs.is_empty() {
+            return Ok(());
+        }
+        self.preflight_image_spool(&image_refs, host_dir).await
     }
 
     async fn preflight_image_spool(&self, image_refs: &[String], spool_host: &str) -> anyhow::Result<()> {
@@ -257,6 +293,122 @@ impl DockerManager {
                 human_bytes(STAGE_BUFFER_MIN),
                 human_bytes(free_bytes)
             );
+        }
+        Ok(())
+    }
+
+    /// Stop briefly, copy project files and named volumes into an export stage.
+    pub async fn stage_project_for_export(
+        &self,
+        project_id: &str,
+        named_volumes: &[String],
+        include_env: bool,
+    ) -> anyhow::Result<ExportStage> {
+        let host_projects_dir = self
+            .projects_host_dir()
+            .ok_or_else(|| anyhow::anyhow!("projects host directory unknown on this node"))?
+            .to_string();
+        let host_projects_root = host_projects_dir.trim_end_matches('/').to_string();
+        let project_host_dir = format!("{host_projects_root}/{project_id}/");
+        if !crate::types::projects_dir().join(project_id).is_dir() {
+            anyhow::bail!("project directory not found: {project_id}");
+        }
+        let volume_specs = stage_volume_specs(named_volumes);
+        let source_binds = source_binds(&project_host_dir, &volume_specs);
+        let preflight = self
+            .run_busybox(
+                source_binds.clone(),
+                "du -sk /source | cut -f1; df -Pk /source/project | tail -1 | awk '{print $4}'",
+                "export preflight",
+            )
+            .await?;
+        if preflight.0 != 0 {
+            anyhow::bail!("export stage preflight failed (exit {}): {}", preflight.0, preflight.1.trim());
+        }
+        let mut lines = preflight.1.lines().map(str::trim).filter(|line| !line.is_empty());
+        let data_kb: u64 = lines.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+        let free_kb: u64 = lines.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+        let data_bytes = data_kb.saturating_mul(1024);
+        let free_bytes = free_kb.saturating_mul(1024);
+        let buffer = (data_bytes / 10).max(STAGE_BUFFER_MIN);
+        let required = data_bytes.saturating_add(buffer);
+        if data_bytes == 0 || free_bytes < required {
+            anyhow::bail!(
+                "insufficient export stage space: need {} ({} data + {} buffer), free {}",
+                human_bytes(required),
+                human_bytes(data_bytes),
+                human_bytes(buffer),
+                human_bytes(free_bytes)
+            );
+        }
+
+        let stage_name = format!(".l8b-export-{:x}{:x}", rand::random::<u64>(), rand::random::<u32>());
+        let stage_host_dir = format!("{host_projects_root}/{stage_name}");
+        let mut running: Vec<String> = Vec::new();
+        let workload_ids = self.list_project_workload_containers(project_id).await?;
+        for id in &workload_ids {
+            let is_running = self
+                .docker
+                .inspect_container(id, None)
+                .await
+                .ok()
+                .and_then(|info| info.state)
+                .and_then(|state| state.running)
+                .unwrap_or(false);
+            if is_running {
+                if let Err(error) = self.stop_container(id).await {
+                    for stopped_id in &running {
+                        let _ = self.docker.start_container(stopped_id, None::<StartContainerOptions>).await;
+                    }
+                    return Err(anyhow::anyhow!("stopping project container failed: {error}"));
+                }
+                running.push(id.clone());
+            }
+        }
+
+        let mut copy_binds = source_binds;
+        copy_binds.push(format!("{stage_host_dir}:/stage:rw"));
+        let include_env_flag = if include_env { "1" } else { "0" };
+        let copy_script = format!(
+            "set -eu\n             mkdir -p /stage/project /stage/volumes\n             cp -a /source/project/. /stage/project/\n             if [ -d /source/volumes ]; then for v in /source/volumes/*; do [ -e \"$v\" ] || continue; n=${{v##*/}}; mkdir -p \"/stage/volumes/$n\"; cp -a \"$v/.\" \"/stage/volumes/$n/\"; done; fi\n             rm -f /stage/project/.env.l8bin\n             if [ \"{include_env_flag}\" = 0 ]; then for f in /stage/project/.env*; do [ -e \"$f\" ] || continue; rm -rf \"$f\"; done; fi\n"
+        );
+        let copy_result = self.run_busybox(copy_binds, &copy_script, "export stage copy").await;
+        for id in &running {
+            if let Err(error) = self.docker.start_container(id, None::<StartContainerOptions>).await {
+                tracing::warn!(container_id = %id, error = %error, "failed to restart project container after export stage copy");
+            }
+        }
+        match copy_result {
+            Ok((0, _)) => {
+                let container_dir = crate::types::projects_dir().join(&stage_name);
+                Ok(ExportStage { name: stage_name, host_dir: stage_host_dir, container_dir })
+            }
+            Ok((code, output)) => {
+                let _ = self.cleanup_export_stage(&stage_name).await;
+                Err(anyhow::anyhow!("export stage copy failed (exit {code}): {}", output.trim()))
+            }
+            Err(error) => {
+                let _ = self.cleanup_export_stage(&stage_name).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Remove an export stage directory and its contents.
+    pub async fn cleanup_export_stage(&self, stage_name: &str) -> anyhow::Result<()> {
+        if !stage_name.starts_with(".l8b-export-") || stage_name.contains('/') || stage_name.contains("..") {
+            anyhow::bail!("invalid export stage name");
+        }
+        let host_projects_dir = self
+            .projects_host_dir()
+            .ok_or_else(|| anyhow::anyhow!("projects host directory unknown on this node"))?
+            .to_string();
+        let host_projects_root = host_projects_dir.trim_end_matches('/').to_string();
+        let cleanup_binds = vec![format!("{host_projects_root}:/host-projects:rw")];
+        let cleanup = format!("rm -rf \"/host-projects/{stage_name}\"");
+        let (code, output) = self.run_busybox(cleanup_binds, &cleanup, "export stage cleanup").await?;
+        if code != 0 {
+            anyhow::bail!("export stage cleanup failed (exit {code}): {}", output.trim());
         }
         Ok(())
     }

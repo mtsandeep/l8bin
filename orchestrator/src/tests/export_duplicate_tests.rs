@@ -363,20 +363,20 @@ async fn write_test_bundle(dir: &std::path::Path, file: &str, id: &str) {
     std::fs::write(stage.join("project/.env"), b"SECRET=1").unwrap();
     std::fs::create_dir_all(stage.join(format!("volumes/litebin_{id}_data"))).unwrap();
     std::fs::write(stage.join(format!("volumes/litebin_{id}_data/db.bin")), b"volume-contents").unwrap();
-    let (ph, ps) = crate::copy_engine::tree::tree_hash(&stage.join("project")).unwrap();
-    let (vh, vs) = crate::copy_engine::tree::tree_hash(&stage.join(format!("volumes/litebin_{id}_data"))).unwrap();
-    let footer = crate::copy_engine::manifest::ExportFooter {
+    let (ph, ps) = litebin_common::export::tree::tree_hash(&stage.join("project")).unwrap();
+    let (vh, vs) = litebin_common::export::tree::tree_hash(&stage.join(format!("volumes/litebin_{id}_data"))).unwrap();
+    let footer = litebin_common::export::manifest::ExportFooter {
         format: "litebin.export".into(),
         version: 4,
         payloads: vec![
-            crate::copy_engine::manifest::ExportPayload {
+            litebin_common::export::manifest::ExportPayload {
                 name: "project".into(),
                 kind: "project".into(),
                 dir: Some("project".into()),
                 sha256: ph,
                 size_bytes: ps,
             },
-            crate::copy_engine::manifest::ExportPayload {
+            litebin_common::export::manifest::ExportPayload {
                 name: format!("volumes/litebin_{id}_data"),
                 kind: "volume".into(),
                 dir: Some(format!("volumes/litebin_{id}_data")),
@@ -385,7 +385,7 @@ async fn write_test_bundle(dir: &std::path::Path, file: &str, id: &str) {
             },
         ],
     };
-    crate::copy_engine::bundle::write_flat_bundle(&stage, full_manifest_json(id), footer, &dir.join(file))
+    litebin_common::export::bundle::write_flat_bundle(&stage, full_manifest_json(id), footer, &dir.join(file))
         .await
         .unwrap();
 }

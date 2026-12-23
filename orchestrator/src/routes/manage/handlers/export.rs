@@ -14,11 +14,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
-use crate::copy_engine::{self, NodeRef, bundle, manifest, oci, staging, tree};
+use crate::copy_engine::{self, NodeRef, oci};
 use crate::routes::exports::ExportJob;
 use crate::status::{self, ProjectUpdateFields};
 use litebin_common::docker::TransferKind;
 use litebin_common::error::ApiError;
+use litebin_common::export::{bundle, manifest, staging, tree};
 use litebin_common::types::{Project, ProjectStatus};
 
 use super::stop_start::start_project;
@@ -107,7 +108,10 @@ pub async fn export_project(
     }
     let include_images = payload.include_images;
     if !include_images
-        && copy_engine::project_image_refs(&state.db, &project).await.iter().any(|r| r.starts_with("sha256:"))
+        && litebin_common::export::manifest::project_image_refs(&state.db, &project)
+            .await
+            .iter()
+            .any(|r| r.starts_with("sha256:"))
     {
         warnings.push("uploaded images are not carried — the target node must already have them".into());
     }
@@ -309,7 +313,7 @@ async fn run_export_inner(
     // Images: layer-addressed capture into the export's OCI layout (no stop needed).
     let mut captured_images: Vec<oci::CapturedImage> = Vec::new();
     if opts.include_images {
-        let refs: Vec<String> = copy_engine::project_image_refs(&state.db, &project)
+        let refs: Vec<String> = litebin_common::export::manifest::project_image_refs(&state.db, &project)
             .await
             .into_iter()
             .filter(|r| r.starts_with("sha256:"))

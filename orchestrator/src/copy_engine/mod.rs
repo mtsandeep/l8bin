@@ -20,32 +20,13 @@ use tokio_util::io::StreamReader;
 
 use crate::AppState;
 
-pub mod bundle;
 pub mod ids;
-pub mod manifest;
 pub mod reroot;
-pub mod staging;
-pub mod tree;
 
 /// OCI image layout helpers shared with the CLI.
 pub use litebin_common::image_layout as oci;
 
 pub use ids::allocate_project_id;
-
-/// Image refs a project deploys from: service rows for compose projects,
-/// the primary image otherwise. Uploaded (`sha256:`) refs are the ones that
-/// must transfer; registry refs pull fresh on the target.
-pub async fn project_image_refs(db: &sqlx::SqlitePool, project: &litebin_common::types::Project) -> Vec<String> {
-    if project.deploy_type == Some(litebin_common::types::DeployType::Compose) {
-        sqlx::query_scalar("SELECT image FROM project_services WHERE project_id = ? AND image IS NOT NULL")
-            .bind(&project.id)
-            .fetch_all(db)
-            .await
-            .unwrap_or_default()
-    } else {
-        project.image.clone().into_iter().collect()
-    }
-}
 
 /// Grace period for a snapshot stop — the interactive stop allows 2s, too short for a database shutdown.
 const SNAPSHOT_STOP_GRACE_SECS: i32 = 30;
