@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-23
+
 ### Fixed
 
 - **Large project-image backups could exhaust master memory** — `/project-backup/projects/{id}/images` now streams the image archive instead of loading it into RAM, spool cleanup runs off the async runtime, partial spool directories are removed on errors, and stale `backup-images-*` directories are swept at boot.
