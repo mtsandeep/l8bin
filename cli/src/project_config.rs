@@ -180,6 +180,25 @@ pub fn resolve_stored_project_for_server(dir: &Path, server: &str) -> Option<Str
     None
 }
 
+pub fn resolve_stored_node_for_server(dir: &Path, server: &str) -> Option<String> {
+    let target = crate::config::normalize_server(server);
+    let merged = load_merged(dir);
+    if let Some((_, dest)) = merged.active_destination()
+        && crate::config::normalize_server(&dest.server) == target
+    {
+        return dest.node.clone();
+    }
+    if let Some((_, (dest, _))) =
+        merged.destinations.iter().find(|(_, (d, _))| crate::config::normalize_server(&d.server) == target)
+    {
+        return dest.node.clone();
+    }
+    if merged.server.as_deref().map(crate::config::normalize_server).as_deref() == Some(target.as_str()) {
+        return merged.node;
+    }
+    None
+}
+
 /// Name suggestion from a server URL: "http://localhost:5080" → "localhost-5080".
 pub fn destination_name_from_url(server: &str) -> String {
     let stripped = server.trim_start_matches("https://").trim_start_matches("http://");
@@ -535,6 +554,30 @@ compose = \"docker-compose.prod.yml\"
         remove_destination(&dir, "sbx").unwrap();
         assert!(load_local(&dir).unwrap().destinations.is_empty());
         assert!(remove_destination(&dir, "sbx").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_stored_node_matches_chosen_server() {
+        let dir = temp_dir("stored-node");
+        std::fs::write(dir.join(FILE_NAME), "server = \"https://a.io\"\nproject = \"app-a\"\nnode = \"local\"\n")
+            .unwrap();
+        save_destination(
+            &dir,
+            "prod",
+            Destination {
+                server: "https://b.io".to_string(),
+                project: Some("app-b".to_string()),
+                node: Some("armbox".to_string()),
+            },
+        )
+        .unwrap();
+        set_active(&dir, "prod").unwrap();
+
+        assert_eq!(resolve_stored_node_for_server(&dir, "https://a.io/").as_deref(), Some("local"));
+        assert_eq!(resolve_stored_node_for_server(&dir, "https://b.io").as_deref(), Some("armbox"));
+        assert_eq!(resolve_stored_node_for_server(&dir, "https://c.io"), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

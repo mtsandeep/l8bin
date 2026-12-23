@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **CLI no longer uses another server's destination node** — `l8b ship` and `l8b deploy` resolved the default node from the active destination even when it belonged to a different server, so new deploys could fail with `cannot determine the target node architecture`; node lookup is now scoped to the selected server.
+
 ### Changed
 
 - **Uploaded-image backups run on the project node** — agent and local backup jobs capture `sha256:` images locally and push the companion `/images` Rustic snapshot directly to the repository; backup responses return the image snapshot id and metadata. The master `/project-backup/projects/{id}/images` archive remains as a fallback for older nodes.

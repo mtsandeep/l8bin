@@ -102,10 +102,8 @@ pub(super) async fn build_and_deploy(
     force_build: bool,
     force_pull: bool,
 ) -> Result<Option<String>> {
-    // The active destination may pin a node; an existing project's sticky node
-    // (node_id) still wins, matching `deploy --node` precedence.
-    let dest_node =
-        crate::project_config::load_merged(project_dir).active_destination().and_then(|(_, d)| d.node.clone());
+    // Sticky project node wins; else destination node for this server.
+    let dest_node = crate::project_config::resolve_stored_node_for_server(project_dir, server);
     let selected_node = select_target_node(client, server, dest_node.as_deref().or(node_id)).await?;
     let nodes = auth::fetch_online_nodes(client, server).await;
     let upload_mode = resolve_upload_mode(&nodes, selected_node.as_deref(), false, crate::upload::UploadMode::Auto);
