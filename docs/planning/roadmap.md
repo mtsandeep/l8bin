@@ -73,7 +73,7 @@ Planned features beyond the current release. Ordered by priority and dependency.
 Backups exist; getting the data back does not. Full plans: [disaster-recovery.md](disaster-recovery.md).
 
 ### What
-1. **Restore into an existing project** — replace a project's files, named volumes, and uploaded images from a bundle of the same project. Backend shipped — dashboard local restore available; external-tool integration pending. See [restore-existing.md](restore-existing.md).
+1. **Restore into an existing project** — replace a project's files, named volumes, and uploaded images from a bundle of the same project. Backend, dashboard, and backup manager restore flow shipped. See [restore-existing.md](restore-existing.md).
 2. **Master disaster recovery** — `install.sh master --restore`: S3/R2 prompts, Litestream restore, DB patching, then a normal stack start. Today a dead master is recovered by hand.
 3. **Agent reconnection** — `install.sh agent --reconnect <new-master>`: fetch the new CA, issue a new client cert, update config. The same flow serves master migration.
 4. **Dead-agent recovery** — migrate projects from a dead node with volumes restored from backup, plus a bulk `POST /nodes/:id/recover`.

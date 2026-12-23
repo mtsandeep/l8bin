@@ -378,3 +378,14 @@ async fn restore_existing_fail_marks_error() {
         sqlx::query_scalar("SELECT status FROM projects WHERE id = 'app'").fetch_one(&db).await.unwrap();
     assert_eq!(status, "error");
 }
+
+#[tokio::test]
+async fn restore_status_reports_unknown_without_restore_logs() {
+    let (server, _db) = logged_in_server_with_db("restore-status-owner").await;
+    server.post("/projects").json(&json!({"id": "app"})).await.assert_status(StatusCode::CREATED);
+    let resp = server.get("/project-backup/projects/app/restore/status").await;
+    resp.assert_status(StatusCode::OK);
+    let body: Value = resp.json();
+    assert_eq!(body["project_id"], "app");
+    assert_eq!(body["state"], "unknown");
+}

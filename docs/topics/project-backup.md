@@ -42,7 +42,8 @@ All `/project-backup/*` routes accept a dashboard session or a backup-scoped dep
 | `GET /project-backup/projects/{id}/images` | Legacy uploaded-image archive fallback; registry images are skipped |
 | `POST /project-backup/nodes/{node_id}/agent-token` | Mint a short-lived, project-scoped backup token on a remote agent; returns the agent's `/__l8b_backup` endpoint and CA certificate |
 | `POST /project-backup/local/backup` | Run a Rustic backup for a project on the local master node; accepts optional `image_refs` and returns the project snapshot plus optional `images_snapshot_id`/`captured_images` |
-| `POST /project-backup/projects/{id}/restore` | Restore a bundle from the imports folder into an existing local project |
+| `POST /project-backup/projects/{id}/restore` | Restore a bundle from the imports folder into an existing project on its current node |
+| `GET /project-backup/projects/{id}/restore/status` | Report whether the latest restore is `restoring`, `completed`, `failed`, or `unknown` |
 | `POST /project-backup/projects/{id}/restore/prepare` | Validate and stop an existing agent project for direct restore |
 | `POST /project-backup/projects/{id}/restore/agent-token` | Mint an import token that may replace the existing agent project |
 | `POST /project-backup/projects/{id}/restore/finalize` | Apply image repoints and optionally start an existing-project restore |
@@ -98,7 +99,7 @@ Restoring into an existing project keeps its ID, owner, and lifecycle metadata; 
 
 At least one component must be selected. The project is stopped before changes and reported as `importing`; restore is offline.
 
-**Local project:** upload the bundle to `POST /imports/upload`, then call `POST /project-backup/projects/{id}/restore` with the bundle file name, component flags, `start_after`, and optional `delete_after_restore`. The route returns `202`; progress and completion appear in the project's deploy log.
+**Local project:** upload the bundle to `POST /imports/upload`, then call `POST /project-backup/projects/{id}/restore` with the bundle file name, component flags, `start_after`, and optional `delete_after_restore`. The route returns `202`; poll `GET /project-backup/projects/{id}/restore/status` for `restoring`, `completed`, `failed` (with the error), or `unknown`.
 
 **Agent project:**
 

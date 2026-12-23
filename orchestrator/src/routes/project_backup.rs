@@ -51,6 +51,15 @@ pub struct BackupProject {
     pub sources: Vec<BackupSource>,
 }
 
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct RestoreStatusResponse {
+    pub project_id: String,
+    pub state: String,
+    pub project_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct BackupProjectsResponse {
     pub projects: Vec<BackupProject>,
@@ -1319,6 +1328,55 @@ pub async fn restore_existing_local(
         }
     });
     Ok((StatusCode::ACCEPTED, Json(json!({ "project_id": project_id, "status": "restoring", "warnings": warnings }))))
+}
+
+/// GET /project-backup/projects/{id}/restore/status — outcome of the latest restore for a project.
+#[utoipa::path(
+    get,
+    path = "/project-backup/projects/{id}/restore/status",
+    description = "Report whether the latest background restore for a project is restoring, completed, failed, or unknown.",
+    params(("id" = String, Path, description = "Project ID")),
+    responses((status = 200, body = RestoreStatusResponse), (status = 404, body = serde_json::Value)),
+    tag = "project-backup",
+    security(("session_auth" = []), ("backup_token" = []))
+)]
+pub async fn restore_existing_status(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    auth_session: AuthSession<PasswordBackend>,
+    token: Option<Extension<TokenContext>>,
+) -> Result<Json<RestoreStatusResponse>, ApiError> {
+    let user_id = caller_user_id(&auth_session, token).await?;
+    let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ? AND user_id = ?")
+        .bind(&project_id)
+        .bind(&user_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
+    let lines: Vec<String> =
+        state.deploy_logs.get(&project_id).map(|entry| litebin_common::sync::lock(&entry).clone()).unwrap_or_default();
+    let error = lines
+        .iter()
+        .rev()
+        .find_map(|line| line.split_once("] restore failed:").map(|(_, message)| message.trim().to_string()));
+    let completed = lines.iter().any(|line| line.contains("] restore complete"));
+    let (state_name, error) = if let Some(message) = error {
+        ("failed", Some(message))
+    } else if project.status == ProjectStatus::Error {
+        ("failed", Some("restore failed".to_string()))
+    } else if completed {
+        ("completed", None)
+    } else if project.status == ProjectStatus::Importing {
+        ("restoring", None)
+    } else {
+        ("unknown", None)
+    };
+    Ok(Json(RestoreStatusResponse {
+        project_id,
+        state: state_name.to_string(),
+        project_status: project.status.to_string(),
+        error,
+    }))
 }
 
 /// POST /project-backup/projects/{id}/restore/prepare — validate and stop an agent project for direct restore.

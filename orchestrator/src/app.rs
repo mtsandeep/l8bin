@@ -188,6 +188,10 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/project-backup/imports/{project_id}/fail", post(crate::routes::project_backup::direct_import_fail))
         .route("/project-backup/projects/{id}/restore", post(crate::routes::project_backup::restore_existing_local))
         .route(
+            "/project-backup/projects/{id}/restore/status",
+            get(crate::routes::project_backup::restore_existing_status),
+        )
+        .route(
             "/project-backup/projects/{id}/restore/prepare",
             post(crate::routes::project_backup::restore_existing_prepare),
         )

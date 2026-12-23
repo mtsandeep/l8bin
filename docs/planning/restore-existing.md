@@ -1,6 +1,6 @@
 # Restore Into an Existing Project
 
-> **Status:** In progress — Phase 1 (LiteBin backend) being implemented; Phase 2 (backup manager UI/flow) not started.
+> **Status:** Done — LiteBin backend, dashboard restore flow, and backup manager restore-existing flow are implemented.
 
 Restoring a flat-v4 bundle into an existing project replaces the selected data while keeping the target project's ID, owner, node, and status. With configuration selected, it also replaces routes/services/settings/compose from the bundle. It is the missing half of project backup: today `POST /imports` only creates a new project.
 
@@ -108,4 +108,4 @@ New shared module `litebin-common/src/export/restore.rs` used by both the master
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | LiteBin backend: shared engine, master routes, agent direct restore, dashboard restore mode (local + agent targets), tests | Done |
-| 2 | Backup manager restore UI/flow: checkable restore components, existing-project target selection, confirmation | Not started |
+| 2 | Backup manager restore UI/flow: checkable restore components, same-project restore without target selection, confirmation | Done |

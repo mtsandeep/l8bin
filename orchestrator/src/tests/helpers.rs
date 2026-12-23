@@ -320,6 +320,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/project-backup/imports/{project_id}/finalize", post(routes::project_backup::direct_import_finalize))
         .route("/project-backup/imports/{project_id}/fail", post(routes::project_backup::direct_import_fail))
         .route("/project-backup/projects/{id}/restore", post(routes::project_backup::restore_existing_local))
+        .route("/project-backup/projects/{id}/restore/status", get(routes::project_backup::restore_existing_status))
         .route("/project-backup/projects/{id}/restore/prepare", post(routes::project_backup::restore_existing_prepare))
         .route(
             "/project-backup/projects/{id}/restore/agent-token",
