@@ -40,6 +40,10 @@ pub struct ImportQuery {
     pub include_files: bool,
     #[serde(default = "default_true")]
     pub include_images: bool,
+    #[serde(default)]
+    pub allow_project_mismatch: bool,
+    #[serde(default)]
+    pub include_config: bool,
 }
 
 fn default_true() -> bool {
@@ -99,6 +103,7 @@ pub async fn start_import_job(
         include_env: q.include_env,
         include_volumes: q.include_volumes,
         include_images: q.include_images,
+        include_config: q.include_config,
     };
     if q.replace_existing {
         restore_options.validate().map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -151,7 +156,7 @@ pub async fn start_import_job(
         )));
     }
     if q.replace_existing {
-        if manifest.project.id != q.project_id {
+        if manifest.project.id != q.project_id && !q.allow_project_mismatch {
             let _ = tokio::fs::remove_dir_all(&work_dir).await;
             return Err(ApiError::bad_request("bundle project id does not match restore target"));
         }
@@ -181,6 +186,7 @@ pub async fn start_import_job(
     let old_id = q.old_project_id.clone();
     let include_env = q.include_env;
     let include_volumes = q.include_volumes;
+    let include_config = q.include_config;
     let replace_existing = q.replace_existing;
     tokio::spawn(async move {
         let outcome = if replace_existing {
@@ -194,6 +200,7 @@ pub async fn start_import_job(
                     include_env: q.include_env,
                     include_volumes: q.include_volumes,
                     include_images: q.include_images,
+                    include_config,
                 },
             )
             .await
@@ -267,9 +274,6 @@ async fn run_replace_job(
     let (manifest, footer) = bundle::extract_flat_bundle(archive_path, &extract_root).await?;
     if manifest.version != MANIFEST_VERSION {
         anyhow::bail!("unsupported archive manifest v{} (expected v{MANIFEST_VERSION})", manifest.version);
-    }
-    if manifest.project.id != project_id {
-        anyhow::bail!("bundle project id does not match restore target");
     }
     restore_existing_project(docker, &extract_root, &spool_root, &manifest, &footer, project_id, options).await
 }

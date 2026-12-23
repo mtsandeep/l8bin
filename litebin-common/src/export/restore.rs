@@ -19,11 +19,12 @@ pub struct RestoreOptions {
     pub include_env: bool,
     pub include_volumes: bool,
     pub include_images: bool,
+    pub include_config: bool,
 }
 
 impl RestoreOptions {
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !(self.include_files || self.include_volumes || self.include_images) {
+        if !(self.include_files || self.include_volumes || self.include_images || self.include_config) {
             bail!("at least one restore component must be enabled");
         }
         if self.include_env && !self.include_files {
@@ -71,12 +72,14 @@ struct VolumeBackup {
     backup: Option<String>,
 }
 
-/// Replace a project directory with `new_tree`, preserving live config files.
+/// Replace a project directory with `new_tree`. Live config files are restored
+/// only when `include_config` is true; env files follow `include_env`.
 pub async fn replace_project_directory(
     projects_dir: &Path,
     project_id: &str,
     new_tree: &Path,
     include_env: bool,
+    include_config: bool,
 ) -> anyhow::Result<ProjectDirSwap> {
     if !new_tree.is_dir() {
         bail!("missing restored project tree {}", new_tree.display());
@@ -93,7 +96,7 @@ pub async fn replace_project_directory(
     let dest = project_dir.clone();
     let backup_for_copy = had_old.then(|| backup_dir.clone());
     let copy_result = tokio::task::spawn_blocking(move || {
-        copy_restored_project_tree(&source, &dest, include_env, backup_for_copy.as_deref())
+        copy_restored_project_tree(&source, &dest, include_env, include_config, backup_for_copy.as_deref())
     })
     .await;
     if let Err(error) = copy_result.map_err(anyhow::Error::from).and_then(|result| result) {
@@ -119,9 +122,6 @@ pub async fn restore_existing_project(
     options: RestoreOptions,
 ) -> anyhow::Result<Vec<ImageRefRepoint>> {
     options.validate()?;
-    if manifest.project.id != target_project_id {
-        bail!("bundle project id does not match restore target");
-    }
     tokio::fs::create_dir_all(spool_dir).await?;
 
     let new_tree = extract_root.join(crate::export::staging::PROJECT_DIR);
@@ -166,8 +166,16 @@ pub async fn restore_existing_project(
 
     let mut swap: Option<ProjectDirSwap> = None;
     if options.include_files {
-        swap =
-            Some(replace_project_directory(&projects_dir(), target_project_id, &new_tree, options.include_env).await?);
+        swap = Some(
+            replace_project_directory(
+                &projects_dir(),
+                target_project_id,
+                &new_tree,
+                options.include_env,
+                options.include_config,
+            )
+            .await?,
+        );
     }
 
     let mut replaced_volumes: Vec<VolumeBackup> = Vec::new();
@@ -291,6 +299,7 @@ fn copy_restored_project_tree(
     source: &Path,
     dest: &Path,
     include_env: bool,
+    include_config: bool,
     backup_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(dest)?;
@@ -302,8 +311,8 @@ fn copy_restored_project_tree(
         for entry in names.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            let preserve = name_str == "compose.yaml"
-                || name_str == "metadata.json"
+            let is_config = name_str == "compose.yaml" || name_str == "metadata.json";
+            let preserve = (is_config && !include_config)
                 || (!include_env && name_str.starts_with(".env") && name_str != ".env.l8bin");
             if !preserve {
                 continue;
@@ -405,15 +414,38 @@ mod tests {
 
     #[test]
     fn options_require_component_and_env_requires_files() {
-        let none =
-            RestoreOptions { include_files: false, include_env: false, include_volumes: false, include_images: false };
+        let none = RestoreOptions {
+            include_files: false,
+            include_env: false,
+            include_volumes: false,
+            include_images: false,
+            include_config: false,
+        };
         assert!(none.validate().is_err());
-        let env_only =
-            RestoreOptions { include_files: false, include_env: true, include_volumes: true, include_images: false };
+        let env_only = RestoreOptions {
+            include_files: false,
+            include_env: true,
+            include_volumes: true,
+            include_images: false,
+            include_config: false,
+        };
         assert!(env_only.validate().is_err());
-        let files =
-            RestoreOptions { include_files: true, include_env: true, include_volumes: false, include_images: false };
+        let files = RestoreOptions {
+            include_files: true,
+            include_env: true,
+            include_volumes: false,
+            include_images: false,
+            include_config: false,
+        };
         assert!(files.validate().is_ok());
+        let config_only = RestoreOptions {
+            include_files: false,
+            include_env: false,
+            include_volumes: false,
+            include_images: false,
+            include_config: true,
+        };
+        assert!(config_only.validate().is_ok());
     }
 
     #[tokio::test]
@@ -433,7 +465,7 @@ mod tests {
         write(&new_tree.join(".env.l8bin"), "snapshot");
         write(&new_tree.join("data/file.txt"), "new data");
 
-        let swap = replace_project_directory(&projects, project, &new_tree, false).await.unwrap();
+        let swap = replace_project_directory(&projects, project, &new_tree, false, false).await.unwrap();
         assert_eq!(std::fs::read_to_string(projects.join(project).join("compose.yaml")).unwrap(), "current compose");
         assert_eq!(std::fs::read_to_string(projects.join(project).join("metadata.json")).unwrap(), "current metadata");
         assert_eq!(std::fs::read_to_string(projects.join(project).join(".env")).unwrap(), "OLD=1");
@@ -457,9 +489,27 @@ mod tests {
         write(&new_tree.join("compose.yaml"), "backup compose");
         write(&new_tree.join(".env"), "NEW=1");
 
-        let swap = replace_project_directory(&projects, project, &new_tree, true).await.unwrap();
+        let swap = replace_project_directory(&projects, project, &new_tree, true, false).await.unwrap();
         assert_eq!(std::fs::read_to_string(projects.join(project).join("compose.yaml")).unwrap(), "current compose");
         assert_eq!(std::fs::read_to_string(projects.join(project).join(".env")).unwrap(), "NEW=1");
+        swap.commit().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn include_config_replaces_compose_and_metadata() {
+        let root = tmp();
+        let projects = root.join("projects");
+        let project = "app";
+        write(&projects.join(project).join("compose.yaml"), "current compose");
+        write(&projects.join(project).join("metadata.json"), "current metadata");
+        let new_tree = root.join("new-tree");
+        write(&new_tree.join("compose.yaml"), "backup compose");
+        write(&new_tree.join("metadata.json"), "backup metadata");
+
+        let swap = replace_project_directory(&projects, project, &new_tree, true, true).await.unwrap();
+        assert_eq!(std::fs::read_to_string(projects.join(project).join("compose.yaml")).unwrap(), "backup compose");
+        assert_eq!(std::fs::read_to_string(projects.join(project).join("metadata.json")).unwrap(), "backup metadata");
         swap.commit().await.unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -470,7 +520,7 @@ mod tests {
         let projects = root.join("projects");
         let new_tree = root.join("new-tree");
         write(&new_tree.join("data.txt"), "new");
-        let swap = replace_project_directory(&projects, "app", &new_tree, true).await.unwrap();
+        let swap = replace_project_directory(&projects, "app", &new_tree, true, false).await.unwrap();
         assert!(projects.join("app/data.txt").exists());
         swap.rollback().await.unwrap();
         assert!(!projects.join("app").exists());

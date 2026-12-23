@@ -6,6 +6,18 @@ body {
   background-color: #020618;
 }
 
+/* Native select popups follow the OS theme unless the control opts into dark. */
+select {
+  color-scheme: dark;
+}
+select option {
+  background-color: #1e293b;
+  color: #f1f5f9;
+}
+select option:disabled {
+  color: #64748b;
+}
+
 @keyframes slideUp {
   from {
     opacity: 0;

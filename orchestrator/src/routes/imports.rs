@@ -38,6 +38,12 @@ pub struct ImportArchiveSummary {
     pub file: String,
     pub size_bytes: u64,
     pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -119,6 +125,7 @@ pub async fn list_import_archives(State(state): State<AppState>) -> impl IntoRes
             if let Ok(meta) = entry.metadata()
                 && meta.is_file()
             {
+                let manifest = bundle::read_manifest(&entry.path()).await.ok();
                 archives.push(ImportArchiveSummary {
                     file: name,
                     size_bytes: meta.len(),
@@ -128,6 +135,9 @@ pub async fn list_import_archives(State(state): State<AppState>) -> impl IntoRes
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0),
+                    project_id: manifest.as_ref().map(|m| m.project.id.clone()),
+                    project_name: manifest.as_ref().and_then(|m| m.project.name.clone()),
+                    architecture: manifest.as_ref().and_then(|m| m.source.architecture.clone()),
                 });
             }
         }

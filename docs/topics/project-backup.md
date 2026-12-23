@@ -79,7 +79,7 @@ Agent jobs live in memory and expire. Import tokens are minted with `allow_impor
 
 ## Restore
 
-LiteBin has no restore UI. An external tool restores by supplying a flat manifest-v4 `.l8b.tar.gz` either as a **new** project or into an **existing** project.
+The dashboard's Transfer page can import a bundle as a new project or restore selected data into an existing local project. An external tool restores through the same APIs by supplying a flat manifest-v4 `.l8b.tar.gz` either as a **new** project or into an **existing** project.
 
 ### New project
 
@@ -88,12 +88,13 @@ LiteBin has no restore UI. An external tool restores by supplying a flat manifes
 
 ### Existing project
 
-Restoring into an existing project keeps its ID, routes/domains, services, capabilities, and DB settings, and replaces only the selected data from a bundle of the **same** project id:
+Restoring into an existing project keeps its ID, owner, and lifecycle metadata; it replaces the selected data and optionally the bundle's configuration on the project's current node (local or agent). The manifest records the source node as provenance, but the restore target is chosen independently; the dashboard defaults to the local node and target projects are filtered by node. When both source and target architectures are known, they must match. Same-project bundles are restored directly; a bundle from a different project id requires explicit `allow_project_mismatch=true` confirmation (dashboard prompts before restoring). When allowed, volume names are rescoped to the target project's names.
 
-- `include_files` (default true) — replace the project directory except live config files `compose.yaml` and `metadata.json`, which stay current.
+- `include_files` (default true) — replace the project directory. Live config files `compose.yaml` and `metadata.json` stay current unless `include_config` is true.
 - `include_env` (default true) — replace top-level `.env*` from the bundle; requires `include_files`. With `include_env=false`, the current `.env*` is preserved. `.env.l8bin` is never restored.
 - `include_volumes` (default true) — replace Docker named volume contents from the bundle.
 - `include_images` (default true) — load uploaded `sha256:` images and repoint the project's image refs.
+- `include_config` (default false in the API; checked by default in the dashboard) — restore `compose.yaml`/`metadata.json` and manifest-backed configuration: project settings, services, capabilities, volume mappings, path routes, custom domain, and alias subdomains. The target project id is preserved; conflicting custom domains/aliases are skipped with warnings.
 
 At least one component must be selected. The project is stopped before changes and reported as `importing`; restore is offline.
 
@@ -104,7 +105,7 @@ At least one component must be selected. The project is stopped before changes a
 1. `POST /project-backup/projects/{id}/restore/prepare` with the manifest and component flags validates the request, stops the project, and returns the target node.
 2. `POST /project-backup/projects/{id}/restore/agent-token` mints an import token with `allow_replace`; if the agent does not support in-place restore the project returns to `stopped` and the route returns `501`.
 3. Stream the bundle to the agent's `POST /__l8b_backup/imports` with `replace_existing=true` and the component flags; poll `GET /__l8b_backup/imports/{job_id}` and delete the completed job.
-4. `POST /project-backup/projects/{id}/restore/finalize` applies image repoints, refreshes compose/env metadata on the master, and optionally starts the project.
+4. `POST /project-backup/projects/{id}/restore/finalize` applies configuration (when requested), image repoints, refreshes compose/env metadata on the master, and optionally starts the project.
 5. `POST /project-backup/projects/{id}/restore/fail` records failure and marks the project `error`.
 
 **Rollback:** the current project directory is renamed to a temporary `.l8b-restore-old-*` directory and restored on failure. Docker volumes cannot be renamed, so each existing target volume is copied to a temporary backup volume first; the restored data replaces the original volume name and the backup is copied back if replacement fails. Backups are deleted after success. A failed volume rollback leaves the backup volume in place and names it in the error.
@@ -115,6 +116,7 @@ LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle
 
 - Deploy tokens carry a cumulative scope; `backup` is a dedicated capability that reaches only the backup, export, and import routes.
 - `nodes.backup_capable` records that a node supports the Rustic runner. It is set when a backup on that node succeeds.
+- `GET /imports` reads only the first tar entry (`manifest.json`) to return each bundle's `project_id`/`project_name`; payload data is not extracted or scanned, and a bundle whose first entry is not the manifest is rejected.
 - Agent backup tokens, import tokens, and job status tokens are short-lived and held in memory only. Direct agent calls use HTTPS to the agent endpoint with the platform CA returned by the master; import tokens are project-scoped and cannot call backup/export endpoints. Replacing an existing project requires a token minted with `allow_replace`, which is only issued after the project is prepared and stopped.
 - Repository credentials are supplied per job and never persisted by LiteBin.
 - Rustic is exercised only by the backup APIs above. Normal export/import uses LiteBin's flat-v4 implementation directly and does not use Rustic.

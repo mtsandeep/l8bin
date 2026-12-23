@@ -56,6 +56,7 @@ pub async fn write_flat_bundle_encrypted(
 fn write_flat_stream<W: Write>(out: W, stage: &Path, manifest_json: &[u8], footer: &ExportFooter) -> anyhow::Result<W> {
     let gz = flate2::write::GzEncoder::new(out, flate2::Compression::new(1));
     let mut builder = tar::Builder::new(gz);
+    builder.sparse(false);
     builder.follow_symlinks(false);
 
     append_bytes(&mut builder, MANIFEST_ENTRY, manifest_json)?;
@@ -196,21 +197,26 @@ fn collect_entries(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> anyhow::Re
 
 // ── Reader ───────────────────────────────────────────────────────────────────
 
-/// Read the header manifest without extracting the archive.
+/// Read the header manifest without extracting the archive. The manifest is
+/// the first entry in LiteBin bundles, so readers stop before payload data.
 pub async fn read_manifest(path: &Path) -> anyhow::Result<ExportManifest> {
     let p = path.to_path_buf();
     let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
         use std::io::Read;
         let reader = open_decoder(&p)?;
-        for entry in tar::Archive::new(reader).entries()? {
-            let mut entry = entry?;
-            if entry.path()?.to_string_lossy() == MANIFEST_ENTRY {
-                let mut buf = Vec::new();
-                entry.read_to_end(&mut buf)?;
-                return Ok(buf);
-            }
+        let mut archive = tar::Archive::new(reader);
+        let mut entries = archive.entries()?;
+        let Some(entry) = entries.next() else {
+            anyhow::bail!("no {MANIFEST_ENTRY} entry — not a LiteBin export archive");
+        };
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().trim_start_matches("./").to_string();
+        if path == MANIFEST_ENTRY {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            return Ok(buf);
         }
-        anyhow::bail!("no {MANIFEST_ENTRY} entry — not a LiteBin export archive")
+        anyhow::bail!("manifest must be the first archive entry — not a LiteBin export archive")
     })
     .await??;
     let manifest: ExportManifest =
@@ -367,6 +373,24 @@ mod tests {
         std::fs::write(extracted.join("project/compose.yaml"), b"tampered").unwrap();
         let (ph2, _) = crate::export::tree::tree_hash(&extracted.join("project")).unwrap();
         assert_ne!(ph, ph2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn read_manifest_bails_before_scanning_payloads() {
+        let dir = tmp();
+        let path = dir.join("wrong-order.l8b.tar.gz");
+        let file = std::fs::File::create(&path).unwrap();
+        let gz = flate2::write::GzEncoder::new(file, flate2::Compression::new(1));
+        let mut builder = tar::Builder::new(gz);
+        let payload = vec![b'x'; 1024 * 1024];
+        append_bytes(&mut builder, "not-the-manifest.bin", &payload).unwrap();
+        append_bytes(&mut builder, MANIFEST_ENTRY, b"{}".as_slice()).unwrap();
+        let gz = builder.into_inner().unwrap();
+        gz.finish().unwrap();
+
+        let error = read_manifest(&path).await.unwrap_err().to_string();
+        assert!(error.contains("manifest must be the first archive entry"), "{error}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

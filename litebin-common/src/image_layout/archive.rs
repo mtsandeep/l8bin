@@ -212,6 +212,7 @@ fn write_oci_tar(blobs: &Path, manifest_digest: &str, out_path: &Path, allow_mis
     }]);
 
     let mut builder = tar::Builder::new(std::fs::File::create(out_path)?);
+    builder.sparse(false);
     append_bytes(&mut builder, OCI_LAYOUT_FILE, OCI_LAYOUT_JSON.as_bytes())?;
     append_bytes(&mut builder, OCI_INDEX_FILE, &serde_json::to_vec(&index)?)?;
     append_bytes(&mut builder, OCI_MANIFEST_FILE, &serde_json::to_vec(&docker_manifest)?)?;

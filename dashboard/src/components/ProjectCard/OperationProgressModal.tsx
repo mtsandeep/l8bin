@@ -6,11 +6,17 @@ import { MODAL_NARROW, MODAL_OVERLAY } from '../modalStyles';
 interface Props {
   /** Title; " failed" is appended when the operation errors. */
   title: string;
+  /** Progress line shown while the operation is running. */
+  progressVerb?: string;
   /** Project to watch (the new copy for duplicate, the project itself for migrate). */
   projectId: string;
   domain: string;
   /** Statuses that count as success (Running, or also Stopped when not auto-starting). */
   successStatuses: ProjectStatus[];
+  /** Title shown after success; defaults to title. */
+  doneTitle?: string;
+  /** Deploy-log marker that must be present before success is accepted. */
+  completeMarker?: string;
   /** Warnings shown under the result. */
   warnings?: string[];
   /** Disable the URL row (background projects). */
@@ -20,9 +26,12 @@ interface Props {
 
 export default function OperationProgressModal({
   title,
+  progressVerb = 'Setting up',
   projectId,
   domain,
   successStatuses,
+  doneTitle,
+  completeMarker,
   warnings = [],
   noUrl,
   onClose,
@@ -64,8 +73,10 @@ export default function OperationProgressModal({
     };
   }, [projectId]);
 
-  const isSuccess = status !== null && successStatuses.includes(status);
-  const isError = status === ProjectStatus.Error;
+  const completionLogged = !completeMarker || lines.some((line) => line.includes(`] ${completeMarker}`));
+  const isSuccess = status !== null && successStatuses.includes(status) && completionLogged;
+  const failureLine = lines.find((line) => /\] (restore|import) failed:/.test(line));
+  const isError = status === ProjectStatus.Error || (!isSuccess && Boolean(failureLine));
   const isDone = isSuccess || isError;
   const errorTail = isDone && isError ? lines.slice(-4) : [];
 
@@ -85,7 +96,7 @@ export default function OperationProgressModal({
                 <CheckCircle2 size={14} className="text-emerald-400" />
               ))}
             <h3 className="text-sm font-semibold text-slate-100">
-              {isDone ? (isError ? `${title} failed` : title) : title}
+              {isDone ? (isError ? `${title} failed` : (doneTitle ?? title)) : title}
             </h3>
           </div>
           <button
@@ -101,7 +112,7 @@ export default function OperationProgressModal({
           <div className="py-8 flex flex-col items-center gap-3">
             <Loader2 size={22} className="animate-spin text-sky-400" />
             <p className="text-xs text-slate-400">
-              Setting up <span className="font-mono text-slate-300">{projectId}</span>
+              {progressVerb} <span className="font-mono text-slate-300">{projectId}</span>
             </p>
           </div>
         )}

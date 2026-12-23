@@ -134,7 +134,7 @@ export async function createProject(id: string): Promise<Project> {
 }
 
 export async function fetchAllStats(): Promise<ProjectStats[]> {
-  const res = await fetchWithTimeout(`${API_BASE}/projects/stats`, { credentials: 'include' });
+  const res = await fetchWithTimeout(`${API_BASE}/projects/stats`, { credentials: 'include', cache: 'no-store' });
   if (!res.ok) throw new Error('Failed to fetch stats');
   const data = await res.json();
   return data.stats;
@@ -932,6 +932,9 @@ export interface ImportArchiveSummary {
   file: string;
   size_bytes: number;
   created_at: number;
+  project_id?: string | null;
+  project_name?: string | null;
+  architecture?: string | null;
 }
 
 export async function listImportArchives(): Promise<{
@@ -986,6 +989,33 @@ export async function importBundle(payload: {
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || 'Import failed');
+  }
+  return res.json();
+}
+
+export async function restoreExistingProject(
+  projectId: string,
+  payload: {
+    file: string;
+    include_files: boolean;
+    include_env: boolean;
+    include_volumes: boolean;
+    include_images: boolean;
+    include_config?: boolean;
+    start_after: boolean;
+    delete_after_restore: boolean;
+    allow_project_mismatch?: boolean;
+  },
+): Promise<{ project_id: string; status: string; warnings: string[] }> {
+  const res = await fetch(`${API_BASE}/project-backup/projects/${encodeURIComponent(projectId)}/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Restore failed');
   }
   return res.json();
 }
@@ -1067,7 +1097,10 @@ export async function fetchLogs(projectId: string, tail = 100, service?: string)
 }
 
 export async function fetchDeployLogs(projectId: string): Promise<{ project_id: string; lines: string[] }> {
-  const res = await fetch(`${API_BASE}/projects/${projectId}/deploy-logs`, { credentials: 'include' });
+  const res = await fetch(`${API_BASE}/projects/${projectId}/deploy-logs`, {
+    credentials: 'include',
+    cache: 'no-store',
+  });
   if (!res.ok) throw new Error('Failed to fetch deploy logs');
   return res.json();
 }

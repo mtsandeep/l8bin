@@ -449,8 +449,16 @@ async fn import_from_folder_creates_project_with_new_id() {
         .unwrap();
     assert_eq!(route_count, 2, "path route + alias carried over");
 
-    // Folder listing sees the bundle.
+    // Folder listing sees the bundle and its project identity.
     let list: serde_json::Value = server.get("/imports").await.json();
+    let archive = list["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["file"] == "bundled.l8b.tar.gz")
+        .expect("bundle in imports listing");
+    assert_eq!(archive["project_id"], "bundle-app");
+    assert_eq!(archive["project_name"], "Bundled App");
     let files: Vec<String> =
         list["archives"].as_array().unwrap().iter().map(|a| a["file"].as_str().unwrap().to_string()).collect();
     assert!(files.contains(&"bundled.l8b.tar.gz".to_string()));

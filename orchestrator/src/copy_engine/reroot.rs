@@ -76,6 +76,7 @@ async fn reroot_inner(
 fn rewrite_sync(in_path: &Path, out_path: &Path, old_id: &str, new_id: &str, include_env: bool) -> anyhow::Result<()> {
     let mut archive = tar::Archive::new(std::fs::File::open(in_path)?);
     let mut builder = tar::Builder::new(std::fs::File::create(out_path)?);
+    builder.sparse(false);
 
     for entry in archive.entries()? {
         let mut entry = entry?;

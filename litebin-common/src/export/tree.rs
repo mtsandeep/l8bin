@@ -103,6 +103,7 @@ pub fn pack_tree_tar(dir: &Path, prefix: &str, out_path: &Path) -> anyhow::Resul
         anyhow::bail!("missing directory {}", dir.display());
     }
     let mut builder = tar::Builder::new(std::fs::File::create(out_path)?);
+    builder.sparse(false);
     builder.follow_symlinks(false);
     builder.append_dir(Path::new(prefix), dir)?;
     let mut entries = Vec::new();
