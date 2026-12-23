@@ -10,7 +10,7 @@ This covers **project data**. The platform SQLite database (project configs, nod
 - **Project backup APIs** under `/project-backup/*` — project/source discovery, a per-project manifest, an uploaded-image archive fallback, a local-node backup trigger, and short-lived agent backup tokens.
 - **An agent-side backup runner** exposed through `/__l8b_backup/*` with short-lived, project-scoped tokens.
 - **A shared Rustic runner** on whichever node holds the project. The `rustic` and `age` binaries ship in the LiteBin runtime image.
-- **Flat export/import** — `POST /projects/{id}/export` produces a self-contained `.l8b.tar.gz`; `POST /imports` brings it back as a new project. Exports accept an optional `age_recipient` so the master encrypts the archive before it leaves the node.
+- **Flat export/import** — `POST /projects/{id}/export` produces a self-contained `.l8b.tar.gz`; `POST /imports` brings it back as a new project, and `POST /project-backup/projects/{id}/restore` restores selected data into an existing project. Exports accept an optional `age_recipient` so the master encrypts the archive before it leaves the node.
 
 ## How a backup runs
 
@@ -80,7 +80,7 @@ Agent jobs live in memory and expire. Import tokens are minted with `allow_impor
 
 ## Restore
 
-The dashboard's Transfer page can import a bundle as a new project or restore selected data into an existing local project. An external tool restores through the same APIs by supplying a flat manifest-v4 `.l8b.tar.gz` either as a **new** project or into an **existing** project.
+The dashboard's Transfer page can import a bundle as a new project or restore selected data into an existing project on its current node (local or agent). An external tool restores through the same APIs by supplying a flat manifest-v4 `.l8b.tar.gz` either as a **new** project or into an **existing** project.
 
 ### New project
 
@@ -99,7 +99,23 @@ Restoring into an existing project keeps its ID, owner, and lifecycle metadata; 
 
 At least one component must be selected. The project is stopped before changes and reported as `importing`; restore is offline.
 
-**Local project:** upload the bundle to `POST /imports/upload`, then call `POST /project-backup/projects/{id}/restore` with the bundle file name, component flags, `start_after`, and optional `delete_after_restore`. The route returns `202`; poll `GET /project-backup/projects/{id}/restore/status` for `restoring`, `completed`, `failed` (with the error), or `unknown`.
+Example request body for `POST /project-backup/projects/{id}/restore`:
+
+```json
+{
+  "file": "bundle.l8b.tar.gz",
+  "include_files": true,
+  "include_env": true,
+  "include_volumes": true,
+  "include_images": true,
+  "include_config": true,
+  "start_after": true,
+  "delete_after_restore": false,
+  "allow_project_mismatch": false
+}
+```
+
+**Local project:** upload the bundle to `POST /imports/upload`, then call `POST /project-backup/projects/{id}/restore`. The route validates the request, clears prior deploy logs, sets status `importing`, and returns `202 { "project_id", "status": "restoring", "warnings" }` immediately; the background job stops the project and clears its Caddy route before restoring. Poll `GET /project-backup/projects/{id}/restore/status` for `state` (`restoring`, `completed`, `failed`, or `unknown`), the current `project_status`, and `error` when failed.
 
 **Agent project:**
 
@@ -115,7 +131,7 @@ LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle
 
 ## Security boundary
 
-- Deploy tokens carry a cumulative scope; `backup` is a dedicated capability that reaches only the backup, export, and import routes.
+- Deploy tokens carry a cumulative scope; `backup` is a dedicated capability that reaches only the backup, export, import, and restore routes.
 - `nodes.backup_capable` records that a node supports the Rustic runner. It is set when a backup on that node succeeds.
 - `GET /imports` reads only the first tar entry (`manifest.json`) to return each bundle's `project_id`/`project_name`; payload data is not extracted or scanned, and a bundle whose first entry is not the manifest is rejected.
 - Agent backup tokens, import tokens, and job status tokens are short-lived and held in memory only. Direct agent calls use HTTPS to the agent endpoint with the platform CA returned by the master; import tokens are project-scoped and cannot call backup/export endpoints. Replacing an existing project requires a token minted with `allow_replace`, which is only issued after the project is prepared and stopped.

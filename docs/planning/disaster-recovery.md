@@ -39,7 +39,7 @@ This plan depends on two backup systems:
 | Backup System | Covers | Status |
 |---|---|---|
 | Litestream (Platform Backup) | Master SQLite DB (project configs, node configs, routes, settings) | Shipped — [backup.md](../topics/backup.md) |
-| Rustic (Project Backup) | Project files, Docker volumes, uploaded images | Hooks shipped — LiteBin runs a backup on request; an external tool schedules and stores them. Existing-project restore API and direct-agent backend shipped; external-tool integration pending. [project-backup.md](../topics/project-backup.md) |
+| Rustic (Project Backup) | Project files, Docker volumes, uploaded images | Hooks shipped — LiteBin runs a backup on request; an external tool schedules and stores them. Existing-project restore shipped in the API, dashboard, and external restore flows. [project-backup.md](../topics/project-backup.md) |
 
 This plan depends on an **external tool** actually running Rustic backups on a schedule. Without that, agent recovery has no backup to restore from.
 
@@ -357,7 +357,7 @@ Agent Recovery:
 |---|---|---|---|---|
 | 1 | `install.sh master --restore` — S3/R2 prompts, Litestream restore, DB patching | Litestream S3/R2 (shipped) | Low | Not started |
 | 2 | `install.sh agent --reconnect` — fetch new CA, generate new cert, update config | New master install | Low | Not started |
-| 3 | Restore a snapshot into an **existing** project (replace files + volumes + images) | Rustic hooks (shipped) | Medium | Backend shipped — external-tool integration pending |
+| 3 | Restore a snapshot into an **existing** project (replace files + volumes + images) | Rustic hooks (shipped) | Medium | Done — backend, dashboard, and external restore flows |
 | 4 | Dead-agent migration (`source: "backup"`) — restore from a snapshot instead of a live agent | 3 | Medium | Not started |
 | 5 | Bulk agent recovery (`POST /nodes/:id/recover`) | 4 | Medium | Not started |
 | 6 | Post-recovery summary in dashboard | 1, 5 | Low | Not started |

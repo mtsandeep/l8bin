@@ -73,7 +73,7 @@ Planned features beyond the current release. Ordered by priority and dependency.
 Backups exist; getting the data back does not. Full plans: [disaster-recovery.md](disaster-recovery.md).
 
 ### What
-1. **Restore into an existing project** — replace a project's files, named volumes, and uploaded images from a bundle of the same project. Backend, dashboard, and backup manager restore flow shipped. See [restore-existing.md](restore-existing.md).
+1. **Restore into an existing project** — replace a project's files, named volumes, and uploaded images from a bundle of the same project. Backend, dashboard, and external restore flows shipped. See [project-backup.md](../topics/project-backup.md).
 2. **Master disaster recovery** — `install.sh master --restore`: S3/R2 prompts, Litestream restore, DB patching, then a normal stack start. Today a dead master is recovered by hand.
 3. **Agent reconnection** — `install.sh agent --reconnect <new-master>`: fetch the new CA, issue a new client cert, update config. The same flow serves master migration.
 4. **Dead-agent recovery** — migrate projects from a dead node with volumes restored from backup, plus a bulk `POST /nodes/:id/recover`.
@@ -376,7 +376,7 @@ The single list, top to bottom. "Depends on" names items already shipped unless 
 
 | # | Feature | Phase | Complexity | Depends on | Status |
 |---|---------|-------|------------|------------|--------|
-| 1 | Restore into an existing project | 1 | Medium | Rustic hooks, flat import | Backend shipped — external-tool integration pending |
+| 1 | Restore into an existing project | 1 | Medium | Rustic hooks, flat import | Done — backend, dashboard, and external restore flows shipped |
 | 2 | `install.sh master --restore` | 1 | Low | Litestream S3/R2 | Planned |
 | 3 | `install.sh agent --reconnect` | 1 | Low | — | Planned |
 | 4 | Dead-agent recovery + `POST /nodes/:id/recover` | 1 | Medium | 1 | Planned |
