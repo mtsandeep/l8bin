@@ -77,7 +77,7 @@ pub struct AgentTokenRequest {
 pub struct AgentTokenResponse {
     pub token: String,
     pub expires_at: i64,
-    /// Base URL the manager calls with the token (agent Caddy `/__l8b_backup`).
+    /// Base URL the external tool calls with the token (agent Caddy `/__l8b_backup`).
     pub endpoint: String,
     /// PEM of the CA that signed the agent certificate.
     pub ca_cert_pem: String,

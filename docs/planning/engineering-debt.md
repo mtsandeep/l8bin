@@ -281,12 +281,9 @@ Medium-high — the agent is the least-tested crate despite owning container lif
 
 ## Project backup follow-ups
 
-**Status: Open — revisit backup cleanup/efficiency**
+**Status: Open — remaining backup follow-ups**
 
 Remaining items after the backup hardening pass:
 
-- Uploaded images are re-exported/captured every backup even when unchanged; consider caching by digest.
-- Manager hard-kill leftovers (`data/tmp` `.part`, `data/restore/*` work dirs) need an age-based startup sweep.
 - Local backups copy project + volumes into a stage every run; reflink/direct-mode is a larger tradeoff.
 - Remove the legacy master `/project-backup/projects/{id}/images` fallback after old nodes are retired.
-- Revisit docs/scope for `backup-infra/docker/litebin-backup` (external manager) alongside this repo.

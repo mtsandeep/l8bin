@@ -292,7 +292,7 @@ export default function TokensPanel() {
             </div>
             <p className="text-xs text-slate-500 mt-1.5">
               {tokenScope === 'backup'
-                ? 'Backup manager only — read access.'
+                ? 'Limited to backup, export, and import routes.'
                 : tokenScope === 'project'
                   ? 'Bound to one project.'
                   : 'Works across all projects.'}
