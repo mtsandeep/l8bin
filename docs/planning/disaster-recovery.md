@@ -347,7 +347,7 @@ Agent Recovery:
 | S3/R2 is also unavailable | No recovery possible. This is why S3/R2 with cross-region replication (e.g., Cloudflare R2 which replicates automatically) is recommended. |
 | Certificates/CA lost | Not backed up. New master generates new CA. Agents reconnect with new certs. |
 | `.env` files lost | Included in Rustic backups and export bundles by default (unless `include_env` is off) — so a repository or bundle is as sensitive as the secrets themselves. If they were excluded, the user recreates them from their own records/secrets manager. |
-| Docker images lost | Registry images can be re-pulled. `sha256:` uploaded images are captured by `/project-backup/projects/{id}/images` and inside export bundles — without one, they are gone and the project must be redeployed from source. |
+| Docker images lost | Registry images can be re-pulled. `sha256:` uploaded images are captured on the project node into a companion Rustic `/images` snapshot, via the legacy `/project-backup/projects/{id}/images` fallback for older nodes, and inside export bundles — without one, they are gone and the project must be redeployed from source. |
 
 ---
 

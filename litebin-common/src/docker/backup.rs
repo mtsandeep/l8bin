@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions};
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 
 use super::DockerManager;
+use crate::image_layout::capture_image_sync;
 
 const BACKUP_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const INIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -33,12 +36,54 @@ pub struct RusticBackupResult {
     pub data_added_packed: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RusticBackupImagesSpec {
+    pub parent_snapshot_id: String,
+    pub image_refs: Vec<String>,
+    pub repository: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema, PartialEq, Eq)]
+pub struct RusticCapturedImage {
+    pub image_ref: String,
+    pub manifest_digest: String,
+    pub layers: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RusticImagesBackupResult {
+    pub images_snapshot_id: String,
+    pub captured_images: Vec<RusticCapturedImage>,
+}
+
+/// Validate, trim and dedupe uploaded image refs (`sha256:<64 hex>`).
+pub fn validate_image_refs(image_refs: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in image_refs {
+        let value = raw.trim();
+        let Some(hex) = value.strip_prefix("sha256:") else {
+            anyhow::bail!("image ref must use sha256:<digest>");
+        };
+        if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("invalid sha256 image ref");
+        }
+        if seen.insert(value.to_string()) {
+            out.push(value.to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// Remove local backup stage dirs left by a killed process.
 pub fn cleanup_stale_backup_stages() {
     let dir = crate::types::projects_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(".l8b-backup-stage-") {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".l8b-backup-stage-") && !name.starts_with(".l8b-backup-images-") {
             continue;
         }
         let path = entry.path();
@@ -85,6 +130,135 @@ impl DockerManager {
             return Ok(());
         }
         anyhow::bail!("rustic init failed (exit {exit_code}): {}", output.trim())
+    }
+
+    /// Capture uploaded images locally and back them up as `/images` in the same repository.
+    pub async fn rustic_backup_images(
+        &self,
+        spec: &RusticBackupImagesSpec,
+    ) -> anyhow::Result<RusticImagesBackupResult> {
+        let image_refs = validate_image_refs(&spec.image_refs)?;
+        if image_refs.is_empty() {
+            anyhow::bail!("image_refs must contain at least one image");
+        }
+        let host_projects_dir = self
+            .projects_host_dir()
+            .ok_or_else(|| anyhow::anyhow!("projects host directory unknown on this node"))?
+            .to_string();
+        let host_projects_root = host_projects_dir.trim_end_matches('/').to_string();
+        let spool_name = format!(".l8b-backup-images-{:x}{:x}", rand::random::<u64>(), rand::random::<u32>());
+        let spool_path = crate::types::projects_dir().join(&spool_name);
+        let spool_host = format!("{host_projects_root}/{spool_name}");
+        let images_root = spool_path.join("images");
+        tokio::fs::create_dir_all(&images_root)
+            .await
+            .map_err(|e| anyhow::anyhow!("creating image backup spool failed: {e}"))?;
+
+        let outcome = async {
+            self.preflight_image_spool(&image_refs, &spool_host).await?;
+            let mut captured_images = Vec::with_capacity(image_refs.len());
+            for (index, image_ref) in image_refs.iter().enumerate() {
+                let save_tar = spool_path.join(format!("image-{index}-{:x}.tar", rand::random::<u64>()));
+                let mut file = tokio::fs::File::create(&save_tar)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("creating image export file failed: {e}"))?;
+                let mut stream = self.docker.export_image(image_ref);
+                while let Some(chunk) = stream.next().await {
+                    let bytes = chunk.map_err(|e| anyhow::anyhow!("exporting image {image_ref} failed: {e}"))?;
+                    file.write_all(&bytes).await.map_err(|e| anyhow::anyhow!("writing image export failed: {e}"))?;
+                }
+                file.flush().await.map_err(|e| anyhow::anyhow!("flushing image export failed: {e}"))?;
+                drop(file);
+
+                let tar_path = save_tar.clone();
+                let root = images_root.clone();
+                let reference = image_ref.clone();
+                let captured = tokio::task::spawn_blocking(move || capture_image_sync(&tar_path, &reference, &root))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("image capture task failed: {e}"))?
+                    .map_err(|e| anyhow::anyhow!("capturing image {image_ref} failed: {e}"))?;
+                if let Err(error) = tokio::fs::remove_file(&save_tar).await {
+                    tracing::warn!(image_ref = %image_ref, error = %error, "failed to remove image export file");
+                }
+                captured_images.push(RusticCapturedImage {
+                    image_ref: captured.image_ref,
+                    manifest_digest: captured.manifest_digest,
+                    layers: captured.layers,
+                });
+            }
+
+            let args = vec![
+                "backup".to_string(),
+                "--as-path".to_string(),
+                "/images".to_string(),
+                "--tag".to_string(),
+                format!("litebin:images-for={}", spec.parent_snapshot_id),
+                "--json".to_string(),
+                "/images".to_string(),
+            ];
+            let binds = vec![format!("{spool_host}/images:/images:ro")];
+            let script = self.rustic_script(&spec.repository, &spec.password);
+            let (exit_code, output) =
+                self.run_rustic_container(args, binds, script, BACKUP_TIMEOUT, "rustic image backup").await?;
+            if exit_code != 0 {
+                anyhow::bail!("rustic image backup failed (exit {exit_code}): {}", output.trim());
+            }
+            let result = parse_rustic_json(&output)?;
+            Ok::<RusticImagesBackupResult, anyhow::Error>(RusticImagesBackupResult {
+                images_snapshot_id: result.snapshot_id,
+                captured_images,
+            })
+        }
+        .await;
+
+        if let Err(error) = tokio::fs::remove_dir_all(&spool_path).await {
+            tracing::warn!(spool = %spool_path.display(), error = %error, "failed to remove image backup spool");
+        }
+        outcome
+    }
+
+    async fn preflight_image_spool(&self, image_refs: &[String], spool_host: &str) -> anyhow::Result<()> {
+        let mut data_bytes = 0u64;
+        for image_ref in image_refs {
+            let info = self
+                .docker
+                .inspect_image(image_ref)
+                .await
+                .map_err(|e| anyhow::anyhow!("image inspect failed for {image_ref}: {e}"))?;
+            if let Some(size) = info.size
+                && size > 0
+            {
+                data_bytes = data_bytes.saturating_add(size as u64);
+            }
+        }
+        if data_bytes == 0 {
+            return Ok(());
+        }
+        let data_bytes = data_bytes.saturating_mul(2);
+        let required = data_bytes.saturating_add(STAGE_BUFFER_MIN);
+        let (code, output) = self
+            .run_busybox(
+                vec![format!("{spool_host}:/spool:rw")],
+                "df -Pk /spool | tail -1 | awk '{print $4}'",
+                "image backup preflight",
+            )
+            .await?;
+        if code != 0 {
+            anyhow::bail!("image backup preflight failed (exit {code}): {}", output.trim());
+        }
+        let free_kb: u64 =
+            output.lines().map(str::trim).rfind(|line| !line.is_empty()).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let free_bytes = free_kb.saturating_mul(1024);
+        if free_bytes < required {
+            anyhow::bail!(
+                "insufficient image backup space: need {} ({} images + {} buffer), free {}",
+                human_bytes(required),
+                human_bytes(data_bytes),
+                human_bytes(STAGE_BUFFER_MIN),
+                human_bytes(free_bytes)
+            );
+        }
+        Ok(())
     }
 
     /// Frozen local stage: preflight disk, stop briefly, copy project + volumes,
@@ -450,4 +624,37 @@ fn parse_rustic_json(output: &str) -> anyhow::Result<RusticBackupResult> {
         .or_else(|| value.get("data_added_packed"))
         .and_then(Value::as_u64);
     Ok(RusticBackupResult { snapshot_id, data_added_packed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_dedupes_and_trims_image_refs() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let refs = validate_image_refs(&[format!(" {digest} "), digest.clone(), format!("sha256:{}", "b".repeat(64))])
+            .unwrap();
+        assert_eq!(refs, vec![digest, format!("sha256:{}", "b".repeat(64))]);
+    }
+
+    #[test]
+    fn rejects_non_sha256_image_refs() {
+        assert!(validate_image_refs(&["docker.io/library/nginx:latest".to_string()]).is_err());
+        assert!(validate_image_refs(&["sha256:abc".to_string()]).is_err());
+        assert!(validate_image_refs(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn captured_image_json_shape() {
+        let image = RusticCapturedImage {
+            image_ref: format!("sha256:{}", "c".repeat(64)),
+            manifest_digest: format!("sha256:{}", "d".repeat(64)),
+            layers: vec![format!("sha256:{}", "e".repeat(64))],
+        };
+        let json = serde_json::to_value(&image).unwrap();
+        assert_eq!(json["image_ref"], image.image_ref);
+        assert_eq!(json["manifest_digest"], image.manifest_digest);
+        assert_eq!(json["layers"][0], image.layers[0]);
+    }
 }

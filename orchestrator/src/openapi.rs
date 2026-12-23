@@ -200,6 +200,7 @@ use utoipa::OpenApi;
             litebin_common::types::ContainerStatus,
             litebin_common::types::ProjectService,
             litebin_common::types::ProjectVolume,
+            litebin_common::docker::RusticCapturedImage,
             // Auth
             crate::routes::auth::LoginRequest,
             crate::routes::auth::LoginResponse,

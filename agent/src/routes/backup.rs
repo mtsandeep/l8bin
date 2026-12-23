@@ -8,7 +8,7 @@ use axum::{
 };
 use dashmap::DashMap;
 use litebin_common::agent_api::{BACKUP_TOKEN_HEADER, MintBackupTokenRequest, MintBackupTokenResponse};
-use litebin_common::docker::RusticBackupSpec;
+use litebin_common::docker::{RusticBackupImagesSpec, RusticBackupSpec, RusticCapturedImage, validate_image_refs};
 use litebin_common::error::ApiError;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,9 @@ pub struct BackupJobRequest {
     /// Include top-level project `.env*` files (default true).
     #[serde(default = "default_true")]
     pub include_env: bool,
+    /// Uploaded (`sha256:`) images to capture into a companion snapshot.
+    #[serde(default)]
+    pub image_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +54,9 @@ pub struct BackupJobStatus {
     pub status: String,
     pub snapshot_id: Option<String>,
     pub data_added_packed: Option<u64>,
+    pub images_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_images: Vec<RusticCapturedImage>,
     pub error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -107,6 +113,7 @@ fn validate_job_request(req: &BackupJobRequest) -> Result<(), ApiError> {
             return Err(ApiError::bad_request("invalid named volume"));
         }
     }
+    validate_image_refs(&req.image_refs).map_err(|e| ApiError::bad_request(e.to_string()))?;
     Ok(())
 }
 
@@ -177,6 +184,8 @@ pub async fn start_backup_job(
                 status: "running".to_string(),
                 snapshot_id: None,
                 data_added_packed: None,
+                images_snapshot_id: None,
+                captured_images: Vec::new(),
                 error: None,
                 created_at: now,
                 updated_at: now,
@@ -194,11 +203,14 @@ pub async fn start_backup_job(
             tags.push(tag.to_string());
         }
     }
+    let repository = req.repository.trim().to_string();
+    let password = req.password.clone();
+    let image_refs = validate_image_refs(&req.image_refs).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let spec = RusticBackupSpec {
         project_id: req.project_id.clone(),
         named_volumes: req.named_volumes.clone(),
-        repository: req.repository.trim().to_string(),
-        password: req.password.clone(),
+        repository: repository.clone(),
+        password: password.clone(),
         tags,
         initialize_repo: req.initialize_repo,
         include_env: req.include_env,
@@ -206,16 +218,38 @@ pub async fn start_backup_job(
     let docker = state.docker.clone();
     let job_id_task = job_id.clone();
     tokio::spawn(async move {
-        let outcome = docker.rustic_backup_project(&spec).await;
+        let outcome = async {
+            let project = docker.rustic_backup_project(&spec).await?;
+            let images = if image_refs.is_empty() {
+                None
+            } else {
+                Some(
+                    docker
+                        .rustic_backup_images(&RusticBackupImagesSpec {
+                            parent_snapshot_id: project.snapshot_id.clone(),
+                            image_refs,
+                            repository,
+                            password,
+                        })
+                        .await?,
+                )
+            };
+            Ok::<_, anyhow::Error>((project, images))
+        }
+        .await;
         let finished = chrono::Utc::now().timestamp();
         if let Some(mut entry) = JOBS.get_mut(&job_id_task) {
             entry.job.updated_at = finished;
             entry.finished_at = Some(finished);
             match outcome {
-                Ok(result) => {
+                Ok((project, images)) => {
                     entry.job.status = "success".to_string();
-                    entry.job.snapshot_id = Some(result.snapshot_id);
-                    entry.job.data_added_packed = result.data_added_packed;
+                    entry.job.snapshot_id = Some(project.snapshot_id);
+                    entry.job.data_added_packed = project.data_added_packed;
+                    if let Some(images) = images {
+                        entry.job.images_snapshot_id = Some(images.images_snapshot_id);
+                        entry.job.captured_images = images.captured_images;
+                    }
                 }
                 Err(error) => {
                     entry.job.status = "failed".to_string();

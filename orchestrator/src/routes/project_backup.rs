@@ -19,7 +19,7 @@ use crate::AppState;
 use crate::auth::backend::PasswordBackend;
 use crate::auth::guard::TokenContext;
 use litebin_common::agent_api::MintBackupTokenRequest;
-use litebin_common::docker::TransferKind;
+use litebin_common::docker::{RusticBackupImagesSpec, RusticCapturedImage, TransferKind, validate_image_refs};
 use litebin_common::error::ApiError;
 use litebin_common::types::Project;
 
@@ -89,12 +89,19 @@ pub struct LocalBackupRequest {
     /// Include top-level project `.env*` files (default true).
     #[serde(default = "default_true")]
     pub include_env: bool,
+    /// Uploaded (`sha256:`) images to capture into a companion snapshot.
+    #[serde(default)]
+    pub image_refs: Vec<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct LocalBackupResponse {
     pub snapshot_id: String,
     pub data_added_packed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images_snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub captured_images: Vec<RusticCapturedImage>,
 }
 
 async fn caller_user_id(
@@ -505,11 +512,12 @@ pub async fn local_backup(
             tags.push(tag.to_string());
         }
     }
+    let image_refs = validate_image_refs(&payload.image_refs).map_err(|e| ApiError::bad_request(e.to_string()))?;
     let spec = litebin_common::docker::RusticBackupSpec {
         project_id: project_id.clone(),
         named_volumes: volumes,
-        repository,
-        password,
+        repository: repository.clone(),
+        password: password.clone(),
         tags,
         initialize_repo: payload.initialize_repo,
         include_env: payload.include_env,
@@ -519,6 +527,27 @@ pub async fn local_backup(
         .rustic_backup_project(&spec)
         .await
         .map_err(|error| ApiError::internal(format!("rustic backup failed: {error}")))?;
+    let images = if image_refs.is_empty() {
+        None
+    } else {
+        Some(
+            state
+                .docker
+                .rustic_backup_images(&RusticBackupImagesSpec {
+                    parent_snapshot_id: result.snapshot_id.clone(),
+                    image_refs,
+                    repository,
+                    password,
+                })
+                .await
+                .map_err(|error| ApiError::internal(format!("rustic image backup failed: {error}")))?,
+        )
+    };
     let _ = sqlx::query("UPDATE nodes SET backup_capable = 1 WHERE id = 'local'").execute(&state.db).await;
-    Ok(Json(LocalBackupResponse { snapshot_id: result.snapshot_id, data_added_packed: result.data_added_packed }))
+    Ok(Json(LocalBackupResponse {
+        snapshot_id: result.snapshot_id,
+        data_added_packed: result.data_added_packed,
+        images_snapshot_id: images.as_ref().map(|images| images.images_snapshot_id.clone()),
+        captured_images: images.map(|images| images.captured_images).unwrap_or_default(),
+    }))
 }

@@ -85,6 +85,22 @@ async fn local_runner_is_reported_for_local_node() {
 }
 
 #[tokio::test]
+async fn local_backup_rejects_non_uploaded_image_refs() {
+    let (server, _db) = logged_in_server_with_db("backup-image-ref-owner").await;
+    server.post("/projects").json(&json!({"id": "app"})).await.assert_status(StatusCode::CREATED);
+    server
+        .post("/project-backup/local/backup")
+        .json(&json!({
+            "project_id": "app",
+            "repository": "rest:http://127.0.0.1:8000/repo",
+            "password": "pw",
+            "image_refs": ["docker.io/library/redis:7"]
+        }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn backup_projects_reports_agent_runner_from_capability_flag() {
     let (mut server, db) = logged_in_server_with_db("runner-capable-owner").await;
     server.post("/projects").json(&json!({"id": "app"})).await.assert_status(StatusCode::CREATED);
