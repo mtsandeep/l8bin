@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -29,18 +29,78 @@ fn read_save_manifest_and_config(save_tar: &Path) -> anyhow::Result<(DockerSaveE
     Ok((entry, config_bytes, config))
 }
 
+fn normalize_member(name: &str) -> &str {
+    name.strip_prefix("./").unwrap_or(name)
+}
+
+struct TarMember {
+    offset: u64,
+    size: u64,
+}
+
+fn index_tar_members(path: &Path) -> anyhow::Result<HashMap<String, TarMember>> {
+    let mut archive = tar::Archive::new(std::fs::File::open(path)?);
+    let mut index = HashMap::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let raw = entry.path()?.to_string_lossy().into_owned();
+        index
+            .entry(normalize_member(&raw).to_string())
+            .or_insert(TarMember { offset: entry.raw_file_position(), size: entry.size() });
+    }
+    Ok(index)
+}
+
+fn read_indexed_member(path: &Path, member: &TarMember) -> anyhow::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(member.offset))?;
+    let size = usize::try_from(member.size).map_err(|_| anyhow::anyhow!("tar member too large"))?;
+    let mut bytes = vec![0u8; size];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Split a `docker save` archive (OCI-layout or legacy format) into the blob store.
 /// Blobs already present are kept — shared layers are stored once.
 pub fn capture_image_sync(save_tar: &Path, image_ref: &str, images_root: &Path) -> anyhow::Result<CapturedImage> {
     ensure_layout(images_root)?;
     let blobs = images_root.join(OCI_BLOBS_DIR);
-    let (entry, config_bytes, config) = read_save_manifest_and_config(save_tar)?;
+    let index = index_tar_members(save_tar)?;
+    let manifest_member = index
+        .get(OCI_MANIFEST_FILE)
+        .ok_or_else(|| anyhow::anyhow!("docker save archive has no {OCI_MANIFEST_FILE}"))?;
+    let manifest_bytes = read_indexed_member(save_tar, manifest_member)?;
+    let entries: Vec<DockerSaveEntry> = serde_json::from_slice(&manifest_bytes)?;
+    let entry = entries.into_iter().next().ok_or_else(|| anyhow::anyhow!("empty {OCI_MANIFEST_FILE}"))?;
+    let config_name = normalize_member(&entry.config);
+    let config_member = index
+        .get(config_name)
+        .ok_or_else(|| anyhow::anyhow!("docker save archive is missing config member '{}'", entry.config))?;
+    let config_bytes = read_indexed_member(save_tar, config_member)?;
+    let config: ImageConfig = serde_json::from_slice(&config_bytes)?;
+    if config.rootfs.diff_ids.len() != entry.layers.len() {
+        anyhow::bail!(
+            "config lists {} diffIDs but the archive has {} layers",
+            config.rootfs.diff_ids.len(),
+            entry.layers.len()
+        );
+    }
     let config_hex = hex_sha256(&config_bytes);
     write_blob(&blobs, &config_hex, &config_bytes)?;
 
     let mut layers = Vec::with_capacity(entry.layers.len());
+    let mut save_file = std::fs::File::open(save_tar)?;
     for (i, member) in entry.layers.iter().enumerate() {
-        let (blob_hex, size, gzip) = copy_tar_member_to_blob(save_tar, member, &blobs)?;
+        let member_name = normalize_member(member);
+        let indexed = index
+            .get(member_name)
+            .ok_or_else(|| anyhow::anyhow!("docker save archive is missing member '{member}'"))?;
+        save_file.seek(SeekFrom::Start(indexed.offset))?;
+        let reader = (&mut save_file).take(indexed.size);
+        let (blob_hex, size, gzip) = copy_reader_to_blob(reader, &blobs)?;
         let diff_id = &config.rootfs.diff_ids[i];
         let diff_hex = diff_id.strip_prefix("sha256:").unwrap_or(diff_id);
         if !gzip && blob_hex != diff_hex {
@@ -261,45 +321,34 @@ pub(super) fn read_tar_member(tar_path: &Path, wanted: &str) -> anyhow::Result<O
     Ok(None)
 }
 
-fn copy_tar_member_to_blob(tar_path: &Path, member: &str, blobs: &Path) -> anyhow::Result<(String, u64, bool)> {
-    let want = member.strip_prefix("./").unwrap_or(member);
-    let mut archive = tar::Archive::new(std::fs::File::open(tar_path)?);
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        let raw = path.to_string_lossy();
-        if raw.strip_prefix("./").unwrap_or(&raw) != want {
-            continue;
+fn copy_reader_to_blob(mut reader: impl Read, blobs: &Path) -> anyhow::Result<(String, u64, bool)> {
+    let tmp = blobs.join(format!(".tmp-{}", unique_suffix()));
+    let mut out = std::fs::File::create(&tmp)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut gzip = false;
+    let mut first = true;
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        let tmp = blobs.join(format!(".tmp-{}", unique_suffix()));
-        let mut out = std::fs::File::create(&tmp)?;
-        let mut hasher = Sha256::new();
-        let mut size = 0u64;
-        let mut gzip = false;
-        let mut first = true;
-        let mut buf = vec![0u8; 128 * 1024];
-        loop {
-            let n = entry.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            if first {
-                gzip = n >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
-                first = false;
-            }
-            hasher.update(&buf[..n]);
-            out.write_all(&buf[..n])?;
-            size += n as u64;
+        if first {
+            gzip = n >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
+            first = false;
         }
-        drop(out);
-        let hex = hex::encode(hasher.finalize());
-        let fin = blobs.join(&hex);
-        if fin.exists() {
-            let _ = std::fs::remove_file(&tmp);
-        } else {
-            std::fs::rename(&tmp, &fin)?;
-        }
-        return Ok((hex, size, gzip));
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        size += n as u64;
     }
-    anyhow::bail!("docker save archive is missing member '{member}'")
+    drop(out);
+    let hex = hex::encode(hasher.finalize());
+    let fin = blobs.join(&hex);
+    if fin.exists() {
+        let _ = std::fs::remove_file(&tmp);
+    } else {
+        std::fs::rename(&tmp, &fin)?;
+    }
+    Ok((hex, size, gzip))
 }

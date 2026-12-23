@@ -33,6 +33,29 @@ pub struct RusticBackupResult {
     pub data_added_packed: Option<u64>,
 }
 
+/// Remove local backup stage dirs left by a killed process.
+pub fn cleanup_stale_backup_stages() {
+    let dir = crate::types::projects_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(".l8b-backup-stage-") {
+            continue;
+        }
+        let path = entry.path();
+        let result = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => tracing::info!(stage = %path.display(), "removed stale backup stage"),
+            Err(error) => {
+                tracing::warn!(stage = %path.display(), error = %error, "failed to remove stale backup stage")
+            }
+        }
+    }
+}
+
 impl DockerManager {
     /// Image that carries the rustic binary (the running platform container).
     pub async fn backup_helper_image(&self) -> anyhow::Result<String> {

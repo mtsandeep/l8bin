@@ -280,8 +280,9 @@ async fn main() -> anyhow::Result<()> {
     let mut docker =
         DockerManager::new(config.docker_network.clone(), default_mem_mb * 1024 * 1024, default_cpu_limit)?;
     docker.detect_host_projects_dir().await;
-    // Clear helpers left by a predecessor killed mid-transfer.
+    // Clear helpers/stages left by a predecessor killed mid-transfer/backup.
     docker.reap_leaked_transfer_helpers().await;
+    litebin_common::docker::cleanup_stale_backup_stages();
     // Same-host reachability: alias host.docker.internal + every platform host
     // to the host gateway inside created project containers (NAT hairpin fix).
     docker.set_host_aliases(platform::host_alias_list(&platform.snapshot()));
@@ -435,6 +436,22 @@ async fn main() -> anyhow::Result<()> {
     for dir in [copy_engine::exports_dir(), copy_engine::imports_dir(), copy_engine::spool_dir(&state)] {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             tracing::warn!(dir = %dir.display(), error = %e, "failed to create transfer dir");
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(copy_engine::spool_dir(&state)) {
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("backup-images-") {
+                continue;
+            }
+            let path = entry.path();
+            let result = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if let Err(e) = result {
+                tracing::warn!(path = %path.display(), error = %e, "failed to remove stale backup image spool");
+            }
         }
     }
 

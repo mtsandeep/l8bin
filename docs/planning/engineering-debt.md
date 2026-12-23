@@ -14,6 +14,7 @@ Internal code-quality work — no user-facing behavior.
 | SQL status-literal safety | Not started (59 statements) |
 | Small code-quality items | Partial |
 | Agent + CLI test coverage | Partial (agent still thin: 9 tests) |
+| Project backup follow-ups | Open — revisit backup cleanup/efficiency |
 
 ---
 
@@ -275,3 +276,17 @@ Live-only testing: the agent's decision logic is only exercised through `#[ignor
 ### Priority
 
 Medium-high — the agent is the least-tested crate despite owning container lifecycle.
+
+---
+
+## Project backup follow-ups
+
+**Status: Open — revisit backup cleanup/efficiency**
+
+Remaining items after the backup hardening pass:
+
+- Master image path: double compression (gzip → manager extract → Rustic compress) and no free-space preflight on the image spool.
+- Uploaded images are re-exported/captured every backup even when unchanged; consider caching by digest.
+- Manager hard-kill leftovers (`data/tmp` `.part`, `data/restore/*` work dirs) need an age-based startup sweep.
+- Local backups copy project + volumes into a stage every run; reflink/direct-mode is a larger tradeoff.
+- Revisit docs/scope for `backup-infra/docker/litebin-backup` (external manager) alongside this repo.

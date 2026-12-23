@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Large project-image backups could exhaust master memory** — `/project-backup/projects/{id}/images` now streams the image archive instead of loading it into RAM, spool cleanup runs off the async runtime, partial spool directories are removed on errors, and stale `backup-images-*` directories are swept at boot.
+- **Image capture rescanned Docker-save tars per layer** — `capture_image_sync` now indexes tar members once and seeks directly to manifest, config, and layers, cutting CPU/IO for multi-layer images.
+- **Crash-left local backup stages** — master and agent startup now remove stale `.l8b-backup-stage-*` directories left by a killed backup.
+
 ## [0.5.3] - 2026-12-22
 
 ### Added

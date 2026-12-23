@@ -1,4 +1,7 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use axum::{
     Extension, Json,
@@ -9,7 +12,7 @@ use axum::{
 use axum_login::AuthSession;
 use bytes::Bytes;
 use flate2::{Compression, write::GzEncoder};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -296,6 +299,39 @@ pub async fn backup_project_manifest(
     Ok(Json(manifest))
 }
 
+struct CleanupStream {
+    inner: Option<tokio_util::io::ReaderStream<tokio::fs::File>>,
+    dir: PathBuf,
+}
+
+impl Stream for CleanupStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll_next(cx),
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+impl Drop for CleanupStream {
+    fn drop(&mut self) {
+        self.inner.take();
+        let dir = std::mem::take(&mut self.dir);
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        } else {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// Capture uploaded (`sha256:`) images as a tar with `images.meta.json` plus
 /// the `images/` OCI layout tree; registry refs are skipped.
 pub async fn backup_project_images(
@@ -326,9 +362,11 @@ pub async fn backup_project_images(
     };
     let tmp_root = copy_engine::spool_dir(&state).join(format!("backup-images-{:x}", rand::random::<u64>()));
     let images_root = tmp_root.join("images");
-    tokio::fs::create_dir_all(&images_root)
-        .await
-        .map_err(|e| ApiError::internal(format!("creating image spool failed: {e}")))?;
+    if let Err(error) = tokio::fs::create_dir_all(&images_root).await {
+        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+        return Err(ApiError::internal(format!("creating image spool failed: {error}")));
+    }
+    let tar_path = tmp_root.join("images.tar.gz");
     let result = async {
         let mut captured = Vec::new();
         for image_ref in &refs {
@@ -361,7 +399,6 @@ pub async fn backup_project_images(
         }
         let meta = serde_json::to_vec(&serde_json::json!({ "images": captured }))
             .map_err(|e| ApiError::internal(format!("encoding image metadata failed: {e}")))?;
-        let tar_path = tmp_root.join("images.tar.gz");
         let tar_path_c = tar_path.clone();
         let images_root_c = images_root.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -381,12 +418,31 @@ pub async fn backup_project_images(
         .await
         .map_err(|e| ApiError::internal(format!("image tar task failed: {e}")))?
         .map_err(|e| ApiError::internal(format!("packing image tar failed: {e}")))?;
-        tokio::fs::read(&tar_path).await.map_err(|e| ApiError::internal(format!("reading image tar failed: {e}")))
+        let meta = tokio::fs::metadata(&tar_path)
+            .await
+            .map_err(|e| ApiError::internal(format!("reading image tar failed: {e}")))?;
+        Ok(meta.len())
     }
     .await;
-    let _ = tokio::fs::remove_dir_all(&tmp_root).await;
-    let bytes = result?;
-    Ok(([(header::CONTENT_TYPE, "application/gzip".to_string())], Bytes::from(bytes)).into_response())
+    let size = match result {
+        Ok(size) => size,
+        Err(error) => {
+            let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+            return Err(error);
+        }
+    };
+    let file = match tokio::fs::File::open(&tar_path).await {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+            return Err(ApiError::internal(format!("opening image tar failed: {error}")));
+        }
+    };
+    let stream =
+        CleanupStream { inner: Some(tokio_util::io::ReaderStream::with_capacity(file, 1024 * 1024)), dir: tmp_root };
+    let body = axum::body::Body::from_stream(stream);
+    let headers = [(header::CONTENT_TYPE, "application/gzip".to_string()), (header::CONTENT_LENGTH, size.to_string())];
+    Ok((StatusCode::OK, headers, body).into_response())
 }
 
 fn default_true() -> bool {
