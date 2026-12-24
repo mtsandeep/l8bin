@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **CLI no longer uses another server's destination node** — `l8b ship` and `l8b deploy` resolved the default node from the active destination even when it belonged to a different server, so new deploys could fail with `cannot determine the target node architecture`; node lookup is now scoped to the selected server.
+- **Restore consistency fixes** — configuration-only restores now replace `compose.yaml`/`metadata.json` without touching project data, local restores apply manifest configuration before image ref repoints, agent restores refresh the master's `compose.yaml` copy and `.env` after config restore, and staged imports/restores log completion markers so progress modals and restore status polling settle correctly.
 
 ### Changed
 

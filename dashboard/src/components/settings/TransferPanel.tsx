@@ -495,7 +495,7 @@ export default function TransferPanel() {
       <SettingsCard
         icon={ArrowRight}
         title="Import from bundle"
-        description="Create a new project, or restore selected data into an existing local project."
+        description="Create a new project, or restore selected data into an existing project on its current node."
       >
         <div className="space-y-3">
           <div className="flex items-center gap-2">

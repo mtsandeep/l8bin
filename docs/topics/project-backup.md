@@ -122,7 +122,7 @@ Example request body for `POST /project-backup/projects/{id}/restore`:
 1. `POST /project-backup/projects/{id}/restore/prepare` with the manifest and component flags validates the request, stops the project, and returns the target node.
 2. `POST /project-backup/projects/{id}/restore/agent-token` mints an import token with `allow_replace`; if the agent does not support in-place restore the project returns to `stopped` and the route returns `501`.
 3. Stream the bundle to the agent's `POST /__l8b_backup/imports` with `replace_existing=true` and the component flags; poll `GET /__l8b_backup/imports/{job_id}` and delete the completed job.
-4. `POST /project-backup/projects/{id}/restore/finalize` applies configuration (when requested), image repoints, refreshes compose/env metadata on the master, and optionally starts the project.
+4. `POST /project-backup/projects/{id}/restore/finalize` applies configuration (when requested), image repoints, refreshes `compose.yaml` and `.env` on the master when configuration was restored, and optionally starts the project.
 5. `POST /project-backup/projects/{id}/restore/fail` records failure and marks the project `error`.
 
 **Rollback:** the current project directory is renamed to a temporary `.l8b-restore-old-*` directory and restored on failure. Docker volumes cannot be renamed, so each existing target volume is copied to a temporary backup volume first; the restored data replaces the original volume name and the backup is copied back if replacement fails. Backups are deleted after success. A failed volume rollback leaves the backup volume in place and names it in the error.

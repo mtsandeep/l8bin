@@ -67,6 +67,75 @@ impl ProjectDirSwap {
     }
 }
 
+struct ConfigFilesSwap {
+    backups: Vec<(PathBuf, Option<PathBuf>)>,
+    installed: bool,
+}
+
+impl ConfigFilesSwap {
+    fn rollback(mut self) -> anyhow::Result<()> {
+        if self.installed {
+            for (path, backup) in self.backups.iter().rev() {
+                remove_entry_if_exists(path)?;
+                if let Some(backup) = backup {
+                    std::fs::rename(backup, path)
+                        .with_context(|| format!("restoring project config backup {}", backup.display()))?;
+                }
+            }
+        }
+        self.installed = false;
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        for (_, backup) in &self.backups {
+            if let Some(backup) = backup {
+                let _ = std::fs::remove_file(backup);
+            }
+        }
+        self.installed = false;
+    }
+}
+
+fn replace_project_config_files(
+    projects_dir: &Path,
+    project_id: &str,
+    new_tree: &Path,
+) -> anyhow::Result<ConfigFilesSwap> {
+    let project_dir = projects_dir.join(project_id);
+    std::fs::create_dir_all(&project_dir)?;
+    let mut backups: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for name in ["compose.yaml", "metadata.json"] {
+        let source = new_tree.join(name);
+        if !source.is_file() {
+            continue;
+        }
+        let target = project_dir.join(name);
+        let backup = if std::fs::symlink_metadata(&target).is_ok() {
+            let backup = projects_dir.join(format!(".l8b-restore-config-{:x}-{name}", rand::random::<u64>()));
+            std::fs::rename(&target, &backup)?;
+            Some(backup)
+        } else {
+            None
+        };
+        if let Err(error) = copy_entry(&source, &target, false, true) {
+            let _ = remove_entry_if_exists(&target);
+            if let Some(backup) = &backup {
+                let _ = std::fs::rename(backup, &target);
+            }
+            for (prev_target, prev_backup) in backups.iter().rev() {
+                let _ = remove_entry_if_exists(prev_target);
+                if let Some(prev_backup) = prev_backup {
+                    let _ = std::fs::rename(prev_backup, prev_target);
+                }
+            }
+            return Err(error);
+        }
+        backups.push((target, backup));
+    }
+    Ok(ConfigFilesSwap { backups, installed: true })
+}
+
 struct VolumeBackup {
     target: String,
     backup: Option<String>,
@@ -125,7 +194,7 @@ pub async fn restore_existing_project(
     tokio::fs::create_dir_all(spool_dir).await?;
 
     let new_tree = extract_root.join(crate::export::staging::PROJECT_DIR);
-    if options.include_files && !new_tree.is_dir() {
+    if (options.include_files || options.include_config) && !new_tree.is_dir() {
         bail!("bundle is missing the project payload");
     }
 
@@ -165,6 +234,7 @@ pub async fn restore_existing_project(
     }
 
     let mut swap: Option<ProjectDirSwap> = None;
+    let mut config_swap: Option<ConfigFilesSwap> = None;
     if options.include_files {
         swap = Some(
             replace_project_directory(
@@ -176,6 +246,8 @@ pub async fn restore_existing_project(
             )
             .await?,
         );
+    } else if options.include_config {
+        config_swap = Some(replace_project_config_files(&projects_dir(), target_project_id, &new_tree)?);
     }
 
     let mut replaced_volumes: Vec<VolumeBackup> = Vec::new();
@@ -220,6 +292,11 @@ pub async fn restore_existing_project(
         {
             issues.push(format!("project files: {rollback_error}"));
         }
+        if let Some(config_swap) = config_swap.take()
+            && let Err(rollback_error) = config_swap.rollback()
+        {
+            issues.push(format!("project config files: {rollback_error}"));
+        }
         if issues.is_empty() {
             return Err(anyhow::anyhow!("{error}"));
         }
@@ -237,6 +314,9 @@ pub async fn restore_existing_project(
         && let Err(error) = swap.commit().await
     {
         tracing::warn!(error = %error, "failed to remove project dir restore backup");
+    }
+    if let Some(config_swap) = config_swap.take() {
+        config_swap.commit();
     }
     result
 }
@@ -493,6 +573,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(projects.join(project).join("compose.yaml")).unwrap(), "current compose");
         assert_eq!(std::fs::read_to_string(projects.join(project).join(".env")).unwrap(), "NEW=1");
         swap.commit().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_only_replaces_config_files_and_keeps_data() {
+        let root = tmp();
+        let projects = root.join("projects");
+        let project = "app";
+        write(&projects.join(project).join("compose.yaml"), "current compose");
+        write(&projects.join(project).join("metadata.json"), "current metadata");
+        write(&projects.join(project).join("data/file.txt"), "old data");
+        let new_tree = root.join("new-tree");
+        write(&new_tree.join("compose.yaml"), "backup compose");
+        write(&new_tree.join("metadata.json"), "backup metadata");
+        write(&new_tree.join("data/file.txt"), "new data");
+
+        let swap = replace_project_config_files(&projects, project, &new_tree).unwrap();
+        assert_eq!(std::fs::read_to_string(projects.join(project).join("compose.yaml")).unwrap(), "backup compose");
+        assert_eq!(std::fs::read_to_string(projects.join(project).join("metadata.json")).unwrap(), "backup metadata");
+        assert_eq!(std::fs::read_to_string(projects.join(project).join("data/file.txt")).unwrap(), "old data");
+
+        swap.rollback().unwrap();
+        assert_eq!(std::fs::read_to_string(projects.join(project).join("compose.yaml")).unwrap(), "current compose");
+        assert_eq!(std::fs::read_to_string(projects.join(project).join("metadata.json")).unwrap(), "current metadata");
         let _ = std::fs::remove_dir_all(&root);
     }
 

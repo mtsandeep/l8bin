@@ -606,6 +606,7 @@ pub async fn direct_import_finalize(
             &project_id,
             &format!("import staged — grant {} in Settings → Capabilities, then start the project", names.join(", ")),
         );
+        logs(&state, &project_id, "import complete");
         return Ok(Json(DirectImportFinalizeResponse { project_id, status: "unconfigured".to_string() }));
     }
     status::transition(&state.db, &project_id, ProjectStatus::Stopped, &ProjectUpdateFields::default(), None).await?;
@@ -984,6 +985,7 @@ async fn finalize_restored_project(state: &AppState, project_id: &str, start_aft
             project_id,
             &format!("restore staged — grant {} in Settings → Capabilities, then start the project", names.join(", ")),
         );
+        logs(state, project_id, "restore complete");
         return Ok("unconfigured".to_string());
     }
     status::transition(&state.db, project_id, ProjectStatus::Stopped, &ProjectUpdateFields::default(), None).await?;
@@ -1198,9 +1200,6 @@ async fn run_existing_restore_local(
             options,
         )
         .await?;
-        apply_image_repoints(state, project_id, &repoints)
-            .await
-            .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
         if include_config {
             let mut config_warnings = Vec::new();
             apply_manifest_config(state, project_id, &manifest, &mut config_warnings)
@@ -1210,6 +1209,9 @@ async fn run_existing_restore_local(
                 logs(state, project_id, &warning);
             }
         }
+        apply_image_repoints(state, project_id, &repoints)
+            .await
+            .map_err(|error| anyhow::anyhow!("{}", error.message()))?;
         anyhow::Ok(())
     }
     .await;
@@ -1545,7 +1547,11 @@ pub(crate) async fn finalize_existing_restore_agent(
         .fetch_one(&state.db)
         .await?;
     if project.deploy_type == Some(DeployType::Compose) {
-        crate::routes::manage::helpers::remote_compose_yaml(state, &node_id, project_id).await?;
+        if payload.include_config {
+            crate::routes::manage::helpers::refresh_remote_compose_yaml(state, &node_id, project_id).await?;
+        } else {
+            crate::routes::manage::helpers::remote_compose_yaml(state, &node_id, project_id).await?;
+        }
     }
     sync_remote_env_to_master(state, &node_id, project_id).await?;
     let status_label = finalize_restored_project(state, project_id, payload.start_after).await?;

@@ -692,6 +692,7 @@ async fn run_import(state: &AppState, job: &ImportJob) -> anyhow::Result<()> {
             &job.new_id,
             &format!("import staged — grant {} in Settings → Capabilities, then start the project", names.join(", ")),
         );
+        logs(state, &job.new_id, "import complete");
         return Ok(());
     }
 
