@@ -170,5 +170,14 @@ async fn commit_layers(state: &AgentState, prep: &PreparedLayersCommit) -> Resul
 
     let res = state.docker.load_partial_image(&tar_path, &prep.config_digest).await;
     let _ = tokio::fs::remove_file(&tar_path).await;
-    res.map_err(|e| ApiError::internal(format!("image load failed: {e}")))
+    let resolved = res.map_err(|e| ApiError::internal(format!("image load failed: {e}")))?;
+    // Partial tars load untagged; move the service tag onto the new build so
+    // project-delete image cleanup and `docker images` reflect the live image.
+    if !prep.image_id.is_empty()
+        && !prep.image_id.starts_with("sha256:")
+        && let Err(e) = state.docker.tag_image(&resolved, &prep.image_id).await
+    {
+        tracing::warn!(image = %prep.image_id, error = %e, "layered commit: service tag not updated");
+    }
+    Ok(resolved)
 }

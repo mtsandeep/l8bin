@@ -6,7 +6,7 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     CreateImageOptions, ImportImageOptions, ListContainersOptions, ListImagesOptions, PruneImagesOptions,
-    RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, StatsOptions,
+    RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, StatsOptions, TagImageOptionsBuilder,
 };
 use futures_util::StreamExt;
 
@@ -23,6 +23,15 @@ pub type ProgressCallback = Box<dyn Fn(&str) + Send + Sync>;
 /// Docker Engine API pulls ALL tags when no tag is specified — default to :latest.
 fn default_tag(image: &str) -> String {
     if image.contains(':') && !image.starts_with("sha256:") { image.to_string() } else { format!("{image}:latest") }
+}
+
+/// Split `repo[:tag]` into (repo, tag); bare refs default to `latest`.
+/// A colon whose right side contains `/` is a registry host port, not a tag.
+fn split_repo_tag(image_ref: &str) -> (&str, &str) {
+    match image_ref.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => (repo, tag),
+        _ => (image_ref, "latest"),
+    }
 }
 
 pub(crate) fn is_app_project_network(name: &str) -> bool {
@@ -657,6 +666,15 @@ impl DockerManager {
         })
     }
 
+    /// Point `target` (`repo[:tag]`) at `image_ref` (ID or existing ref).
+    pub async fn tag_image(&self, image_ref: &str, target: &str) -> anyhow::Result<()> {
+        let (repo, tag) = split_repo_tag(target);
+        self.docker
+            .tag_image(image_ref, Some(TagImageOptionsBuilder::new().repo(repo).tag(tag).build()))
+            .await
+            .map_err(|e| anyhow::anyhow!("docker tag {image_ref} -> {target} failed: {e}"))
+    }
+
     /// Inspect an image and return its configured user (from Dockerfile USER directive).
     /// Returns None if the image has no USER or on any error (image not found, etc.).
     pub async fn inspect_image_user(&self, image_ref: &str) -> Option<String> {
@@ -878,5 +896,26 @@ impl DockerManager {
         let reclaimed = result.space_reclaimed.unwrap_or(0) as u64;
         tracing::info!(reclaimed_bytes = reclaimed, "pruned dangling images");
         Ok(reclaimed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_repo_tag;
+
+    #[test]
+    fn bare_ref_defaults_to_latest() {
+        assert_eq!(split_repo_tag("l8b/test1-frontend"), ("l8b/test1-frontend", "latest"));
+    }
+
+    #[test]
+    fn explicit_tag_is_kept() {
+        assert_eq!(split_repo_tag("l8b/app:v2"), ("l8b/app", "v2"));
+    }
+
+    #[test]
+    fn registry_port_colon_is_not_a_tag() {
+        assert_eq!(split_repo_tag("localhost:5000/app"), ("localhost:5000/app", "latest"));
+        assert_eq!(split_repo_tag("localhost:5000/app:v3"), ("localhost:5000/app", "v3"));
     }
 }
