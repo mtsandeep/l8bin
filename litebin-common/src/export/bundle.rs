@@ -200,6 +200,11 @@ fn collect_entries(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> anyhow::Re
 /// Read the header manifest without extracting the archive. The manifest is
 /// the first entry in LiteBin bundles, so readers stop before payload data.
 pub async fn read_manifest(path: &Path) -> anyhow::Result<ExportManifest> {
+    Ok(read_manifest_with_bytes(path).await?.0)
+}
+
+/// Returns the parsed manifest and the raw first-entry bytes for hash checks.
+pub async fn read_manifest_with_bytes(path: &Path) -> anyhow::Result<(ExportManifest, Vec<u8>)> {
     let p = path.to_path_buf();
     let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
         use std::io::Read;
@@ -224,7 +229,7 @@ pub async fn read_manifest(path: &Path) -> anyhow::Result<ExportManifest> {
     if manifest.format != manifest::MANIFEST_FORMAT {
         anyhow::bail!("unsupported archive format '{}'", manifest.format);
     }
-    Ok(manifest)
+    Ok((manifest, bytes))
 }
 
 /// Extract a flat archive into `dest` and verify its footer hashes.

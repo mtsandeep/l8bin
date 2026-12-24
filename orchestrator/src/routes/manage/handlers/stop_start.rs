@@ -53,6 +53,7 @@ pub async fn stop_project(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
+    crate::routes::project_backup::ensure_project_not_staged(&state, &project.id).await?;
 
     if let Some(node_id) = project.node_id.as_deref().filter(|n| *n != "local") {
         ensure_node_reachable(&state, node_id).await?;

@@ -56,6 +56,7 @@ pub async fn migrate_project(
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
+    crate::routes::project_backup::ensure_project_not_staged(&state, &project.id).await?;
 
     let source_node = project.node_id.clone().unwrap_or_else(|| "local".to_string());
     if payload.target_node_id == source_node {

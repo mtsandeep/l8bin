@@ -23,6 +23,7 @@ pub struct BackupToken {
     pub expires_at: i64,
     pub allow_import: bool,
     pub allow_replace: bool,
+    pub allow_stage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,7 +147,11 @@ pub async fn mint_backup_token(
     if projects.is_empty() {
         return Err(ApiError::bad_request("project_ids must contain at least one project"));
     }
-    let ttl = req.ttl_seconds.clamp(60, 3600) as i64;
+    let ttl = if req.allow_stage {
+        req.ttl_seconds.clamp(60, 24 * 60 * 60) as i64
+    } else {
+        req.ttl_seconds.clamp(60, 3600) as i64
+    };
     let token = hex::encode(rand::random::<[u8; 32]>());
     let expires_at = now + ttl;
     TOKENS.insert(
@@ -156,6 +161,7 @@ pub async fn mint_backup_token(
             expires_at,
             allow_import: req.allow_import || req.allow_replace,
             allow_replace: req.allow_replace,
+            allow_stage: req.allow_stage,
         },
     );
     Ok(Json(MintBackupTokenResponse {
@@ -163,6 +169,7 @@ pub async fn mint_backup_token(
         expires_at,
         allow_import: req.allow_import || req.allow_replace,
         allow_replace: req.allow_replace,
+        allow_stage: req.allow_stage,
     }))
 }
 
@@ -181,6 +188,15 @@ pub fn check_backup_token(token: &str, project_id: &str) -> Result<(), ApiError>
     let entry = token_for_project(token, project_id)?;
     if entry.allow_import {
         return Err(ApiError::forbidden("import token cannot access backup endpoints"));
+    }
+    Ok(())
+}
+
+/// Validate an upload-only token for staged-import storage.
+pub fn check_stage_token(token: &str, project_id: &str) -> Result<(), ApiError> {
+    let entry = token_for_project(token, project_id)?;
+    if !entry.allow_stage || entry.allow_import || entry.allow_replace {
+        return Err(ApiError::forbidden("token is not valid for staged uploads"));
     }
     Ok(())
 }
@@ -332,6 +348,7 @@ mod tests {
                 expires_at: now + 60,
                 allow_import: true,
                 allow_replace: false,
+                allow_stage: false,
             },
         );
         assert!(check_import_token(&token, "app").is_ok());
@@ -352,6 +369,7 @@ mod tests {
                 expires_at: now + 60,
                 allow_import: true,
                 allow_replace: false,
+                allow_stage: false,
             },
         );
         TOKENS.insert(
@@ -361,6 +379,7 @@ mod tests {
                 expires_at: now + 60,
                 allow_import: true,
                 allow_replace: true,
+                allow_stage: false,
             },
         );
         assert!(check_restore_token(&import_token, "app").is_err());

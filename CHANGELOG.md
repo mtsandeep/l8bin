@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Staged restore to agent projects** — restore bundles upload straight to the agent (master stays out of the byte path) while the project keeps running; the master verifies hashes and stops the project only for the apply. Older targets fall back to the master-relay flow.
+
 ### Fixed
 
 - **CLI no longer uses another server's destination node** — `l8b ship` and `l8b deploy` resolved the default node from the active destination even when it belonged to a different server, so new deploys could fail with `cannot determine the target node architecture`; node lookup is now scoped to the selected server.

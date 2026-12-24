@@ -1,5 +1,6 @@
 //! Direct agent import jobs: accept a flat-v4 bundle and restore it locally.
 
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use axum::{
@@ -19,10 +20,13 @@ use litebin_common::export::{bundle, stream, tree};
 use litebin_common::image_layout::write_image_bundle_tar;
 use litebin_common::types::rescope_volume;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::AgentState;
-use crate::routes::backup::{JOB_TOKEN_HEADER, check_import_token, check_restore_token, read_header, safe_project_id};
+use crate::routes::backup::{
+    JOB_TOKEN_HEADER, check_import_token, check_restore_token, check_stage_token, read_header, safe_project_id,
+};
 
 const JOB_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 
@@ -374,4 +378,351 @@ fn filter_project_env(project_dir: &std::path::Path, include_env: bool) -> anyho
 fn manifest_images_root(extract_root: &std::path::Path, manifest: &ExportManifest) -> Option<std::path::PathBuf> {
     let root = extract_root.join(litebin_common::export::staging::IMAGES_DIR);
     (manifest.images.iter().any(|image| image.included) && root.is_dir()).then_some(root)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StageImportQuery {
+    pub project_id: String,
+    pub old_project_id: String,
+    pub session_id: String,
+    #[serde(default = "default_true")]
+    pub include_files: bool,
+    #[serde(default = "default_true")]
+    pub include_env: bool,
+    #[serde(default = "default_true")]
+    pub include_volumes: bool,
+    #[serde(default = "default_true")]
+    pub include_images: bool,
+    #[serde(default)]
+    pub include_config: bool,
+    #[serde(default)]
+    pub allow_project_mismatch: bool,
+    pub bundle_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StageImportStartResponse {
+    pub stage_job_id: String,
+    pub stage_status_token: String,
+    pub manifest_sha256: String,
+    pub bundle_sha256: String,
+    pub size_bytes: u64,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StageImportStatus {
+    pub stage_job_id: String,
+    pub session_id: String,
+    pub project_id: String,
+    pub old_project_id: String,
+    pub state: String,
+    pub manifest_sha256: String,
+    pub bundle_sha256: String,
+    pub size_bytes: u64,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolled_back: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_repoints: Vec<ImageRefRepoint>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct StageJobEntry {
+    job: StageImportStatus,
+    status_token: String,
+    work_dir: PathBuf,
+    archive_path: PathBuf,
+    options: RestoreOptions,
+    allow_project_mismatch: bool,
+}
+
+static STAGE_JOBS: LazyLock<DashMap<String, StageJobEntry>> = LazyLock::new(DashMap::new);
+
+fn prune_stage_jobs(now: i64) {
+    STAGE_JOBS.retain(|_, entry| {
+        if matches!(entry.job.state.as_str(), "applying" | "running") {
+            return true;
+        }
+        entry.job.updated_at + JOB_RETENTION_SECONDS > now
+    });
+}
+
+async fn free_space_bytes(path: &std::path::Path) -> anyhow::Result<u64> {
+    let path = path.to_path_buf();
+    let output = tokio::task::spawn_blocking(move || std::process::Command::new("df").arg("-Pk").arg(&path).output())
+        .await
+        .map_err(|e| anyhow::anyhow!("space preflight task failed: {e}"))??;
+    if !output.status.success() {
+        anyhow::bail!("space preflight failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let available = text
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split_whitespace().nth(3))
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| anyhow::anyhow!("space preflight produced no size"))?;
+    Ok(available.saturating_mul(1024))
+}
+
+/// POST /__l8b_backup/imports/stage — upload a replace bundle without applying it.
+pub async fn stage_import_job(
+    State(_state): State<AgentState>,
+    Query(q): Query<StageImportQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<StageImportStartResponse>, ApiError> {
+    let token = read_header(&headers, BACKUP_TOKEN_HEADER)?;
+    check_stage_token(token, q.project_id.trim())?;
+    for id in [&q.project_id, &q.old_project_id, &q.session_id] {
+        if !safe_project_id(id) {
+            return Err(ApiError::bad_request("invalid staged import identifier"));
+        }
+    }
+    if q.bundle_size == 0 {
+        return Err(ApiError::bad_request("bundle_size is required"));
+    }
+    let projects_root = litebin_common::types::projects_dir();
+    let available = free_space_bytes(&projects_root).await.map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let required = q.bundle_size.saturating_add(q.bundle_size / 10).max(256 * 1024 * 1024);
+    if available < required {
+        return Err(ApiError::bad_request(format!(
+            "insufficient agent staging space: need {}, free {}",
+            required, available
+        )));
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    prune_stage_jobs(now);
+    let stage_job_id = hex::encode(rand::random::<[u8; 16]>());
+    let status_token = hex::encode(rand::random::<[u8; 32]>());
+    let work_dir = projects_root.join(format!(".l8b-staging-{stage_job_id}"));
+    let archive_path = work_dir.join("bundle.l8b.tar.gz");
+    tokio::fs::create_dir_all(&work_dir)
+        .await
+        .map_err(|e| ApiError::internal(format!("creating staging dir failed: {e}")))?;
+
+    let uploaded = async {
+        let mut file = tokio::fs::File::create(&archive_path)
+            .await
+            .map_err(|e| anyhow::anyhow!("creating staged bundle failed: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut chunks = body.into_data_stream();
+        while let Some(chunk) = chunks.next().await {
+            let bytes = chunk.map_err(|e| anyhow::anyhow!("reading staged bundle failed: {e}"))?;
+            hasher.update(&bytes);
+            size = size.saturating_add(bytes.len() as u64);
+            file.write_all(&bytes).await.map_err(|e| anyhow::anyhow!("writing staged bundle failed: {e}"))?;
+        }
+        file.flush().await.map_err(|e| anyhow::anyhow!("flushing staged bundle failed: {e}"))?;
+        anyhow::Ok((hasher.finalize().to_vec(), size))
+    }
+    .await;
+    let (bundle_hash, size_bytes) = match uploaded {
+        Ok(value) if value.1 == q.bundle_size => value,
+        Ok((_hash, size)) => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(ApiError::bad_request(format!(
+                "staged bundle size mismatch (got {size}, expected {})",
+                q.bundle_size
+            )));
+        }
+        Err(error) => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(ApiError::internal(format!("staged upload failed: {error}")));
+        }
+    };
+    let bundle_sha256 = hex::encode(bundle_hash);
+    let (manifest, manifest_bytes) = match bundle::read_manifest_with_bytes(&archive_path).await {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            return Err(ApiError::bad_request(format!("invalid staged bundle: {error}")));
+        }
+    };
+    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_bytes));
+    let options = RestoreOptions {
+        include_files: q.include_files,
+        include_env: q.include_env,
+        include_volumes: q.include_volumes,
+        include_images: q.include_images,
+        include_config: q.include_config,
+    };
+    if options.validate().is_err() {
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        return Err(ApiError::bad_request("invalid staged restore options"));
+    }
+    if manifest.project.id != q.old_project_id && !q.allow_project_mismatch {
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        return Err(ApiError::bad_request("bundle project id does not match restore target"));
+    }
+
+    let job = StageImportStatus {
+        stage_job_id: stage_job_id.clone(),
+        session_id: q.session_id.clone(),
+        project_id: q.project_id.clone(),
+        old_project_id: q.old_project_id.clone(),
+        state: "staged".to_string(),
+        manifest_sha256,
+        bundle_sha256,
+        size_bytes,
+        error: None,
+        rolled_back: None,
+        image_repoints: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    STAGE_JOBS.insert(
+        stage_job_id.clone(),
+        StageJobEntry {
+            job,
+            status_token: status_token.clone(),
+            work_dir,
+            archive_path,
+            options,
+            allow_project_mismatch: q.allow_project_mismatch,
+        },
+    );
+    let metadata = STAGE_JOBS.get(&stage_job_id).map(|entry| entry.job.clone()).ok_or_else(|| {
+        let _ = STAGE_JOBS.remove(&stage_job_id);
+        ApiError::internal("staged job registration failed")
+    })?;
+    Ok(Json(StageImportStartResponse {
+        stage_job_id,
+        stage_status_token: status_token,
+        manifest_sha256: metadata.manifest_sha256,
+        bundle_sha256: metadata.bundle_sha256,
+        size_bytes: metadata.size_bytes,
+        state: metadata.state,
+    }))
+}
+
+/// GET /__l8b_backup/imports/stage/{stage_job_id} — poll staged/apply state.
+pub async fn stage_import_status(
+    Path(stage_job_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<StageImportStatus>, ApiError> {
+    let token = read_header(&headers, JOB_TOKEN_HEADER)?;
+    prune_stage_jobs(chrono::Utc::now().timestamp());
+    let entry = STAGE_JOBS.get(&stage_job_id).ok_or_else(|| ApiError::not_found("staged job not found"))?;
+    if entry.status_token != token {
+        return Err(ApiError::unauthorized("invalid staged job token"));
+    }
+    Ok(Json(entry.job.clone()))
+}
+
+/// POST /__l8b_backup/imports/stage/{stage_job_id}/apply — start the staged replace.
+pub async fn apply_staged_import(
+    State(state): State<AgentState>,
+    Path(stage_job_id): Path<String>,
+    Query(q): Query<StageImportQuery>,
+    headers: HeaderMap,
+) -> Result<Json<StageImportStartResponse>, ApiError> {
+    let _ = state;
+    let token = read_header(&headers, BACKUP_TOKEN_HEADER)?;
+    check_restore_token(token, q.project_id.trim())?;
+    let Some(mut entry) = STAGE_JOBS.get_mut(&stage_job_id) else {
+        return Err(ApiError::not_found("staged job not found"));
+    };
+    if entry.status_token != q.session_id {
+        return Err(ApiError::unauthorized("invalid staged job binding"));
+    }
+    if entry.job.state != "staged"
+        || entry.job.session_id != q.session_id
+        || entry.job.project_id != q.project_id
+        || entry.job.old_project_id != q.old_project_id
+    {
+        return Err(ApiError::conflict("staged job is not ready for this restore session"));
+    }
+    let options = RestoreOptions {
+        include_files: q.include_files,
+        include_env: q.include_env,
+        include_volumes: q.include_volumes,
+        include_images: q.include_images,
+        include_config: q.include_config,
+    };
+    if options != entry.options {
+        return Err(ApiError::bad_request("apply options differ from staged options"));
+    }
+    entry.job.state = "applying".to_string();
+    entry.job.error = None;
+    entry.job.rolled_back = None;
+    entry.job.image_repoints.clear();
+    entry.job.updated_at = chrono::Utc::now().timestamp();
+
+    let job = entry.job.clone();
+    let status_token = entry.status_token.clone();
+    let work_dir = entry.work_dir.clone();
+    let archive_path = entry.archive_path.clone();
+    let allow_project_mismatch = entry.allow_project_mismatch;
+    let project_id = q.project_id.clone();
+    let old_project_id = q.old_project_id.clone();
+    drop(entry);
+
+    if manifest_project_id(&archive_path).await.as_deref() != Some(old_project_id.as_str()) && !allow_project_mismatch {
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        STAGE_JOBS.remove(&stage_job_id);
+        return Err(ApiError::bad_request("bundle project id does not match restore target"));
+    }
+
+    let docker = state.docker.clone();
+    let job_id_task = stage_job_id.clone();
+    tokio::spawn(async move {
+        let outcome = run_replace_job(&docker, &work_dir, &archive_path, &project_id, options).await;
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        let finished = chrono::Utc::now().timestamp();
+        if let Some(mut entry) = STAGE_JOBS.get_mut(&job_id_task) {
+            entry.job.updated_at = finished;
+            match outcome {
+                Ok(repoints) => {
+                    entry.job.state = "completed".to_string();
+                    entry.job.image_repoints = repoints;
+                }
+                Err(error) => {
+                    let text = error.to_string();
+                    entry.job.state = "failed".to_string();
+                    entry.job.error = Some(text.clone());
+                    entry.job.rolled_back = Some(!text.contains("rollback issues"));
+                }
+            }
+        }
+    });
+
+    Ok(Json(StageImportStartResponse {
+        stage_job_id,
+        stage_status_token: status_token,
+        manifest_sha256: job.manifest_sha256,
+        bundle_sha256: job.bundle_sha256,
+        size_bytes: job.size_bytes,
+        state: "applying".to_string(),
+    }))
+}
+
+/// DELETE /__l8b_backup/imports/stage/{stage_job_id} — delete staged files.
+pub async fn delete_staged_import(
+    Path(stage_job_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let token = read_header(&headers, JOB_TOKEN_HEADER)?;
+    let entry = STAGE_JOBS
+        .get(&stage_job_id)
+        .map(|entry| entry.clone())
+        .ok_or_else(|| ApiError::not_found("staged job not found"))?;
+    if entry.status_token != token {
+        return Err(ApiError::unauthorized("invalid staged job token"));
+    }
+    if entry.job.state == "applying" {
+        return Err(ApiError::conflict("staged job is applying"));
+    }
+    let _ = tokio::fs::remove_dir_all(&entry.work_dir).await;
+    STAGE_JOBS.remove(&stage_job_id);
+    Ok(Json(serde_json::json!({ "deleted": stage_job_id })))
+}
+
+async fn manifest_project_id(path: &std::path::Path) -> Option<String> {
+    bundle::read_manifest(path).await.ok().map(|manifest| manifest.project.id)
 }

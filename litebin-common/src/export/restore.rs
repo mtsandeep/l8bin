@@ -13,7 +13,7 @@ use crate::image_layout::write_image_bundle_tar;
 use crate::types::{VolumeKind, classify_volume, projects_dir, rescope_volume};
 
 /// Selectable data components for restoring an existing project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RestoreOptions {
     pub include_files: bool,
     pub include_env: bool,

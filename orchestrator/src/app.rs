@@ -188,6 +188,19 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/project-backup/imports/{project_id}/fail", post(crate::routes::project_backup::direct_import_fail))
         .route("/project-backup/projects/{id}/restore", post(crate::routes::project_backup::restore_existing_local))
         .route(
+            "/project-backup/projects/{id}/restore-sessions",
+            post(crate::routes::project_backup::create_staged_restore),
+        )
+        .route(
+            "/project-backup/restore-sessions/{session_id}",
+            get(crate::routes::project_backup::get_staged_restore)
+                .delete(crate::routes::project_backup::delete_staged_restore),
+        )
+        .route(
+            "/project-backup/restore-sessions/{session_id}/upload-complete",
+            post(crate::routes::project_backup::complete_staged_upload),
+        )
+        .route(
             "/project-backup/projects/{id}/restore/status",
             get(crate::routes::project_backup::restore_existing_status),
         )

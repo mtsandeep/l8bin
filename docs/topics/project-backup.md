@@ -67,6 +67,8 @@ Agent-side backup endpoints are isolated from normal agent traffic:
 - `DELETE /__l8b_backup/exports/{job_id}` — removes the job and its staged files.
 - `POST /__l8b_backup/imports` — streams a flat-v4 bundle for an import-scoped project and starts a restore job; requires an import-scoped token. With `replace_existing=true`, requires a restore token and replaces the existing project's selected data.
 - `GET /__l8b_backup/imports/{job_id}` — polls the import job, including image-ref repoints; `DELETE …` drops the completed job; both require the job status token.
+- `POST /__l8b_backup/imports/stage` — streams a replace bundle into agent-local staging without touching the project; requires an upload-only stage token.
+- `GET /__l8b_backup/imports/stage/{job_id}` — staged state plus bundle/manifest hashes; `POST …/apply` (restore-scoped token) applies the staged bundle; `DELETE …` discards it. All require the job status token except apply, which uses the restore token.
 
 Agent jobs live in memory and expire. Import tokens are minted with `allow_import` and are rejected by backup/export endpoints (and vice versa). The external tool reaches the agent through the endpoint and CA returned by the master; the `/__l8b_backup/*` paths are served through the agent's Caddy.
 
@@ -125,6 +127,39 @@ Example request body for `POST /project-backup/projects/{id}/restore`:
 4. `POST /project-backup/projects/{id}/restore/finalize` applies configuration (when requested), image repoints, refreshes `compose.yaml` and `.env` on the master when configuration was restored, and optionally starts the project.
 5. `POST /project-backup/projects/{id}/restore/fail` records failure and marks the project `error`.
 
+### Staged restore (agent projects)
+
+For large bundles the caller can keep the master out of the transfer path: the bytes go straight from the caller to the agent while the project keeps running, and the master only coordinates and applies.
+
+1. `POST /project-backup/projects/{id}/restore-sessions` — send the parsed manifest, its raw-bytes `manifest_sha256`, the bundle `bundle_sha256`/`bundle_size`, include flags, and `start_after`:
+
+   ```json
+   {
+     "mode": "replace_existing",
+     "manifest": { "...": "manifest-v4 object" },
+     "manifest_sha256": "…",
+     "bundle_sha256": "…",
+     "bundle_size": 10737418240,
+     "include_files": true,
+     "include_env": true,
+     "include_volumes": true,
+     "include_images": true,
+     "include_config": false,
+     "start_after": true,
+     "allow_project_mismatch": false
+   }
+   ```
+
+   The master validates the manifest and options, rejects a project with an active session, stores the session, and returns `session_id`, `state`, `project_status`, `warnings`, and `upload` credentials (`token`, `endpoint`, `ca_cert_pem`, `expires_at`, `allow_stage`). The project is **not** stopped here.
+2. Upload the bundle to the agent's `POST /__l8b_backup/imports/stage` (query: `project_id`, `old_project_id`, `session_id`, include flags, `bundle_size`; header: the stage token). The agent streams the body into `.l8b-staging-*` outside the project directory, hashes the bundle and the archive's raw `manifest.json`, checks free space, and returns `job_id`/`status_token` plus the computed hashes. A disconnect deletes the partial staging files.
+3. `POST /project-backup/restore-sessions/{session_id}/upload-complete` with the agent `stage_job_id`/`stage_status_token`, `bundle_sha256`, and `size_bytes`. The master verifies the staged job's session/project binding, manifest hash, bundle hash, and size; on mismatch the session fails and the staged files are deleted with the project untouched. On success it stops the project, mints an `allow_replace` apply token, and asks the agent to apply.
+4. `GET /project-backup/restore-sessions/{session_id}` — states `staging → stopping → applying → finalizing → completed`, or `failed`/`cancelled`; the response includes `project_status`, `warnings`, `error`, and `expires_at`. The master deletes the staged files and finalizes image repoints when the apply completes.
+5. `DELETE /project-backup/restore-sessions/{session_id}` — cancels an unapplied session and removes the staged bundle. Rejected once stopping/apply has started.
+
+While a session is active (through `finalizing`) the project is locked: stop/start/restart, delete, recreate/redeploy, duplicate, migrate, export, import, other restores, and settings/env/compose changes are rejected; status, stats, logs, and public traffic still work. Sessions default to a 24-hour TTL (requests may shorten, never extend); expired sessions fail and their staged files are deleted.
+
+**Failure policy:** failures before the apply (session creation, upload, verification) never stop or modify the project. If the agent apply fails with a successful file/volume rollback, the previous project is restarted and the project is **not** marked `error` — the reason lands in the restore logs. If rollback itself fails, the project is marked `error`. If apply succeeded but master finalize fails, the project stays stopped for the operator to inspect. Masters/agents without staged support return `404`/`501` and callers fall back to the master-relay flow above.
+
 **Rollback:** the current project directory is renamed to a temporary `.l8b-restore-old-*` directory and restored on failure. Docker volumes cannot be renamed, so each existing target volume is copied to a temporary backup volume first; the restored data replaces the original volume name and the backup is copied back if replacement fails. Backups are deleted after success. A failed volume rollback leaves the backup volume in place and names it in the error.
 
 LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle only, so producing that bundle from a stored snapshot is left to the external tool. Exports can be encrypted with `age_recipient` before they leave the master; the tool decrypts them when needed.
@@ -148,6 +183,7 @@ LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle
 | mTLS token mint, `/__l8b_backup/jobs`, `/__l8b_backup/exports`, token and job stores | `agent/src/routes/backup.rs`, `agent/src/routes/export.rs` |
 | `/__l8b_backup/imports` and agent-local restore | `agent/src/routes/import.rs` |
 | Direct import prepare/token/finalize/fail master routes | `orchestrator/src/routes/project_backup.rs` |
+| Staged restore sessions (master) and staged endpoints (agent) | `orchestrator/src/routes/project_backup.rs`, `agent/src/routes/import.rs` |
 | Existing-project restore master routes | `orchestrator/src/routes/project_backup.rs` |
 | Shared export bundle primitives (`manifest`, `tree`, `bundle`, `restore`, staging) | `litebin-common/src/export/` |
 | In-place restore engine (directory swap, volume backup/rollback, images) | `litebin-common/src/export/restore.rs` |

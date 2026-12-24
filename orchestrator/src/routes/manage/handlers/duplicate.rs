@@ -63,6 +63,7 @@ pub async fn duplicate_project(
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
+    crate::routes::project_backup::ensure_project_not_staged(&state, &project.id).await?;
 
     if matches!(
         project.status,

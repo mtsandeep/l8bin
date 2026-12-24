@@ -127,6 +127,7 @@ pub async fn delete_project(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::not_found(format!("project '{}' not found", project_id)))?;
+    crate::routes::project_backup::ensure_project_not_staged(&state, &project.id).await?;
 
     // Demo parents: tear down the demo (instances FK-block this DELETE).
     // Demo instances pass through — deleting one directly just removes it.

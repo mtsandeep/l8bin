@@ -414,6 +414,9 @@ pub struct MintBackupTokenRequest {
     /// Allow restoring into an existing project through the import endpoints.
     #[serde(default)]
     pub allow_replace: bool,
+    /// Allow upload to staged-import storage only.
+    #[serde(default)]
+    pub allow_stage: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +429,9 @@ pub struct MintBackupTokenResponse {
     /// True when the agent confirmed the token may replace an existing project.
     #[serde(default)]
     pub allow_replace: bool,
+    /// True when the agent confirmed staged-upload-only access.
+    #[serde(default)]
+    pub allow_stage: bool,
 }
 
 /// One loaded-image reference change after restore.

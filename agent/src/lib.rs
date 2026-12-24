@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use dashmap::DashMap;
 use litebin_common::caddy::CaddyClient;
@@ -194,6 +194,13 @@ pub fn build_backup_router(state: AgentState) -> Router {
             "/__l8b_backup/imports",
             post(routes::import::start_import_job).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024 * 1024)),
         )
+        .route(
+            "/__l8b_backup/imports/stage",
+            post(routes::import::stage_import_job).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024 * 1024)),
+        )
+        .route("/__l8b_backup/imports/stage/{stage_job_id}", get(routes::import::stage_import_status))
+        .route("/__l8b_backup/imports/stage/{stage_job_id}/apply", post(routes::import::apply_staged_import))
+        .route("/__l8b_backup/imports/stage/{stage_job_id}", delete(routes::import::delete_staged_import))
         .route(
             "/__l8b_backup/imports/{job_id}",
             get(routes::import::import_job_status).delete(routes::import::delete_import_job),
