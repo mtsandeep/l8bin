@@ -74,15 +74,10 @@ pub(super) fn show_env_path(server: &str, project_id: &str, node_id: Option<&str
         None | Some("local") => "local",
         Some(id) => node_name.filter(|s| !s.is_empty()).unwrap_or(id),
     };
-    println!(
-        "  {} Runtime secrets on node {} {}:",
-        "🔒".dimmed(),
-        node_label.cyan(),
-        "(either below based on your installation)".dimmed()
-    );
-    println!("     {}", home_env.yellow());
+    println!("  {} Runtime secrets on node: {}", "🔒".dimmed(), node_label.cyan());
+    println!("     {} {}", home_env.yellow(), "OR".dimmed());
     println!("     {}", rel_env.yellow());
-    println!("     {}", "(default install path; if custom -InstallDir was used, prepend that path instead)".dimmed());
+    println!("     {}", "(based on your installation)".dimmed());
     if node_id.is_some() && node_id != Some("local") {
         println!("     {}", "Edit this file on the selected agent node before continuing.".dimmed());
     }

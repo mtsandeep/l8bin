@@ -149,8 +149,6 @@ pub(super) fn save_tar(image_tag: &str) -> Result<SavedImage> {
     std::io::copy(&mut std::io::BufReader::new(tar_file), &mut encoder)?;
     encoder.finish()?;
 
-    let compressed_size = std::fs::metadata(&gz_path)?.len();
-
     // Carve layer/config/manifest assets for the incremental upload path.
     // Unsupported save layouts just mean full-tar upload.
     let assets_dir = std::env::temp_dir().join(format!("l8b-{}-assets", safe_name));
@@ -167,7 +165,7 @@ pub(super) fn save_tar(image_tag: &str) -> Result<SavedImage> {
     // Remove uncompressed tar
     let _ = std::fs::remove_file(&tar_path);
 
-    Ok(SavedImage { path: gz_path.to_string_lossy().to_string(), image_id, image_size, compressed_size, assets })
+    Ok(SavedImage { path: gz_path.to_string_lossy().to_string(), image_id, image_size, assets })
 }
 
 pub(super) fn ensure_buildkit(quiet: bool, ci_mode: bool) -> Result<String> {

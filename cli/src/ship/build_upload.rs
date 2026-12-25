@@ -142,7 +142,7 @@ pub(super) async fn build_and_upload_services(
             platform,
         )
         .await?;
-        println!("    {} {} — {}", "  ✓".green(), names.join(", "), HumanBytes(saved_image.compressed_size));
+        println!("    {} {} — {}", "  ✓".green(), names.join(", "), HumanBytes(saved_image.image_size));
 
         let resolved_id = if let Some(ref pd) = push_reg {
             let (user, pass) = pd.credentials();

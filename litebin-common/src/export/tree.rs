@@ -23,11 +23,18 @@ fn normalized(path: &Path) -> String {
 /// Unpack a transfer tar into `dest`, stripping the leading `prefix` component.
 /// `.env.l8bin` is always dropped at the top level; `include_env = Some(false)` drops other `.env*` files too.
 pub fn unpack_tar_file(tar_path: &Path, dest: &Path, prefix: &str, include_env: Option<bool>) -> anyhow::Result<u64> {
+    #[cfg(unix)]
+    struct DirMode {
+        path: PathBuf,
+        owner: Option<(u32, u32)>,
+        mode: Option<u32>,
+    }
+
     let mut archive = tar::Archive::new(std::fs::File::open(tar_path)?);
     std::fs::create_dir_all(dest)?;
     let mut written: u64 = 0;
     #[cfg(unix)]
-    let mut dir_modes: Vec<(PathBuf, Option<(u32, u32)>, Option<u32>)> = Vec::new();
+    let mut dir_modes: Vec<DirMode> = Vec::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -58,7 +65,11 @@ pub fn unpack_tar_file(tar_path: &Path, dest: &Path, prefix: &str, include_env: 
         if entry_type.is_dir() {
             std::fs::create_dir_all(&target)?;
             #[cfg(unix)]
-            dir_modes.push((target, header_owner(entry.header()), header_mode(entry.header())));
+            dir_modes.push(DirMode {
+                path: target,
+                owner: header_owner(entry.header()),
+                mode: header_mode(entry.header()),
+            });
             continue;
         }
         if entry_type.is_symlink() {
@@ -94,7 +105,7 @@ pub fn unpack_tar_file(tar_path: &Path, dest: &Path, prefix: &str, include_env: 
     }
     // Directory modes last: a read-only dir must not block writing its children first.
     #[cfg(unix)]
-    for (dir, owner, mode) in dir_modes.into_iter().rev() {
+    for DirMode { path: dir, owner, mode } in dir_modes.into_iter().rev() {
         if let Some((uid, gid)) = owner {
             let _ = std::os::unix::fs::chown(&dir, Some(uid), Some(gid));
         }

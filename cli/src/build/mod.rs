@@ -29,7 +29,6 @@ pub struct SavedImage {
     /// Tag the image was saved under (the whole-tar path resolves the id from it).
     pub image_id: String,
     pub image_size: u64,
-    pub compressed_size: u64,
     /// Incremental-upload assets carved from the save tar; `None` = full-tar only.
     pub assets: Option<litebin_common::image_layout::UploadAssets>,
 }
