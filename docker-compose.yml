@@ -3,6 +3,9 @@ services:
     build:
       context: .
       dockerfile: orchestrator/Dockerfile
+      args:
+        CARGO_OPT_LEVEL: ${CARGO_OPT_LEVEL:-3}
+        CARGO_INCREMENTAL: ${CARGO_INCREMENTAL:-true}
     container_name: litebin-orchestrator
     restart: unless-stopped
     volumes:
@@ -64,6 +67,9 @@ services:
     build:
       context: .
       dockerfile: agent/Dockerfile
+      args:
+        CARGO_OPT_LEVEL: ${CARGO_OPT_LEVEL:-3}
+        CARGO_INCREMENTAL: ${CARGO_INCREMENTAL:-true}
     container_name: litebin-agent-local
     restart: unless-stopped
     ports:

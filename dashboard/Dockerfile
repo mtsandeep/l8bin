@@ -2,7 +2,8 @@
 FROM node:24-alpine AS builder
 WORKDIR /app
 COPY dashboard/package.json dashboard/pnpm-lock.yaml dashboard/pnpm-workspace.yaml ./
-RUN corepack enable && pnpm install --frozen-lockfile
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
+    corepack enable && pnpm install --frozen-lockfile
 COPY dashboard/ .
 RUN pnpm build
 

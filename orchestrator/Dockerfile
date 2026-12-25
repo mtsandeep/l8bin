@@ -20,7 +20,17 @@ RUN mkdir -p litebin-common/src orchestrator/src agent/src cli/src compose-bolla
     && echo "fn main() {}" > cli/src/main.rs \
     && echo "pub fn placeholder() {}" > compose-bollard/src/lib.rs
 
-RUN cargo build --release -p litebin-orchestrator 2>/dev/null || true
+ARG CARGO_OPT_LEVEL=3
+ARG CARGO_INCREMENTAL=true
+
+# Cache mounts keep cargo incremental across builds; the binary is copied out
+# because cache mounts are not part of the stage filesystem.
+RUN --mount=type=cache,target=/build/target,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --release -p litebin-orchestrator \
+        --config profile.release.opt-level=${CARGO_OPT_LEVEL} \
+        --config profile.release.incremental=${CARGO_INCREMENTAL} \
+        2>/dev/null || true
 
 # Copy real sources and build
 COPY litebin-common/src litebin-common/src
@@ -28,8 +38,13 @@ COPY orchestrator/src orchestrator/src
 COPY compose-bollard/src compose-bollard/src
 COPY docs/llms.txt docs/llms.txt
 
-RUN touch litebin-common/src/lib.rs orchestrator/src/main.rs compose-bollard/src/lib.rs \
-    && cargo build --release -p litebin-orchestrator
+RUN --mount=type=cache,target=/build/target,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    touch litebin-common/src/lib.rs orchestrator/src/main.rs compose-bollard/src/lib.rs \
+    && cargo build --release -p litebin-orchestrator \
+        --config profile.release.opt-level=${CARGO_OPT_LEVEL} \
+        --config profile.release.incremental=${CARGO_INCREMENTAL} \
+    && cp /build/target/release/litebin-orchestrator /build/litebin-orchestrator.bin
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS tools
 
@@ -72,7 +87,7 @@ RUN apt-get update \
 COPY --from=tools /usr/local/bin/rustic /usr/local/bin/age /usr/local/bin/age-keygen /usr/local/bin/
 
 WORKDIR /app
-COPY --from=builder /build/target/release/litebin-orchestrator /app/litebin-orchestrator
+COPY --from=builder /build/litebin-orchestrator.bin /app/litebin-orchestrator
 
 RUN mkdir -p /app/data
 

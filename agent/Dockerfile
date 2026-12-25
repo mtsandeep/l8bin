@@ -20,15 +20,30 @@ RUN mkdir -p litebin-common/src agent/src orchestrator/src cli/src compose-bolla
     && echo "fn main() {}" > cli/src/main.rs \
     && echo "pub fn placeholder() {}" > compose-bollard/src/lib.rs
 
-RUN cargo build --release --bin litebin-agent 2>/dev/null || true
+ARG CARGO_OPT_LEVEL=3
+ARG CARGO_INCREMENTAL=true
+
+# Cache mounts keep cargo incremental across builds; the binary is copied out
+# because cache mounts are not part of the stage filesystem.
+RUN --mount=type=cache,target=/build/target,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --release --bin litebin-agent \
+        --config profile.release.opt-level=${CARGO_OPT_LEVEL} \
+        --config profile.release.incremental=${CARGO_INCREMENTAL} \
+        2>/dev/null || true
 
 # Copy real sources and build
 COPY litebin-common/src litebin-common/src
 COPY agent/src agent/src
 COPY compose-bollard/src compose-bollard/src
 
-RUN touch litebin-common/src/lib.rs agent/src/main.rs compose-bollard/src/lib.rs \
-    && cargo build --release --bin litebin-agent
+RUN --mount=type=cache,target=/build/target,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    touch litebin-common/src/lib.rs agent/src/main.rs compose-bollard/src/lib.rs \
+    && cargo build --release --bin litebin-agent \
+        --config profile.release.opt-level=${CARGO_OPT_LEVEL} \
+        --config profile.release.incremental=${CARGO_INCREMENTAL} \
+    && cp /build/target/release/litebin-agent /build/litebin-agent.bin
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS tools
 
@@ -59,7 +74,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /build/target/release/litebin-agent /usr/local/bin/litebin-agent
+COPY --from=builder /build/litebin-agent.bin /usr/local/bin/litebin-agent
 COPY --from=tools /usr/local/bin/rustic /usr/local/bin/rustic
 
 # Keep RSS near live usage: fewer arenas + fast page return (override per host via env)
