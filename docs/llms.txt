@@ -91,7 +91,7 @@ Install only for terminal-first or CI use — agents should prefer the MCP path 
 
 Commands (project flags default to `l8b.toml`, created by `l8b init`):
 - `l8b init` — Write `l8b.toml` project defaults (project, node, server); prompts for the server when several logins are stored or none is; `--mcp` also emits the workspace `.mcp.json`; `--agents` adds (or refreshes) a managed `## Deploying (LiteBin)` section in `AGENTS.md` — user content is never removed
-- `l8b deploy [--env-file <path>] [--port N]` — Build and deploy the current directory (Dockerfile auto-detected, Railpack fallback). `--port` only matters on the first deploy of a web project; redeploys keep the existing port
+- `l8b deploy [--env-file <path>] [--port N]` — Build and deploy the current directory (auto-detects compose.yaml / docker-compose.yml, Dockerfile, or Railpack fallback). `--port` only matters on the first deploy of a web project; redeploys keep the existing port
 - `l8b ship` — Interactive guided deploy (humans only)
 - `l8b list` — All projects with live status and URLs
 - `l8b status [--wait] [--healthy]` — Project status; --wait polls (exit 0 once

@@ -10,6 +10,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **MCP server supports progress notifications and request cancellation** — `l8b mcp` now runs `tools/call` asynchronously without blocking stdin, streams `notifications/progress` from stderr (with a 10s heartbeat) when `_meta.progressToken` is provided, and terminates the child process on `notifications/cancelled`.
+- **MCP `deploy` schema documents Compose auto-detection** — the `deploy` tool description in `l8b mcp` and `docs/llms.txt` now mention `compose.yaml` / `docker-compose.yml` auto-detection alongside `Dockerfile` and the Railpack fallback.
 - **Incremental redeploys no longer strand the old `l8b/<project>-<service>` tag** — layered uploads loaded rebuilt images untagged, leaving the service tag pinned to the first build where project delete never found it; layered commits now retag the service tag onto the loaded image, matching full-upload behavior.
 - **CLI no longer uses another server's destination node** — `l8b ship` and `l8b deploy` resolved the default node from the active destination even when it belonged to a different server, so new deploys could fail with `cannot determine the target node architecture`; node lookup is now scoped to the selected server.
 - **Restore consistency fixes** — configuration-only restores now replace `compose.yaml`/`metadata.json` without touching project data, local restores apply manifest configuration before image ref repoints, agent restores refresh the master's `compose.yaml` copy and `.env` after config restore, and staged imports/restores log completion markers so progress modals and restore status polling settle correctly.

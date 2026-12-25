@@ -70,7 +70,7 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "deploy",
-            description: "Build and deploy a project directory to LiteBin (Dockerfile auto-detected, Railpack fallback). Local .env* files are included in the build automatically (no_env=true to skip). Polls until running and returns status + URL.",
+            description: "Build and deploy a project directory to LiteBin (auto-detects compose.yaml / docker-compose.yml, Dockerfile, or Railpack fallback). Local .env* files are included in the build automatically (no_env=true to skip). Polls until running and returns status + URL.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -353,15 +353,28 @@ fn tools() -> Vec<Tool> {
 }
 
 pub async fn run() -> Result<()> {
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
-    let mut line = String::new();
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::{mpsc, oneshot};
 
-    loop {
-        line.clear();
-        if std::io::BufRead::read_line(&mut reader, &mut line)? == 0 {
-            return Ok(()); // EOF — client closed
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(msg) = out_rx.recv().await {
+            if let Ok(line) = serde_json::to_string(&msg) {
+                if stdout.write_all(line.as_bytes()).await.is_err() || stdout.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                let _ = stdout.flush().await;
+            }
         }
+    });
+
+    let in_flight: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+
+    while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -373,21 +386,72 @@ pub async fn run() -> Result<()> {
         if msg.get("jsonrpc").is_none() {
             continue;
         }
-        let response = handle(msg).await;
-        if let Some(r) = response {
-            println!("{}", serde_json::to_string(&r)?);
+
+        let Some(id) = msg.get("id").cloned() else {
+            // Notifications get no response; handle cancellation for in-flight calls.
+            if msg["method"].as_str() == Some("notifications/cancelled")
+                && let Some(req_id) = msg.get("params").and_then(|p| p.get("requestId"))
+                && let Some(cancel_tx) =
+                    in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id_key(req_id))
+            {
+                let _ = cancel_tx.send(());
+            }
+            continue;
+        };
+
+        let method = msg["method"].as_str().unwrap_or_default().to_string();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        if method == "tools/call" {
+            let key = id_key(&id);
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone(), cancel_tx);
+
+            let out_tx = out_tx.clone();
+            let in_flight = Arc::clone(&in_flight);
+            tokio::spawn(async move {
+                let res = tools_call(&params, &out_tx, cancel_rx).await;
+                in_flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+                if let Some(result) = res {
+                    let _ = out_tx.send(jsonrpc_response(id, result));
+                }
+            });
+        } else {
+            let result = handle_sync(&method, &params);
+            let _ = out_tx.send(jsonrpc_response(id, result));
         }
+    }
+
+    drop(out_tx);
+    let _ = writer.await;
+    Ok(())
+}
+
+fn id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
+
+fn jsonrpc_response(id: Value, result: Result<Value, String>) -> Value {
+    match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": e}}),
     }
 }
 
-async fn handle(msg: Value) -> Option<Value> {
-    // notifications get no response
-    msg.get("id")?;
-    let id = msg["id"].clone();
-    let method = msg["method"].as_str().unwrap_or_default();
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+fn progress_notification(token: &Value, progress: u64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": token,
+            "progress": progress,
+            "message": message,
+        }
+    })
+}
 
-    let result = match method {
+fn handle_sync(method: &str, params: &Value) -> Result<Value, String> {
+    match method {
         "initialize" => Ok(json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
@@ -401,59 +465,153 @@ async fn handle(msg: Value) -> Option<Value> {
                 "inputSchema": t.schema,
             })).collect::<Vec<_>>()
         })),
-        "tools/call" => tools_call(&params).await,
         _ => Err(format!("method not found: {method}")),
-    };
-
-    Some(match result {
-        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": e}}),
-    })
+    }
 }
 
-async fn tools_call(params: &Value) -> Result<Value, String> {
-    let name = params["name"].as_str().unwrap_or_default();
+/// Returns `None` when the call was cancelled via `notifications/cancelled`.
+async fn tools_call(
+    params: &Value,
+    out_tx: &tokio::sync::mpsc::UnboundedSender<Value>,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Option<Result<Value, String>> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let name = params["name"].as_str().unwrap_or_default().to_string();
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    let progress_token = params.get("_meta").and_then(|m| m.get("progressToken")).filter(|v| !v.is_null()).cloned();
+
     let all = tools();
     let Some(tool) = all.iter().find(|t| t.name == name) else {
-        return Err(format!("unknown tool: {name}"));
+        return Some(Err(format!("unknown tool: {name}")));
     };
 
     let (argv, stdin_data) = (tool.invoke)(&args);
     if argv.first().map(String::as_str) == Some("__rejected") {
-        return Ok(json!({
+        return Some(Ok(json!({
             "content": [{"type": "text", "text": "Refused: confirm must be true to delete a project."}],
             "isError": true
-        }));
+        })));
     }
 
-    let exe = std::env::current_exe().map_err(|e| format!("failed to resolve l8b binary: {e}"))?;
-    let mut cmd = std::process::Command::new(exe);
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => return Some(Err(format!("failed to resolve l8b binary: {e}"))),
+    };
+
+    let mut cmd = tokio::process::Command::new(exe);
     cmd.args(&argv)
         .env("L8B_MCP", "1") // subprocess knows it serves an agent → agent-shaped recovery hints
         .stdin(if stdin_data.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     // inherit the auth environment as-is (L8B_SERVER/L8B_TOKEN or stored config)
 
-    let mut spawned = cmd.spawn().map_err(|e| format!("failed to spawn l8b: {e}"))?;
-    if let Some(data) = &stdin_data
+    let mut spawned = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Some(Err(format!("failed to spawn l8b: {e}"))),
+    };
+
+    if let Some(data) = stdin_data
         && let Some(mut si) = spawned.stdin.take()
     {
-        use std::io::Write;
-        si.write_all(data.as_bytes()).map_err(|e| format!("failed to feed stdin: {e}"))?;
+        if let Err(e) = si.write_all(data.as_bytes()).await {
+            return Some(Err(format!("failed to feed stdin: {e}")));
+        }
+        let _ = si.shutdown().await;
     }
-    let output = spawned.wait_with_output().map_err(|e| format!("tool failed: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let ok = output.status.success();
+    let mut child_stdout = spawned.stdout.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = child_stdout {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let progress_step = Arc::new(AtomicU64::new(0));
+    let mut child_stderr = spawned.stderr.take();
+    let stderr_tx = out_tx.clone();
+    let stderr_token = progress_token.clone();
+    let stderr_step = Arc::clone(&progress_step);
+    let stderr_task = tokio::spawn(async move {
+        let mut full = String::new();
+        let Some(ref mut err) = child_stderr else {
+            return full;
+        };
+        let mut chunk = [0u8; 4096];
+        let mut pending = String::new();
+        let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+        loop {
+            match err.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let s = String::from_utf8_lossy(&chunk[..n]);
+                    full.push_str(&s);
+                    pending.push_str(&s);
+                    while let Some(pos) = pending.find(['\n', '\r']) {
+                        let line = pending[..pos].trim().to_string();
+                        pending.drain(..=pos);
+                        if !line.is_empty()
+                            && let Some(ref tok) = stderr_token
+                            && last_emit.elapsed() >= Duration::from_millis(250)
+                        {
+                            let step = stderr_step.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = stderr_tx.send(progress_notification(tok, step, &line));
+                            last_emit = Instant::now();
+                        }
+                    }
+                }
+            }
+        }
+        full
+    });
+
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    heartbeat.tick().await; // skip immediate tick
+
+    let status = loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                let _ = spawned.kill().await;
+                let _ = spawned.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return None;
+            }
+            _ = heartbeat.tick(), if progress_token.is_some() => {
+                if let Some(ref tok) = progress_token {
+                    let step = progress_step.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = out_tx.send(progress_notification(tok, step, &format!("{name} in progress...")));
+                }
+            }
+            res = spawned.wait() => {
+                break res;
+            }
+        }
+    };
+
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => return Some(Err(format!("tool failed: {e}"))),
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default().trim().to_string();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let ok = status.success();
     let text = if ok { stdout } else { format!("{stdout}\n{stderr}").trim().to_string() };
 
-    Ok(json!({
+    Some(Ok(json!({
         "content": [{"type": "text", "text": text}],
         "isError": !ok
-    }))
+    })))
 }
 
 #[cfg(test)]
@@ -514,5 +672,33 @@ mod tests {
 
         // setup is advertised first — agents skim tools/list top-down
         assert_eq!(all.first().unwrap().name, "setup");
+    }
+
+    #[test]
+    fn progress_notification_matches_mcp_shape() {
+        let tok = json!("tok-42");
+        let n = progress_notification(&tok, 3, "building image");
+        assert_eq!(n["jsonrpc"], "2.0");
+        assert_eq!(n["method"], "notifications/progress");
+        assert_eq!(n["params"]["progressToken"], "tok-42");
+        assert_eq!(n["params"]["progress"], 3);
+        assert_eq!(n["params"]["message"], "building image");
+    }
+
+    #[test]
+    fn id_key_distinguishes_types_and_matches_roundtrip() {
+        assert_eq!(id_key(&json!(1)), id_key(&json!(1)));
+        assert_eq!(id_key(&json!("abc")), id_key(&json!("abc")));
+        assert_ne!(id_key(&json!(1)), id_key(&json!("1")));
+    }
+
+    #[test]
+    fn handle_sync_serves_initialize_ping_and_tools_list() {
+        let init = handle_sync("initialize", &json!({"protocolVersion": "2025-06-18"})).unwrap();
+        assert_eq!(init["serverInfo"]["name"], "litebin");
+        assert_eq!(handle_sync("ping", &json!({})).unwrap(), json!({}));
+        let list = handle_sync("tools/list", &json!({})).unwrap();
+        assert_eq!(list["tools"].as_array().unwrap().len(), tools().len());
+        assert!(handle_sync("nope", &json!({})).is_err());
     }
 }

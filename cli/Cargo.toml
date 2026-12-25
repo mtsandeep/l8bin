@@ -16,7 +16,7 @@ litebin-common = { path = "../litebin-common" }
 clap = { workspace = true, features = ["derive", "env"] }
 clap-markdown = { workspace = true }
 reqwest = { workspace = true, features = ["json", "stream", "rustls-tls", "multipart"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "fs", "io-std", "io-util", "sync", "time"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 webbrowser = { workspace = true }
