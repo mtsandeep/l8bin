@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Split `project_backup.rs` into submodules** — reorganized `orchestrator/src/routes/project_backup.rs` into `project_backup/` (`mod`, `types`, `discovery`, `agent_tokens`, `local_backup`, `direct_import`, `restore`, `staged_restore`) with no API or behavior changes.
 - **Backups skip unchanged images** — a persistent per-node OCI cache (`.l8b-image-cache/<project>` under the projects dir) lets rustic backups reuse previously captured uploaded images: no docker export, no re-hashing, near-zero image phase for unchanged projects. Integrity is verified from the OCI manifest before reuse; the cache can be deleted safely and is re-captured on demand. Backup job status and local-backup responses now report `capturedNew` / `cachedReused`.
 
 ### Fixed
