@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Restore failed with "volume is in use"** — stopped containers of the target project still held its volumes; restore now removes them before replacing volume data and the start step recreates them.
 - **Duplicate staged-restore apply monitors** — session polls no longer start extra monitor tasks; one monitor runs per session and a master restart resumes it once.
 - **MCP server supports progress notifications and request cancellation** — `l8b mcp` now runs `tools/call` asynchronously without blocking stdin, streams `notifications/progress` from stderr (with a 10s heartbeat) when `_meta.progressToken` is provided, and terminates the child process on `notifications/cancelled`.
 - **MCP `deploy` schema documents Compose auto-detection** — the `deploy` tool description in `l8b mcp` and `docs/llms.txt` now mention `compose.yaml` / `docker-compose.yml` auto-detection alongside `Dockerfile` and the Railpack fallback.

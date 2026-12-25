@@ -27,7 +27,7 @@ pub fn unpack_tar_file(tar_path: &Path, dest: &Path, prefix: &str, include_env: 
     std::fs::create_dir_all(dest)?;
     let mut written: u64 = 0;
     #[cfg(unix)]
-    let mut dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut dir_modes: Vec<(PathBuf, Option<(u32, u32)>, Option<u32>)> = Vec::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -58,9 +58,7 @@ pub fn unpack_tar_file(tar_path: &Path, dest: &Path, prefix: &str, include_env: 
         if entry_type.is_dir() {
             std::fs::create_dir_all(&target)?;
             #[cfg(unix)]
-            if let Ok(mode) = entry.header().mode() {
-                dir_modes.push((target, mode));
-            }
+            dir_modes.push((target, header_owner(entry.header()), header_mode(entry.header())));
             continue;
         }
         if entry_type.is_symlink() {
@@ -83,18 +81,41 @@ pub fn unpack_tar_file(tar_path: &Path, dest: &Path, prefix: &str, include_env: 
         let mut out = std::fs::File::create(&target)?;
         written += std::io::copy(&mut entry, &mut out)?;
         #[cfg(unix)]
-        if let Ok(mode) = entry.header().mode() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o7777));
+        {
+            // chown before chmod: chown clears setuid/sgid, so the header mode must win.
+            if let Some((uid, gid)) = header_owner(entry.header()) {
+                let _ = std::os::unix::fs::chown(&target, Some(uid), Some(gid));
+            }
+            if let Some(mode) = header_mode(entry.header()) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o7777));
+            }
         }
     }
     // Directory modes last: a read-only dir must not block writing its children first.
     #[cfg(unix)]
-    for (dir, mode) in dir_modes.into_iter().rev() {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode & 0o7777));
+    for (dir, owner, mode) in dir_modes.into_iter().rev() {
+        if let Some((uid, gid)) = owner {
+            let _ = std::os::unix::fs::chown(&dir, Some(uid), Some(gid));
+        }
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode & 0o7777));
+        }
     }
     Ok(written)
+}
+
+#[cfg(unix)]
+pub(crate) fn header_owner(header: &tar::Header) -> Option<(u32, u32)> {
+    let uid = u32::try_from(header.uid().ok()?).ok()?;
+    let gid = u32::try_from(header.gid().ok()?).ok()?;
+    Some((uid, gid))
+}
+
+#[cfg(unix)]
+fn header_mode(header: &tar::Header) -> Option<u32> {
+    header.mode().ok()
 }
 
 /// Pack a directory tree into a tar file with every entry under `prefix/`.

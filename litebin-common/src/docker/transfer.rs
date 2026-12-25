@@ -190,6 +190,20 @@ impl DockerManager {
         }
     }
 
+    /// Remove stopped containers that still mount `volume` — they block its removal with "in use".
+    /// Used before a restore replaces volume data; the project's start step recreates its containers.
+    pub async fn remove_containers_using_volume(&self, volume: &str) {
+        let filters = HashMap::from([("volume".to_string(), vec![volume.to_string()])]);
+        let options = ListContainersOptions { all: true, filters: Some(filters), ..Default::default() };
+        let Ok(containers) = self.docker.list_containers(Some(options)).await else { return };
+        for id in containers.into_iter().filter_map(|container| container.id) {
+            let opts = RemoveContainerOptions { force: true, v: false, ..Default::default() };
+            if self.docker.remove_container(&id, Some(opts)).await.is_ok() {
+                tracing::info!(volume, container = %id, "removed container holding the volume before restore");
+            }
+        }
+    }
+
     /// Whether a Docker named volume exists on this node.
     pub async fn volume_exists(&self, name: &str) -> bool {
         self.docker.inspect_volume(name).await.is_ok()

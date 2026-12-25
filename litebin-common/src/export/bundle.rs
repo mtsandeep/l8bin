@@ -265,6 +265,10 @@ fn extract_flat_blocking(path: &Path, dest: &Path) -> anyhow::Result<(ExportMani
         if !unpacked {
             anyhow::bail!("archive entry escapes extraction directory: {raw}");
         }
+        #[cfg(unix)]
+        if let Some((uid, gid)) = super::tree::header_owner(entry.header()) {
+            let _ = std::os::unix::fs::chown(dest.join(&normalized), Some(uid), Some(gid));
+        }
     }
     let manifest_bytes = manifest_bytes.ok_or_else(|| anyhow::anyhow!("archive has no {MANIFEST_ENTRY}"))?;
     let footer_bytes = footer_bytes.ok_or_else(|| anyhow::anyhow!("archive has no {}", manifest::FOOTER_ENTRY))?;

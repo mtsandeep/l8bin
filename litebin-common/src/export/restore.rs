@@ -337,6 +337,7 @@ async fn replace_one_volume(
             return Err(error).with_context(|| format!("backing up volume '{target}'"));
         }
         backup = Some(backup_name.to_string());
+        docker.remove_containers_using_volume(target).await;
         if let Err(error) = docker.remove_volume(target).await {
             let _ = docker.remove_volume(backup_name).await;
             return Err(error).with_context(|| format!("removing volume '{target}' before restore"));
