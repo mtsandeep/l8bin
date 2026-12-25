@@ -57,6 +57,50 @@ fn write_cached_image_meta(cache_root: &Path, captured: &RusticCapturedImage) ->
     Ok(())
 }
 
+/// Remove cached image metadata and orphaned OCI blobs not referenced by `keep`.
+fn prune_image_cache(cache_root: &Path, keep: &[RusticCapturedImage]) {
+    let keep_refs: HashSet<&str> = keep.iter().map(|img| img.image_ref.as_str()).collect();
+    let mut keep_blobs: HashSet<String> = HashSet::new();
+    let blobs_dir = cache_root.join("blobs").join("sha256");
+    for img in keep {
+        if let Some(manifest_hex) = img.manifest_digest.strip_prefix("sha256:") {
+            keep_blobs.insert(manifest_hex.to_string());
+            if let Ok(bytes) = std::fs::read(blobs_dir.join(manifest_hex))
+                && let Ok(manifest) = serde_json::from_slice::<ImageManifest>(&bytes)
+            {
+                if let Some(hex) = manifest.config.digest.strip_prefix("sha256:") {
+                    keep_blobs.insert(hex.to_string());
+                }
+                for layer in &manifest.layers {
+                    if let Some(hex) = layer.digest.strip_prefix("sha256:") {
+                        keep_blobs.insert(hex.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(cache_root.join("meta")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let Some(hex) = name_str.strip_suffix(".json") else { continue };
+            let image_ref = format!("sha256:{hex}");
+            if !keep_refs.contains(image_ref.as_str()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&blobs_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !keep_blobs.contains(name_str.as_ref()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RusticBackupSpec {
     pub project_id: String,
@@ -136,6 +180,9 @@ pub fn cleanup_stale_backup_stages() {
             && !name.starts_with(".l8b-backup-images-")
             && !name.starts_with(".l8b-export-")
             && !name.starts_with(".l8b-import-")
+            && !name.starts_with(".l8b-staging-")
+            && !name.starts_with(".l8b-restore-old-")
+            && !name.starts_with(".l8b-restore-config-")
         {
             continue;
         }
@@ -263,11 +310,14 @@ impl DockerManager {
                 slots[*index] = Some(public);
             }
             let captured_images: Vec<RusticCapturedImage> = slots.into_iter().flatten().collect();
+            prune_image_cache(&cache_path, &captured_images);
 
             let args = vec![
                 "backup".to_string(),
                 "--as-path".to_string(),
                 "/images".to_string(),
+                "--host".to_string(),
+                "litebin".to_string(),
                 "--tag".to_string(),
                 format!("litebin:images-for={}", spec.parent_snapshot_id),
                 "--json".to_string(),
@@ -647,6 +697,7 @@ impl DockerManager {
             "--json".to_string(),
             "--host".to_string(),
             "litebin".to_string(),
+            "--ignore-inode".to_string(),
         ];
         for tag in &spec.tags {
             args.push("--tag".to_string());

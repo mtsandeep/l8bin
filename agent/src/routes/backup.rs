@@ -78,6 +78,15 @@ struct BackupJobEntry {
 
 static TOKENS: LazyLock<DashMap<String, BackupToken>> = LazyLock::new(DashMap::new);
 static JOBS: LazyLock<DashMap<String, BackupJobEntry>> = LazyLock::new(DashMap::new);
+static ACTIVE_BACKUPS: LazyLock<DashMap<String, ()>> = LazyLock::new(DashMap::new);
+
+struct ActiveBackupGuard(String);
+
+impl Drop for ActiveBackupGuard {
+    fn drop(&mut self) {
+        ACTIVE_BACKUPS.remove(&self.0);
+    }
+}
 
 fn prune_expired(now: i64) {
     TOKENS.retain(|_, value| value.expires_at > now);
@@ -235,6 +244,11 @@ pub async fn start_backup_job(
     let now = chrono::Utc::now().timestamp();
     prune_expired(now);
 
+    if ACTIVE_BACKUPS.insert(req.project_id.clone(), ()).is_some() {
+        return Err(ApiError::conflict(format!("backup already running for project '{}'", req.project_id)));
+    }
+    let active_guard = ActiveBackupGuard(req.project_id.clone());
+
     let job_id = hex::encode(rand::random::<[u8; 16]>());
     let status_token = hex::encode(rand::random::<[u8; 32]>());
     JOBS.insert(
@@ -281,6 +295,7 @@ pub async fn start_backup_job(
     let docker = state.docker.clone();
     let job_id_task = job_id.clone();
     tokio::spawn(async move {
+        let _active_guard = active_guard;
         let outcome = async {
             let project = docker.rustic_backup_project(&spec).await?;
             let images = if image_refs.is_empty() {

@@ -466,7 +466,10 @@ fn remove_entry_if_exists(path: &Path) -> anyhow::Result<()> {
 fn set_permissions(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Err(error) = std::os::unix::fs::chown(path, Some(meta.uid()), Some(meta.gid())) {
+            tracing::warn!(path = %path.display(), error = %error, "failed to restore file ownership");
+        }
         let mode = meta.permissions().mode();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))?;
     }

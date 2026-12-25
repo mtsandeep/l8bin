@@ -828,6 +828,7 @@ pub(crate) async fn apply_manifest_config(
         Some("compose") => DeployType::Compose,
         _ => DeployType::Image,
     };
+    let mut tx = state.db.begin().await?;
     sqlx::query(
         "UPDATE projects SET name = ?, description = ?, is_background = ?, image = ?, internal_port = ?, cmd = ?, \
          memory_limit_mb = ?, cpu_limit = ?, auto_stop_enabled = ?, auto_stop_timeout_mins = ?, \
@@ -852,10 +853,10 @@ pub(crate) async fn apply_manifest_config(
     .bind(&custom_domain)
     .bind(now)
     .bind(project_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    sqlx::query("DELETE FROM project_services WHERE project_id = ?").bind(project_id).execute(&state.db).await?;
+    sqlx::query("DELETE FROM project_services WHERE project_id = ?").bind(project_id).execute(&mut *tx).await?;
     for svc in &m.services {
         sqlx::query(
             "INSERT INTO project_services (project_id, service_name, image, port, cmd, is_public, depends_on, \
@@ -871,21 +872,21 @@ pub(crate) async fn apply_manifest_config(
         .bind(svc.memory_limit_mb)
         .bind(svc.cpu_limit)
         .bind(svc.is_oneshot)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     }
 
-    sqlx::query("DELETE FROM project_capabilities WHERE project_id = ?").bind(project_id).execute(&state.db).await?;
+    sqlx::query("DELETE FROM project_capabilities WHERE project_id = ?").bind(project_id).execute(&mut *tx).await?;
     for cap in &m.capabilities {
         sqlx::query("INSERT OR IGNORE INTO project_capabilities (project_id, capability, granted_at) VALUES (?, ?, ?)")
             .bind(project_id)
             .bind(cap)
             .bind(now)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     }
 
-    sqlx::query("DELETE FROM project_volumes WHERE project_id = ?").bind(project_id).execute(&state.db).await?;
+    sqlx::query("DELETE FROM project_volumes WHERE project_id = ?").bind(project_id).execute(&mut *tx).await?;
     for vol in &m.volumes {
         sqlx::query(
             "INSERT INTO project_volumes (project_id, service_name, volume_name, container_path) VALUES (?, ?, ?, ?)",
@@ -894,11 +895,11 @@ pub(crate) async fn apply_manifest_config(
         .bind(&vol.service_name)
         .bind(litebin_common::types::rescope_volume(&vol.scoped_name, &m.project.id, project_id))
         .bind(&vol.container_path)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     }
 
-    sqlx::query("DELETE FROM project_routes WHERE project_id = ?").bind(project_id).execute(&state.db).await?;
+    sqlx::query("DELETE FROM project_routes WHERE project_id = ?").bind(project_id).execute(&mut *tx).await?;
     for route in &m.routes {
         if route.route_type == "alias"
             && let Some(sub) = route.subdomain.as_deref()
@@ -907,10 +908,10 @@ pub(crate) async fn apply_manifest_config(
                 "SELECT subdomain FROM project_routes WHERE route_type = 'alias' AND subdomain = ? LIMIT 1",
             )
             .bind(sub)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *tx)
             .await?;
             let project_taken: Option<String> =
-                sqlx::query_scalar("SELECT id FROM projects WHERE id = ?").bind(sub).fetch_optional(&state.db).await?;
+                sqlx::query_scalar("SELECT id FROM projects WHERE id = ?").bind(sub).fetch_optional(&mut *tx).await?;
             if alias_taken.is_some() || project_taken.is_some() {
                 warnings.push(format!("subdomain alias '{sub}' is already used by another project; skipped"));
                 continue;
@@ -928,9 +929,10 @@ pub(crate) async fn apply_manifest_config(
         .bind(&route.upstream)
         .bind(route.priority)
         .bind(now)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1122,7 +1124,9 @@ async fn finalize_restored_project(state: &AppState, project_id: &str, start_aft
 /// Agent direct-import wire responses (mirrors the agent's backup router).
 #[derive(Debug, Deserialize)]
 struct AgentImportStart {
+    #[serde(alias = "stage_job_id")]
     job_id: String,
+    #[serde(alias = "stage_status_token")]
     status_token: String,
 }
 #[derive(Debug, Deserialize)]
@@ -1228,7 +1232,7 @@ async fn run_existing_restore_agent(
         }
         let job: AgentImportStatus = response.json().await?;
         match job.status.as_str() {
-            "completed" => break job.image_repoints,
+            "success" | "completed" => break job.image_repoints,
             "failed" => {
                 anyhow::bail!(job.error.unwrap_or_else(|| "agent import failed".to_string()));
             }
@@ -1642,7 +1646,7 @@ pub async fn complete_staged_upload(
     Json(payload): Json<StagedRestoreUploadCompleteRequest>,
 ) -> Result<Json<StagedRestoreSessionResponse>, ApiError> {
     let user_id = caller_user_id(&auth_session, token).await?;
-    let row = load_staging_session(&state, &session_id, &user_id).await?;
+    let mut row = load_staging_session(&state, &session_id, &user_id).await?;
     if row.state != "staging" {
         return Err(ApiError::conflict(format!("restore session is {}", row.state)));
     }
@@ -1713,6 +1717,9 @@ pub async fn complete_staged_upload(
         .execute(&state.db)
         .await
         .map_err(|e| ApiError::internal(format!("restore session update failed: {e}")))?;
+    row.stage_job_id = Some(payload.stage_job_id.clone());
+    row.stage_status_token = Some(payload.stage_status_token.clone());
+    row.was_running = was_running;
     if let Err(error) = stop_project_for_restore(&state, &project.id, &row.node_id).await {
         set_staging_state(&state, &session_id, "failed", Some(error.message())).await?;
         let _ =
@@ -1753,6 +1760,7 @@ pub async fn complete_staged_upload(
         .post(&apply_url)
         .query(&query)
         .header("x-l8b-backup-token", &apply_token.token)
+        .header("x-l8b-job-token", &payload.stage_status_token)
         .timeout(LIFECYCLE_TIMEOUT)
         .send()
         .await
@@ -1761,6 +1769,10 @@ pub async fn complete_staged_upload(
     let apply_body = response.text().await.unwrap_or_default();
     if !apply_status.is_success() {
         set_staging_state(&state, &session_id, "failed", Some("agent staged apply rejected")).await?;
+        let _ =
+            status::transition(&state.db, &project.id, ProjectStatus::Stopped, &ProjectUpdateFields::default(), None)
+                .await;
+        crate::routes::manage::helpers::sync_caddy(&state).await;
         return Err(ApiError::bad_gateway(format!(
             "staged apply failed ({apply_status}): {}",
             litebin_common::error::error_message(&apply_body)
@@ -2180,6 +2192,7 @@ pub async fn restore_existing_prepare(
     if !restore_status_allowed(&project.status) {
         return Err(ApiError::conflict(format!("project is {} — wait for it to settle", project.status)));
     }
+    ensure_project_not_staged(&state, &project.id).await?;
     restore_options(
         payload.include_files,
         payload.include_env,
@@ -2548,13 +2561,35 @@ fn validate_backup_target(repository: &str, password: &str) -> Result<(String, S
     if repository.is_empty() || repository.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(ApiError::bad_request("repository must be a non-empty repository URL without whitespace"));
     }
-    if !(repository.starts_with("rest:") || repository.starts_with("sftp:") || repository.starts_with("local:")) {
-        return Err(ApiError::bad_request("repository must use the rest:, sftp:, or local: backend"));
+    if !(repository.starts_with("rest:") || repository.starts_with("sftp:")) {
+        return Err(ApiError::bad_request("repository must use the rest: or sftp: backend"));
     }
     if password.is_empty() {
         return Err(ApiError::bad_request("password is required"));
     }
     Ok((repository, password.to_string()))
+}
+
+static ACTIVE_LOCAL_BACKUPS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct ActiveLocalBackupGuard(String);
+
+impl Drop for ActiveLocalBackupGuard {
+    fn drop(&mut self) {
+        let mut active = match ACTIVE_LOCAL_BACKUPS.lock() {
+            Ok(active) => active,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        active.remove(&self.0);
+    }
+}
+
+fn claim_local_backup(project_id: &str) -> Option<ActiveLocalBackupGuard> {
+    let mut active = match ACTIVE_LOCAL_BACKUPS.lock() {
+        Ok(active) => active,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    active.insert(project_id.to_string()).then(|| ActiveLocalBackupGuard(project_id.to_string()))
 }
 
 #[utoipa::path(
@@ -2586,6 +2621,9 @@ pub async fn local_backup(
     if node_id.as_deref().unwrap_or("local") != "local" {
         return Err(ApiError::bad_request("project is not on the local node"));
     }
+    ensure_project_not_staged(&state, &project_id).await?;
+    let _active_guard = claim_local_backup(&project_id)
+        .ok_or_else(|| ApiError::conflict(format!("backup already running for project '{project_id}'")))?;
     let volumes: Vec<String> =
         sqlx::query_scalar("SELECT volume_name FROM project_volumes WHERE project_id = ? ORDER BY rowid")
             .bind(&project_id)

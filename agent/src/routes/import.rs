@@ -625,11 +625,12 @@ pub async fn apply_staged_import(
     let _ = state;
     let token = read_header(&headers, BACKUP_TOKEN_HEADER)?;
     check_restore_token(token, q.project_id.trim())?;
+    let job_token = read_header(&headers, JOB_TOKEN_HEADER)?;
     let Some(mut entry) = STAGE_JOBS.get_mut(&stage_job_id) else {
         return Err(ApiError::not_found("staged job not found"));
     };
-    if entry.status_token != q.session_id {
-        return Err(ApiError::unauthorized("invalid staged job binding"));
+    if entry.status_token != job_token {
+        return Err(ApiError::unauthorized("invalid staged job token"));
     }
     if entry.job.state != "staged"
         || entry.job.session_id != q.session_id

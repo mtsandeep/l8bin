@@ -64,7 +64,30 @@ struct ExportJobEntry {
     stage_name: Option<String>,
 }
 
+const EXPORT_JOB_RETENTION_SECONDS: i64 = 24 * 60 * 60;
+
 static EXPORT_JOBS: LazyLock<DashMap<String, ExportJobEntry>> = LazyLock::new(DashMap::new);
+
+fn prune_expired_export_jobs(docker: &litebin_common::docker::DockerManager, now: i64) {
+    let mut expired_stages = Vec::new();
+    EXPORT_JOBS.retain(|_, entry| {
+        if entry.job.status == "running" || entry.job.updated_at + EXPORT_JOB_RETENTION_SECONDS > now {
+            return true;
+        }
+        if let Some(stage_name) = &entry.stage_name {
+            expired_stages.push(stage_name.clone());
+        }
+        false
+    });
+    for stage_name in expired_stages {
+        let docker = docker.clone();
+        tokio::spawn(async move {
+            if let Err(error) = docker.cleanup_export_stage(&stage_name).await {
+                tracing::warn!(stage = %stage_name, error = %error, "failed to remove expired export stage");
+            }
+        });
+    }
+}
 
 fn named_volumes_for(manifest: &ExportManifest) -> Vec<String> {
     if manifest.project.deploy_type.as_deref() == Some("compose") {
@@ -148,6 +171,7 @@ pub async fn start_export_job(
     };
 
     let now = chrono::Utc::now().timestamp();
+    prune_expired_export_jobs(&state.docker, now);
     let job_id = hex::encode(rand::random::<[u8; 16]>());
     let status_token = hex::encode(rand::random::<[u8; 32]>());
     EXPORT_JOBS.insert(
@@ -210,9 +234,9 @@ pub async fn start_export_job(
                     sha256,
                     size_bytes,
                 });
-                for (index, volume) in named_volumes.iter().enumerate() {
+                for volume in &named_volumes {
                     let dir_rel = format!("volumes/{}", slug(volume));
-                    let source = stage.container_dir.join("volumes").join(format!("v{index}"));
+                    let source = stage.container_dir.join(&dir_rel);
                     let (sha256, size_bytes) =
                         tree_hash(&source).map_err(|e| anyhow::anyhow!("volume {volume} payload hash failed: {e}"))?;
                     payloads.push(ExportPayload {
