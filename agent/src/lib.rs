@@ -133,6 +133,8 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/internal/register", post(routes::register::register))
         .route("/internal/mint-upload-token", post(routes::upload::mint_upload_token))
         .route("/internal/mint-backup-token", post(routes::backup::mint_backup_token))
+        .route("/internal/backup-cache", get(routes::backup::get_backup_cache_usage))
+        .route("/internal/backup-cache/clean", post(routes::backup::clean_backup_cache))
         .route("/internal/project-meta", post(routes::project_meta::update_project_meta))
         .route("/internal/dns-zone", post(routes::dns_zone::push_dns_zone))
         .route("/containers/run", post(routes::containers::run_container))

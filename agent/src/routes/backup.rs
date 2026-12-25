@@ -363,6 +363,27 @@ pub async fn backup_job_status(
     Ok(Json(entry.job.clone()))
 }
 
+/// GET /internal/backup-cache — report disk usage of LiteBin-managed backup caches.
+pub async fn get_backup_cache_usage() -> Result<Json<litebin_common::agent_api::BackupCacheUsage>, ApiError> {
+    let usage = tokio::task::spawn_blocking(litebin_common::docker::backup_cache_usage)
+        .await
+        .map_err(|e| ApiError::internal(format!("cache usage task failed: {e}")))?;
+    Ok(Json(usage))
+}
+
+/// POST /internal/backup-cache/clean — remove selected LiteBin-managed backup caches.
+pub async fn clean_backup_cache(
+    Json(req): Json<litebin_common::agent_api::BackupCacheCleanRequest>,
+) -> Result<Json<litebin_common::agent_api::BackupCacheCleanResponse>, ApiError> {
+    if !ACTIVE_BACKUPS.is_empty() {
+        return Err(ApiError::conflict("a backup job is currently running on this node; try again when it finishes"));
+    }
+    let result = tokio::task::spawn_blocking(move || litebin_common::docker::clean_backup_caches(&req))
+        .await
+        .map_err(|e| ApiError::internal(format!("cache clean task failed: {e}")))?;
+    Ok(Json(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

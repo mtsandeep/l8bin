@@ -1598,6 +1598,45 @@ export async function pruneNodeImages(nodeId: string): Promise<{ bytes_reclaimed
   return res.json();
 }
 
+export interface BackupCacheUsage {
+  image_cache_bytes: number;
+  rustic_cache_bytes: number;
+}
+
+export interface BackupCacheCleanResponse {
+  bytes_reclaimed: number;
+  image_cache_bytes: number;
+  rustic_cache_bytes: number;
+}
+
+export async function fetchNodeBackupCache(nodeId: string): Promise<BackupCacheUsage> {
+  const res = await fetch(`${API_BASE}/nodes/${nodeId}/backup-cache`, {
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to fetch backup cache usage');
+  }
+  return res.json();
+}
+
+export async function cleanNodeBackupCache(
+  nodeId: string,
+  opts: { image_cache: boolean; rustic_cache: boolean },
+): Promise<BackupCacheCleanResponse> {
+  const res = await fetch(`${API_BASE}/nodes/${nodeId}/backup-cache/clean`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Failed to clear backup cache');
+  }
+  return res.json();
+}
+
 // --- Access Tokens (deploy-tokens API) ---
 
 export type TokenScopeId = 'read' | 'deploy' | 'manage' | 'admin';

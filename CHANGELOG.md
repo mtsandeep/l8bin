@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Per-node LiteBin backup cache cleanup UI** — added a dedicated **Cache** button and modal on the Nodes page (separate from Docker **Prune**) backed by `GET /nodes/{id}/backup-cache` and `POST /nodes/{id}/backup-cache/clean`, letting users inspect sizes and selectively clear `.l8b-image-cache` and `.l8b-rustic-cache` (blocked with `409` while a backup is running on that node).
 - **Async local backup job endpoints** — added `POST /project-backup/local/jobs` and `GET /project-backup/local/jobs/{job_id}` (guarded by `x-l8b-job-token`, 24-hour retention) matching the agent job API; `POST /project-backup/local/backup` remains available synchronously.
 - **Staged restore to agent projects** — restore bundles upload straight to the agent (master stays out of the byte path) while the project keeps running; the master verifies hashes and stops the project only for the apply. Older targets fall back to the master-relay flow.
 

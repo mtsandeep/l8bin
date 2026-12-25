@@ -112,6 +112,8 @@ use utoipa::OpenApi;
         crate::routes::nodes::delete_node,
         crate::routes::nodes::node_image_stats,
         crate::routes::nodes::prune_node_images,
+        crate::routes::nodes::get_node_backup_cache,
+        crate::routes::nodes::clean_node_backup_cache,
         crate::routes::nodes::node_layers,
         crate::routes::nodes::check_node_layers,
         // Updates
@@ -305,6 +307,9 @@ use utoipa::OpenApi;
             crate::routes::project_backup::StagedRestoreUpload,
             crate::routes::project_backup::StagedRestoreSessionResponse,
             crate::routes::project_backup::StagedRestoreUploadCompleteRequest,
+            litebin_common::agent_api::BackupCacheUsage,
+            litebin_common::agent_api::BackupCacheCleanRequest,
+            litebin_common::agent_api::BackupCacheCleanResponse,
             crate::routes::project_backup::LocalBackupRequest,
             crate::routes::project_backup::LocalBackupResponse,
             crate::routes::project_backup::LocalBackupJobStartResponse,

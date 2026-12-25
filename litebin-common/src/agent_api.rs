@@ -404,6 +404,31 @@ pub struct EnvWriteRequest {
 pub const MINT_BACKUP_TOKEN_PATH: &str = "/internal/mint-backup-token";
 pub const BACKUP_TOKEN_HEADER: &str = "x-l8b-backup-token";
 
+/// GET /internal/backup-cache and POST /internal/backup-cache/clean — LiteBin-managed backup caches.
+pub const BACKUP_CACHE_PATH: &str = "/internal/backup-cache";
+pub const BACKUP_CACHE_CLEAN_PATH: &str = "/internal/backup-cache/clean";
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BackupCacheUsage {
+    pub image_cache_bytes: u64,
+    pub rustic_cache_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BackupCacheCleanRequest {
+    #[serde(default)]
+    pub image_cache: bool,
+    #[serde(default)]
+    pub rustic_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BackupCacheCleanResponse {
+    pub bytes_reclaimed: u64,
+    pub image_cache_bytes: u64,
+    pub rustic_cache_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MintBackupTokenRequest {
     pub project_ids: Vec<String>,

@@ -1,3 +1,4 @@
+mod cache;
 mod connect;
 mod images;
 
@@ -16,6 +17,7 @@ use crate::nodes::client::build_node_client;
 use litebin_common::error::ApiError;
 use litebin_common::types::{Node, NodeStatus};
 
+pub use cache::*;
 pub use connect::*;
 pub use images::*;
 

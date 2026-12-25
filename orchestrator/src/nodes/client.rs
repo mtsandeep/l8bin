@@ -717,6 +717,19 @@ impl AgentClient {
         resp.text().await.map_err(Self::map_transport)
     }
 
+    /// GET /internal/backup-cache — report disk usage of LiteBin-managed backup caches.
+    pub async fn backup_cache_usage(&self) -> Result<litebin_common::agent_api::BackupCacheUsage, AgentClientError> {
+        self.get_json(litebin_common::agent_api::BACKUP_CACHE_PATH, DEFAULT_AGENT_TIMEOUT).await
+    }
+
+    /// POST /internal/backup-cache/clean — remove selected LiteBin-managed backup caches.
+    pub async fn clean_backup_cache(
+        &self,
+        req: &litebin_common::agent_api::BackupCacheCleanRequest,
+    ) -> Result<litebin_common::agent_api::BackupCacheCleanResponse, AgentClientError> {
+        self.post_json(litebin_common::agent_api::BACKUP_CACHE_CLEAN_PATH, req, LIFECYCLE_TIMEOUT).await
+    }
+
     /// POST /update — stage (or immediately apply when `restart` is true) an agent self-update.
     pub async fn trigger_update(&self, restart: bool) -> Result<(), AgentClientError> {
         let resp = self

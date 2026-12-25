@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  HardDrive,
   Loader,
   Pencil,
   Plus,
@@ -20,8 +21,10 @@ import { useNavigate } from 'react-router-dom';
 import {
   addNode,
   checkUpdates,
+  cleanNodeBackupCache,
   connectNode,
   deleteNode,
+  fetchNodeBackupCache,
   fetchNodeImageStats,
   fetchNodes,
   fetchProjects,
@@ -417,6 +420,202 @@ function AddAgentWizard({ onClose, onAdded }: AddAgentWizardProps) {
   );
 }
 
+// ── Backup Cache Modal ─────────────────────────────────────────────────────────
+
+type CacheModalState = 'loading' | 'confirming' | 'cleaning' | 'success' | 'error';
+
+interface BackupCacheModalProps {
+  nodeId: string;
+  nodeName: string;
+  onClose: () => void;
+}
+
+function BackupCacheModal({ nodeId, nodeName, onClose }: BackupCacheModalProps) {
+  const [state, setState] = useState<CacheModalState>('loading');
+  const [imageBytes, setImageBytes] = useState(0);
+  const [rusticBytes, setRusticBytes] = useState(0);
+  const [clearImages, setClearImages] = useState(false);
+  const [clearRustic, setClearRustic] = useState(false);
+  const [reclaimed, setReclaimed] = useState(0);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    fetchNodeBackupCache(nodeId)
+      .then((usage) => {
+        if (!active) return;
+        setImageBytes(usage.image_cache_bytes);
+        setRusticBytes(usage.rustic_cache_bytes);
+        setState('confirming');
+      })
+      .catch((e: unknown) => {
+        if (!active) return;
+        setError(e instanceof Error ? e.message : 'Failed to fetch backup cache usage');
+        setState('error');
+      });
+    return () => {
+      active = false;
+    };
+  }, [nodeId]);
+
+  async function handleConfirm() {
+    setState('cleaning');
+    try {
+      const res = await cleanNodeBackupCache(nodeId, {
+        image_cache: clearImages,
+        rustic_cache: clearRustic,
+      });
+      setReclaimed(res.bytes_reclaimed);
+      setImageBytes(res.image_cache_bytes);
+      setRusticBytes(res.rustic_cache_bytes);
+      setState('success');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to clear backup cache');
+      setState('error');
+    }
+  }
+
+  return (
+    <div className={MODAL_OVERLAY}>
+      <div className={`${MODAL_NARROW} bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl`}>
+        <div className="px-6 py-5 space-y-4">
+          {state === 'loading' && (
+            <div className="flex flex-col items-center py-4 gap-3">
+              <Loader size={24} className="text-sky-400 animate-spin" />
+              <p className="text-sm text-slate-400">
+                Checking cache usage on <span className="text-slate-200">{nodeName}</span>…
+              </p>
+            </div>
+          )}
+
+          {state === 'confirming' && (
+            <>
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-sky-500/10 border border-sky-500/20 flex items-center justify-center shrink-0">
+                  <HardDrive size={16} className="text-sky-400" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100">Clear LiteBin backup cache</h3>
+                  <p className="text-xs text-slate-500 mt-0.5">{nodeName}</p>
+                </div>
+              </div>
+              <p className="text-xs text-slate-400">
+                Select LiteBin-managed caches to delete. Both are safe to remove and will be rebuilt on the next backup.
+              </p>
+              <div className="space-y-2">
+                <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-slate-800 hover:border-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={clearImages}
+                    onChange={(e) => setClearImages(e.target.checked)}
+                    className="mt-0.5 accent-sky-500"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-200">Uploaded image cache</span>
+                      <span className="text-xs text-slate-400 font-mono">{formatBytes(imageBytes)}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      <code className="text-slate-400">.l8b-image-cache</code> — next backup re-exports uploaded images.
+                    </p>
+                  </div>
+                </label>
+                <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-slate-800 hover:border-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={clearRustic}
+                    onChange={(e) => setClearRustic(e.target.checked)}
+                    className="mt-0.5 accent-sky-500"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-slate-200">Rustic metadata cache</span>
+                      <span className="text-xs text-slate-400 font-mono">{formatBytes(rusticBytes)}</span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      <code className="text-slate-400">.l8b-rustic-cache</code> — next backup re-downloads repo indexes.
+                    </p>
+                  </div>
+                </label>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="flex-1 py-2 rounded-lg text-sm text-slate-400 hover:text-slate-200 border border-slate-700 hover:border-slate-600 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={!clearImages && !clearRustic}
+                  onClick={handleConfirm}
+                  className="flex-1 py-2 rounded-lg text-sm font-medium bg-sky-500/80 text-white hover:bg-sky-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  Clear selected
+                </button>
+              </div>
+            </>
+          )}
+
+          {state === 'cleaning' && (
+            <div className="flex flex-col items-center py-4 gap-3">
+              <Loader size={24} className="text-sky-400 animate-spin" />
+              <p className="text-sm text-slate-400">
+                Clearing backup cache on <span className="text-slate-200">{nodeName}</span>…
+              </p>
+            </div>
+          )}
+
+          {state === 'success' && (
+            <>
+              <div className="flex flex-col items-center py-4 gap-3">
+                <div className="w-10 h-10 rounded-full bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center">
+                  <CheckCircle size={20} className="text-emerald-400" />
+                </div>
+                <div className="text-center">
+                  <h3 className="text-sm font-semibold text-slate-100">Cache cleared</h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Reclaimed <span className="text-emerald-400 font-medium">{formatBytes(reclaimed)}</span>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full py-2 rounded-lg text-sm font-medium bg-slate-800 text-slate-200 hover:bg-slate-700 transition-colors"
+              >
+                Done
+              </button>
+            </>
+          )}
+
+          {state === 'error' && (
+            <>
+              <div className="flex flex-col items-center py-4 gap-3">
+                <div className="w-10 h-10 rounded-full bg-rose-500/10 border border-rose-500/20 flex items-center justify-center">
+                  <XCircle size={20} className="text-rose-400" />
+                </div>
+                <div className="text-center">
+                  <h3 className="text-sm font-semibold text-slate-100">Cache cleanup failed</h3>
+                  <p className="text-xs text-rose-400 mt-1">{error}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full py-2 rounded-lg text-sm font-medium bg-slate-800 text-slate-200 hover:bg-slate-700 transition-colors"
+              >
+                OK
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── Prune Modal ────────────────────────────────────────────────────────────────
 
 type PruneModalState = 'confirming' | 'pruning' | 'success' | 'error';
@@ -747,6 +946,7 @@ export default function NodesPage({ onBack }: NodesPageProps) {
     reclaimed: number | null;
     error: string;
   } | null>(null);
+  const [cacheModal, setCacheModal] = useState<{ nodeId: string; nodeName: string } | null>(null);
 
   const load = useCallback(async (fresh = false) => {
     setRefreshing(true);
@@ -1202,6 +1402,17 @@ export default function NodesPage({ onBack }: NodesPageProps) {
                           </button>
                         </span>
                       )}
+                      {node.status === 'online' && (
+                        <button
+                          type="button"
+                          onClick={() => setCacheModal({ nodeId: node.id, nodeName: node.name })}
+                          title="Clear LiteBin backup caches"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium bg-sky-500/10 text-sky-400 border border-sky-500/20 hover:bg-sky-500/20 transition-colors cursor-pointer"
+                        >
+                          <HardDrive size={11} />
+                          Cache
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1286,6 +1497,14 @@ export default function NodesPage({ onBack }: NodesPageProps) {
       )}
 
       {editingNode && <EditNodeModal node={editingNode} onClose={() => setEditingNode(null)} onSaved={load} />}
+
+      {cacheModal && (
+        <BackupCacheModal
+          nodeId={cacheModal.nodeId}
+          nodeName={cacheModal.nodeName}
+          onClose={() => setCacheModal(null)}
+        />
+      )}
 
       {pruneModal && (
         <PruneModal

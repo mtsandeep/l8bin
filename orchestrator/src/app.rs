@@ -133,6 +133,8 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/nodes/{id}/update/logs", get(crate::routes::updates::agent_update_logs))
         .route("/nodes/{id}/restart", post(crate::routes::updates::restart_agent_node))
         .route("/nodes/{id}/images/prune", post(crate::routes::nodes::prune_node_images))
+        .route("/nodes/{id}/backup-cache", get(crate::routes::nodes::get_node_backup_cache))
+        .route("/nodes/{id}/backup-cache/clean", post(crate::routes::nodes::clean_node_backup_cache))
         .route("/updates", get(crate::routes::updates::check_updates))
         .route("/updates/master", post(crate::routes::updates::update_master))
         .route("/updates/master/restart", post(crate::routes::updates::restart_master))

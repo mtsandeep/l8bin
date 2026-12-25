@@ -71,6 +71,14 @@ fn claim_local_backup(project_id: &str) -> Option<ActiveLocalBackupGuard> {
     active.insert(project_id.to_string()).then(|| ActiveLocalBackupGuard(project_id.to_string()))
 }
 
+pub(crate) fn has_active_local_backup() -> bool {
+    let active = match ACTIVE_LOCAL_BACKUPS.lock() {
+        Ok(active) => active,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    !active.is_empty()
+}
+
 struct PreparedLocalBackup {
     project_id: String,
     repository: String,

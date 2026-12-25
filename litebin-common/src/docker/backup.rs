@@ -128,6 +128,65 @@ pub fn remove_project_image_cache(project_id: &str) {
     }
 }
 
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        total = total.saturating_add(dir_size_bytes(&entry.path()));
+    }
+    total
+}
+
+/// Measure disk usage of LiteBin-managed backup caches on this node.
+pub fn backup_cache_usage() -> crate::agent_api::BackupCacheUsage {
+    let root = crate::types::projects_dir();
+    crate::agent_api::BackupCacheUsage {
+        image_cache_bytes: dir_size_bytes(&root.join(IMAGE_CACHE_DIR)),
+        rustic_cache_bytes: dir_size_bytes(&root.join(RUSTIC_CACHE_DIR)),
+    }
+}
+
+/// Remove selected LiteBin-managed backup caches on this node and return reclaimed bytes.
+pub fn clean_backup_caches(
+    req: &crate::agent_api::BackupCacheCleanRequest,
+) -> crate::agent_api::BackupCacheCleanResponse {
+    let root = crate::types::projects_dir();
+    let mut reclaimed = 0u64;
+    if req.image_cache {
+        let dir = root.join(IMAGE_CACHE_DIR);
+        if dir.exists() {
+            let size = dir_size_bytes(&dir);
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => reclaimed = reclaimed.saturating_add(size),
+                Err(error) => tracing::warn!(cache = %dir.display(), error = %error, "failed to clear image cache"),
+            }
+        }
+    }
+    if req.rustic_cache {
+        let dir = root.join(RUSTIC_CACHE_DIR);
+        if dir.exists() {
+            let size = dir_size_bytes(&dir);
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => reclaimed = reclaimed.saturating_add(size),
+                Err(error) => tracing::warn!(cache = %dir.display(), error = %error, "failed to clear rustic cache"),
+            }
+        }
+    }
+    let remaining = backup_cache_usage();
+    crate::agent_api::BackupCacheCleanResponse {
+        bytes_reclaimed: reclaimed,
+        image_cache_bytes: remaining.image_cache_bytes,
+        rustic_cache_bytes: remaining.rustic_cache_bytes,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RusticBackupSpec {
     pub project_id: String,
