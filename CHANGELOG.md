@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Duplicate staged-restore apply monitors** — session polls no longer start extra monitor tasks; one monitor runs per session and a master restart resumes it once.
 - **MCP server supports progress notifications and request cancellation** — `l8b mcp` now runs `tools/call` asynchronously without blocking stdin, streams `notifications/progress` from stderr (with a 10s heartbeat) when `_meta.progressToken` is provided, and terminates the child process on `notifications/cancelled`.
 - **MCP `deploy` schema documents Compose auto-detection** — the `deploy` tool description in `l8b mcp` and `docs/llms.txt` now mention `compose.yaml` / `docker-compose.yml` auto-detection alongside `Dockerfile` and the Railpack fallback.
 - **Incremental redeploys no longer strand the old `l8b/<project>-<service>` tag** — layered uploads loaded rebuilt images untagged, leaving the service tag pinned to the first build where project delete never found it; layered commits now retag the service tag onto the loaded image, matching full-upload behavior.

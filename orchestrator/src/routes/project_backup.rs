@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::{LazyLock, Mutex};
 use std::task::{Context, Poll};
 
 use axum::{
@@ -1795,6 +1796,10 @@ fn resume_staged_apply_monitor(
     apply_job_id: &str,
     apply_status_token: &str,
 ) {
+    // One monitor per session; polls while `applying` reuse the live task.
+    if !claim_apply_monitor(&row.id) {
+        return;
+    }
     let state = state.clone();
     let session_id = row.id.clone();
     let project_id = row.project_id.clone();
@@ -1826,7 +1831,26 @@ fn resume_staged_apply_monitor(
         {
             tracing::error!(session = %session_id, project = %project_id, error = %error, "staged restore monitor failed");
         }
+        release_apply_monitor(&session_id);
     });
+}
+
+static APPLY_MONITOR_CLAIMS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(crate) fn claim_apply_monitor(session_id: &str) -> bool {
+    let mut claims = match APPLY_MONITOR_CLAIMS.lock() {
+        Ok(claims) => claims,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    claims.insert(session_id.to_string())
+}
+
+pub(crate) fn release_apply_monitor(session_id: &str) {
+    let mut claims = match APPLY_MONITOR_CLAIMS.lock() {
+        Ok(claims) => claims,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    claims.remove(session_id);
 }
 
 #[allow(clippy::too_many_arguments)]

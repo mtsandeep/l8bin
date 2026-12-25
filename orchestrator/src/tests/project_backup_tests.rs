@@ -389,3 +389,12 @@ async fn restore_status_reports_unknown_without_restore_logs() {
     assert_eq!(body["project_id"], "app");
     assert_eq!(body["state"], "unknown");
 }
+
+#[test]
+fn apply_monitor_claim_is_exclusive_until_released() {
+    assert!(crate::routes::project_backup::claim_apply_monitor("sess-claim"));
+    assert!(!crate::routes::project_backup::claim_apply_monitor("sess-claim"));
+    crate::routes::project_backup::release_apply_monitor("sess-claim");
+    assert!(crate::routes::project_backup::claim_apply_monitor("sess-claim"));
+    crate::routes::project_backup::release_apply_monitor("sess-claim");
+}
