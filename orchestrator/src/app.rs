@@ -176,6 +176,8 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/project-backup/projects/{id}/images", get(crate::routes::project_backup::backup_project_images))
         .route("/project-backup/nodes/{node_id}/agent-token", post(crate::routes::project_backup::mint_agent_token))
         .route("/project-backup/local/backup", post(crate::routes::project_backup::local_backup))
+        .route("/project-backup/local/jobs", post(crate::routes::project_backup::start_local_backup_job))
+        .route("/project-backup/local/jobs/{job_id}", get(crate::routes::project_backup::local_backup_job_status))
         .route("/project-backup/imports/prepare", post(crate::routes::project_backup::direct_import_prepare))
         .route(
             "/project-backup/imports/{project_id}/agent-token",

@@ -269,3 +269,27 @@ pub struct LocalBackupResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_reused: Option<usize>,
 }
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct LocalBackupJobStartResponse {
+    pub job_id: String,
+    pub status_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct LocalBackupJobStatus {
+    pub job_id: String,
+    pub status: String,
+    pub snapshot_id: Option<String>,
+    pub data_added_packed: Option<u64>,
+    pub images_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_images: Vec<RusticCapturedImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_new: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_reused: Option<usize>,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}

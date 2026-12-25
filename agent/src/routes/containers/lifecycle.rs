@@ -497,6 +497,7 @@ pub async fn cleanup_project(
         state.docker.cleanup_project_keeping_dir(&req.project_id, &req.volumes).await?;
     } else {
         state.docker.cleanup_project_resources(&req.project_id, &req.volumes).await?;
+        litebin_common::docker::remove_project_image_cache(&req.project_id);
     }
 
     tracing::info!(project = %req.project_id, "cleanup complete");

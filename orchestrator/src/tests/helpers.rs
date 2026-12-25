@@ -312,6 +312,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/project-backup/nodes", get(routes::project_backup::list_backup_nodes))
         .route("/project-backup/nodes/{node_id}/agent-token", post(routes::project_backup::mint_agent_token))
         .route("/project-backup/local/backup", post(routes::project_backup::local_backup))
+        .route("/project-backup/local/jobs", post(routes::project_backup::start_local_backup_job))
+        .route("/project-backup/local/jobs/{job_id}", get(routes::project_backup::local_backup_job_status))
         .route("/project-backup/imports/prepare", post(routes::project_backup::direct_import_prepare))
         .route(
             "/project-backup/imports/{project_id}/agent-token",

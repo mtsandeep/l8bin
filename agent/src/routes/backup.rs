@@ -299,6 +299,7 @@ pub async fn start_backup_job(
         let outcome = async {
             let project = docker.rustic_backup_project(&spec).await?;
             let images = if image_refs.is_empty() {
+                litebin_common::docker::remove_project_image_cache(&spec.project_id);
                 None
             } else {
                 Some(

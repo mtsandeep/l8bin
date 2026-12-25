@@ -6,10 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **Async local backup job endpoints** — added `POST /project-backup/local/jobs` and `GET /project-backup/local/jobs/{job_id}` (guarded by `x-l8b-job-token`, 24-hour retention) matching the agent job API; `POST /project-backup/local/backup` remains available synchronously.
 - **Staged restore to agent projects** — restore bundles upload straight to the agent (master stays out of the byte path) while the project keeps running; the master verifies hashes and stops the project only for the apply. Older targets fall back to the master-relay flow.
 
 ### Changed
 
+- **Persistent Rustic metadata cache and image cache cleanup** — Rustic helper containers now bind `.l8b-rustic-cache` under the projects directory as `RUSTIC_CACHE_DIR=/rustic-cache` (falling back to `/tmp/rustic-cache`), avoiding repeated index/metadata downloads over `rest:`/`sftp:`. `prune_image_cache` also rewrites `index.json` to drop descriptors for pruned images, backups with no uploaded `image_refs` clear the project's image cache, and deleting a project removes `.l8b-image-cache/<project>/` on both local and agent nodes.
 - **Split `project_backup.rs` into submodules** — reorganized `orchestrator/src/routes/project_backup.rs` into `project_backup/` (`mod`, `types`, `discovery`, `agent_tokens`, `local_backup`, `direct_import`, `restore`, `staged_restore`) with no API or behavior changes.
 - **Backups skip unchanged images** — a persistent per-node OCI cache (`.l8b-image-cache/<project>` under the projects dir) lets rustic backups reuse previously captured uploaded images: no docker export, no re-hashing, near-zero image phase for unchanged projects. Integrity is verified from the OCI manifest before reuse; the cache can be deleted safely and is re-captured on demand. Backup job status and local-backup responses now report `capturedNew` / `cachedReused`.
 

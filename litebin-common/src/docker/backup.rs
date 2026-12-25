@@ -23,6 +23,9 @@ const STAGE_BUFFER_MIN: u64 = 256 * 1024 * 1024;
 /// Unchanged images skip the docker export; rustic's parent-snapshot walk
 /// reuses their (stable-mtime) files instead of re-hashing them.
 const IMAGE_CACHE_DIR: &str = ".l8b-image-cache";
+/// Persistent per-node Rustic metadata/index cache, under the projects dir.
+/// Avoids re-downloading repository indexes on every ephemeral helper run.
+const RUSTIC_CACHE_DIR: &str = ".l8b-rustic-cache";
 
 fn image_cache_meta_path(cache_root: &Path, image_ref: &str) -> PathBuf {
     let hex = image_ref.strip_prefix("sha256:").unwrap_or(image_ref);
@@ -57,9 +60,11 @@ fn write_cached_image_meta(cache_root: &Path, captured: &RusticCapturedImage) ->
     Ok(())
 }
 
-/// Remove cached image metadata and orphaned OCI blobs not referenced by `keep`.
+/// Remove cached image metadata, orphaned OCI blobs, and stale `index.json`
+/// descriptors not referenced by `keep`.
 fn prune_image_cache(cache_root: &Path, keep: &[RusticCapturedImage]) {
     let keep_refs: HashSet<&str> = keep.iter().map(|img| img.image_ref.as_str()).collect();
+    let keep_manifests: HashSet<&str> = keep.iter().map(|img| img.manifest_digest.as_str()).collect();
     let mut keep_blobs: HashSet<String> = HashSet::new();
     let blobs_dir = cache_root.join("blobs").join("sha256");
     for img in keep {
@@ -98,6 +103,28 @@ fn prune_image_cache(cache_root: &Path, keep: &[RusticCapturedImage]) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+    let index_path = cache_root.join(crate::image_layout::OCI_INDEX_FILE);
+    if index_path.is_file() {
+        let mut index = crate::image_layout::read_index(cache_root);
+        let before = index.manifests.len();
+        index.manifests.retain(|desc| keep_manifests.contains(desc.digest.as_str()));
+        if index.manifests.len() != before
+            && let Err(error) = crate::image_layout::write_index(cache_root, &index)
+        {
+            tracing::warn!(cache = %cache_root.display(), error = %error, "failed to rewrite pruned OCI index.json");
+        }
+    }
+}
+
+/// Remove the persistent uploaded-image cache directory for a project.
+/// Safe to call when the project no longer has uploaded images or is deleted.
+pub fn remove_project_image_cache(project_id: &str) {
+    let cache_path = crate::types::projects_dir().join(IMAGE_CACHE_DIR).join(crate::export::tree::slug(project_id));
+    if cache_path.exists()
+        && let Err(error) = std::fs::remove_dir_all(&cache_path)
+    {
+        tracing::warn!(project = %project_id, cache = %cache_path.display(), error = %error, "failed to remove project image cache");
     }
 }
 
@@ -667,11 +694,12 @@ impl DockerManager {
     }
 
     fn rustic_script(&self, repository: &str, password: &str) -> Vec<String> {
+        let cache_dir = if self.projects_host_dir().is_some() { "/rustic-cache" } else { "/tmp/rustic-cache" };
         vec![
             format!("RUSTIC_REPOSITORY={repository}"),
             format!("RUSTIC_PASSWORD={password}"),
             "HOME=/tmp".to_string(),
-            "RUSTIC_CACHE_DIR=/tmp/rustic-cache".to_string(),
+            format!("RUSTIC_CACHE_DIR={cache_dir}"),
             "RUSTIC_LOG_LEVEL=error".to_string(),
         ]
     }
@@ -789,12 +817,21 @@ impl DockerManager {
     async fn run_rustic_container(
         &self,
         args: Vec<String>,
-        binds: Vec<String>,
+        mut binds: Vec<String>,
         env: Vec<String>,
         timeout: Duration,
         label: &str,
     ) -> anyhow::Result<(i64, String)> {
         let image = self.backup_helper_image().await?;
+        if let Some(host_projects_dir) = self.projects_host_dir() {
+            let cache_path = crate::types::projects_dir().join(RUSTIC_CACHE_DIR);
+            if let Err(error) = tokio::fs::create_dir_all(&cache_path).await {
+                tracing::warn!(cache = %cache_path.display(), error = %error, "failed to create persistent rustic cache dir");
+            } else {
+                let host_root = host_projects_dir.trim_end_matches('/');
+                binds.push(format!("{host_root}/{RUSTIC_CACHE_DIR}:/rustic-cache:rw"));
+            }
+        }
         let helper_name = format!("{HELPER_PREFIX}{:x}", rand::random::<u64>());
         let network_mode = std::env::var("LITEBIN_BACKUP_HELPER_NETWORK").ok().filter(|value| !value.trim().is_empty());
         let body = ContainerCreateBody {
@@ -992,6 +1029,42 @@ mod tests {
         assert!(read_cached_image(&root, &meta.image_ref).is_some());
         std::fs::remove_file(blob(&"l".repeat(64))).unwrap();
         assert!(read_cached_image(&root, &meta.image_ref).is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prune_image_cache_rewrites_index_json() {
+        use crate::image_layout::{Descriptor, ImageIndex, MEDIA_TYPE_MANIFEST, read_index, write_index};
+
+        let root =
+            std::env::temp_dir().join(format!("l8b-prune-{:x}{:x}", rand::random::<u64>(), rand::random::<u32>()));
+        std::fs::create_dir_all(root.join("blobs").join("sha256")).unwrap();
+        let make_desc = |hex: &str| Descriptor {
+            media_type: MEDIA_TYPE_MANIFEST.to_string(),
+            digest: format!("sha256:{hex}"),
+            size: 10,
+            annotations: Default::default(),
+        };
+        let keep_manifest = "1".repeat(64);
+        let drop_manifest = "2".repeat(64);
+        let mut index = ImageIndex::new();
+        index.manifests = vec![make_desc(&keep_manifest), make_desc(&drop_manifest)];
+        write_index(&root, &index).unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&keep_manifest), b"{}").unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&drop_manifest), b"{}").unwrap();
+        let kept = RusticCapturedImage {
+            image_ref: format!("sha256:{}", "a".repeat(64)),
+            manifest_digest: format!("sha256:{keep_manifest}"),
+            layers: Vec::new(),
+        };
+        write_cached_image_meta(&root, &kept).unwrap();
+
+        prune_image_cache(&root, &[kept]);
+
+        let pruned = read_index(&root);
+        assert_eq!(pruned.manifests.len(), 1);
+        assert_eq!(pruned.manifests[0].digest, format!("sha256:{keep_manifest}"));
+        assert!(!root.join("blobs/sha256").join(&drop_manifest).exists());
         std::fs::remove_dir_all(&root).ok();
     }
 }

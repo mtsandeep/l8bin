@@ -28,6 +28,7 @@ pub(crate) async fn cleanup_project_containers(
                 tracing::warn!(project = %project_id, error = %e, "delete: cleanup incomplete (janitor reaps orphans)");
             }
         }
+        litebin_common::docker::remove_project_image_cache(project_id);
     } else {
         let Some(node_id) = project.node_id.as_deref() else {
             return Err(ApiError::bad_request("project has no node"));
