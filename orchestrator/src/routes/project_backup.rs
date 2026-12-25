@@ -294,6 +294,10 @@ pub struct LocalBackupResponse {
     pub images_snapshot_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub captured_images: Vec<RusticCapturedImage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured_new: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_reused: Option<usize>,
 }
 
 async fn caller_user_id(
@@ -2618,6 +2622,7 @@ pub async fn local_backup(
                 .docker
                 .rustic_backup_images(&RusticBackupImagesSpec {
                     parent_snapshot_id: result.snapshot_id.clone(),
+                    project_id: project_id.clone(),
                     image_refs,
                     repository,
                     password,
@@ -2631,6 +2636,8 @@ pub async fn local_backup(
         snapshot_id: result.snapshot_id,
         data_added_packed: result.data_added_packed,
         images_snapshot_id: images.as_ref().map(|images| images.images_snapshot_id.clone()),
-        captured_images: images.map(|images| images.captured_images).unwrap_or_default(),
+        captured_images: images.as_ref().map(|images| images.captured_images.clone()).unwrap_or_default(),
+        captured_new: images.as_ref().map(|images| images.captured_new),
+        cached_reused: images.as_ref().map(|images| images.cached_reused),
     }))
 }

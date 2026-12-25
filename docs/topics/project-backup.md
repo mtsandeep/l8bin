@@ -26,7 +26,7 @@ The staging directory (`.l8b-backup-stage-*` inside the node's projects folder) 
 Notes:
 
 - `.env*` files are included unless the request sets `include_env: false`; `.env.l8bin` (LiteBin's snapshot file) is always excluded.
-- Uploaded `sha256:` images are captured locally on the project's node and backed up into the same repository as a companion `/images` snapshot. Registry-referenced images are never backed up — they are re-pulled.
+- Uploaded `sha256:` images are captured locally on the project's node and backed up into the same repository as a companion `/images` snapshot. Registry-referenced images are never backed up — they are re-pulled. Captures land in a persistent per-node cache (`.l8b-image-cache/<project>` under the projects dir): images already in the cache skip the docker export entirely, so repeat backups with unchanged images run the image phase in seconds. Each entry is integrity-checked against its OCI manifest before reuse, and the cache is safe to delete at any time — the next backup re-captures what it needs.
 - Repository, password, tags, and whether to initialize the repository are supplied per job by the calling tool. LiteBin stores none of them.
 - There is no scheduler. Each backup is a single on-demand job.
 

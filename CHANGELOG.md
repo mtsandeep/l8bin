@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - **Staged restore to agent projects** — restore bundles upload straight to the agent (master stays out of the byte path) while the project keeps running; the master verifies hashes and stops the project only for the apply. Older targets fall back to the master-relay flow.
 
+### Changed
+
+- **Backups skip unchanged images** — a persistent per-node OCI cache (`.l8b-image-cache/<project>` under the projects dir) lets rustic backups reuse previously captured uploaded images: no docker export, no re-hashing, near-zero image phase for unchanged projects. Integrity is verified from the OCI manifest before reuse; the cache can be deleted safely and is re-captured on demand. Backup job status and local-backup responses now report `capturedNew` / `cachedReused`.
+
 ### Fixed
 
 - **Restore failed with "volume is in use"** — stopped containers of the target project still held its volumes; restore now removes them before replacing volume data and the start step recreates them.

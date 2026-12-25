@@ -287,3 +287,4 @@ Remaining items after the backup hardening pass:
 
 - Local backups copy project + volumes into a stage every run; reflink/direct-mode is a larger tradeoff.
 - Remove the legacy master `/project-backup/projects/{id}/images` fallback after old nodes are retired.
+- Image cache grows unbounded: `.l8b-image-cache/<project>` keeps OCI entries for images the project no longer references (deletion is safe but manual). Prune entries whose meta mtime falls behind N days, or drop cache entries when their last referencing snapshot is pruned from the repo.

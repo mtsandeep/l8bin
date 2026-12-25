@@ -60,6 +60,10 @@ pub struct BackupJobStatus {
     pub images_snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captured_images: Vec<RusticCapturedImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_new: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_reused: Option<usize>,
     pub error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -243,6 +247,8 @@ pub async fn start_backup_job(
                 data_added_packed: None,
                 images_snapshot_id: None,
                 captured_images: Vec::new(),
+                captured_new: None,
+                cached_reused: None,
                 error: None,
                 created_at: now,
                 updated_at: now,
@@ -284,6 +290,7 @@ pub async fn start_backup_job(
                     docker
                         .rustic_backup_images(&RusticBackupImagesSpec {
                             parent_snapshot_id: project.snapshot_id.clone(),
+                            project_id: spec.project_id.clone(),
                             image_refs,
                             repository,
                             password,
@@ -306,6 +313,13 @@ pub async fn start_backup_job(
                     if let Some(images) = images {
                         entry.job.images_snapshot_id = Some(images.images_snapshot_id);
                         entry.job.captured_images = images.captured_images;
+                        entry.job.captured_new = Some(images.captured_new);
+                        entry.job.cached_reused = Some(images.cached_reused);
+                        tracing::info!(
+                            new = images.captured_new,
+                            reused = images.cached_reused,
+                            "image backup: captured new and reused cached uploaded images"
+                        );
                     }
                 }
                 Err(error) => {
