@@ -673,9 +673,22 @@ pub(super) async fn await_runtime_config_and_start(
     let start_spinner = spinner("  🚀 {spinner} {msg}");
     start_spinner.set_message("Starting containers...");
 
-    auth::api_post_json(client, server, &format!("/projects/{}/start", project_id), &json!({}))
-        .await
-        .with_context(|| format!("failed to start staged project '{}'", project_id))?;
+    let start_path = format!("/projects/{}/start", project_id);
+    if let Err(first_err) = auth::api_post_json(client, server, &start_path, &json!({})).await {
+        // Retry once on connection/transport errors (e.g. a stale keep-alive
+        // socket closed during the interactive prompt). POST /start is idempotent.
+        let is_transport_err = first_err
+            .chain()
+            .filter_map(|e| e.downcast_ref::<reqwest::Error>())
+            .any(|e| e.is_connect() || e.is_request());
+        if !is_transport_err {
+            return Err(first_err).with_context(|| format!("failed to start staged project '{}'", project_id));
+        }
+        start_spinner.set_message("Retrying start...");
+        auth::api_post_json(client, server, &start_path, &json!({}))
+            .await
+            .with_context(|| format!("failed to start staged project '{}'", project_id))?;
+    }
 
     start_spinner.set_message("Waiting for deployment...");
     start_spinner.finish_and_clear();

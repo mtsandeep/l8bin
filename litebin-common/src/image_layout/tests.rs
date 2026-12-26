@@ -186,7 +186,7 @@ fn prepare_upload_assets_yields_gzip_layers_and_json_blobs() {
     assert_eq!(format!("sha256:{}", hex_sha256(&config)), assets.image_id);
     let manifest = std::fs::read(&assets.manifest_path).unwrap();
     assert_eq!(format!("sha256:{}", hex_sha256(&manifest)), assets.manifest_digest);
-    let gz = std::fs::read(assets.layer_path(&assets.layers[1]).unwrap()).unwrap();
+    let gz = std::fs::read(assets.ensure_layer_gz(&assets.layers[1]).unwrap().unwrap()).unwrap();
     let mut dec = flate2::read::GzDecoder::new(&gz[..]);
     let mut raw = Vec::new();
     dec.read_to_end(&mut raw).unwrap();

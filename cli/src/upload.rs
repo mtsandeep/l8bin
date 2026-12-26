@@ -136,16 +136,19 @@ pub async fn upload_image(
         if needed == total_layers && total_layers > 0 {
             if !ci_mode {
                 println!("  🔍 Checking litebin master — 0 of {total_layers} layers already there, sending full image");
-                println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(tar_path)));
+            }
+            let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
+            if !ci_mode {
+                println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(&gz_path)));
                 let label = match target.mode.as_str() {
                     "direct" => "direct to agent",
                     "relay" => "via master (relay)",
                     _ => "to master",
                 };
-                eprintln!("  {} Uploading {} ({})", "↑".dimmed(), label, tar_path.display());
+                eprintln!("  {} Uploading {} ({})", "↑".dimmed(), label, gz_path.display());
             }
             let image_id =
-                chunked_upload(&upload_client, &base, &target, tar_path, ci_mode, Scope::Tar, !ci_mode).await?;
+                chunked_upload(&upload_client, &base, &target, &gz_path, ci_mode, Scope::Tar, !ci_mode).await?;
             if !ci_mode {
                 println!("  {} Upload complete", "✓".green());
             }
@@ -158,16 +161,25 @@ pub async fn upload_image(
                 total_layers,
                 needed
             );
-            let total_bytes = artifacts_size(assets, &plan.artifacts);
-            if needed == 0 {
-                println!("  ⏭️  Skipping layers (0 needed)");
-                println!("  ↑  Updating image config + manifest ({})", HumanBytes(total_bytes));
-            } else {
-                println!("  🗜️  Compressed required layers — {}", HumanBytes(total_bytes));
-                println!("  ↑  Uploading {needed} layers + config + manifest");
+        }
+        let materialized = materialize_artifacts(assets, &plan.artifacts);
+        if let Ok(ref files) = materialized {
+            let total_bytes: u64 = files.iter().filter_map(|(_, p)| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+            if !ci_mode {
+                if needed == 0 {
+                    println!("  ⏭️  Skipping layers (0 needed)");
+                    println!("  ↑  Updating image config + manifest ({})", HumanBytes(total_bytes));
+                } else {
+                    println!("  🗜️  Compressed required layers — {}", HumanBytes(total_bytes));
+                    println!("  ↑  Uploading {needed} layers + config + manifest");
+                }
             }
         }
-        match upload_artifacts(&upload_client, &base, &target, assets, &plan.artifacts, ci_mode).await {
+        let incremental_result = match materialized {
+            Ok(files) => upload_artifacts(&upload_client, &base, &target, &files, ci_mode).await,
+            Err(e) => Err(e),
+        };
+        match incremental_result {
             Ok(resolved) => {
                 if !ci_mode {
                     println!("  {} Upload complete", "✓".green());
@@ -183,12 +195,13 @@ pub async fn upload_image(
                     auth::request_upload_target(client, server, project_id, image_id, node_id, mode.hint(), None)
                         .await?;
                 let (upload_client, base) = resolve_target_client(client, server, &fresh)?;
+                let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
                 if !ci_mode {
-                    println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(tar_path)));
+                    println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(&gz_path)));
                     println!("  ↑  Uploading full image");
                 }
                 let resolved =
-                    chunked_upload(&upload_client, &base, &fresh, tar_path, ci_mode, Scope::Tar, !ci_mode).await?;
+                    chunked_upload(&upload_client, &base, &fresh, &gz_path, ci_mode, Scope::Tar, !ci_mode).await?;
                 if !ci_mode {
                     println!("  {} Upload complete", "✓".green());
                 }
@@ -199,45 +212,69 @@ pub async fn upload_image(
 
     if !ci_mode {
         println!("  🔍 Checking litebin master — layer data unavailable, sending full image");
-        println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(tar_path)));
+    }
+    let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
+    if !ci_mode {
+        println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(&gz_path)));
         let label = match target.mode.as_str() {
             "direct" => "direct to agent",
             "relay" => "via master (relay)",
             _ => "to master",
         };
-        eprintln!("  {} Uploading {} ({})", "↑".dimmed(), label, tar_path.display());
+        eprintln!("  {} Uploading {} ({})", "↑".dimmed(), label, gz_path.display());
     }
 
-    let image_id = chunked_upload(&upload_client, &base, &target, tar_path, ci_mode, Scope::Tar, !ci_mode).await?;
+    let image_id = chunked_upload(&upload_client, &base, &target, &gz_path, ci_mode, Scope::Tar, !ci_mode).await?;
     if !ci_mode {
         println!("  {} Upload complete", "✓".green());
     }
     Ok(UploadHandle { image_id, node_id: target.node_id.clone() })
 }
 
-/// Total bytes of the compressed files for the given artifacts.
-fn artifacts_size(assets: &UploadAssets, artifacts: &[String]) -> u64 {
-    artifacts
-        .iter()
-        .filter_map(|d| artifact_path(assets, d))
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum()
+/// Remove a lazily created temporary `.tar.gz` when dropped.
+struct TempFileGuard(Option<std::path::PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Return a gzip-compressed path for `tar_path`, compressing lazily if needed.
+fn ensure_full_tar_gz(tar_path: &Path) -> Result<(std::path::PathBuf, TempFileGuard)> {
+    if tar_path.extension().and_then(|e| e.to_str()) == Some("gz") {
+        return Ok((tar_path.to_path_buf(), TempFileGuard(None)));
+    }
+    let gz_name = format!("{}.gz", tar_path.file_name().unwrap_or_default().to_string_lossy());
+    let gz_path = tar_path.with_file_name(gz_name);
+    litebin_common::image_layout::gzip_file(tar_path, &gz_path)
+        .with_context(|| format!("failed to compress image tar: {}", tar_path.display()))?;
+    Ok((gz_path.clone(), TempFileGuard(Some(gz_path))))
 }
 
 fn tar_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-/// Local file for an artifact digest: config JSON, OCI manifest JSON, or a gzipped layer.
-fn artifact_path<'a>(assets: &'a UploadAssets, digest: &str) -> Option<&'a Path> {
-    if digest == assets.image_id {
-        return Some(assets.config_path.as_path());
+/// Resolve (and lazily gzip-compress) only the artifacts the server requested.
+fn materialize_artifacts(assets: &UploadAssets, artifacts: &[String]) -> Result<Vec<(String, std::path::PathBuf)>> {
+    let mut out = Vec::with_capacity(artifacts.len());
+    for digest in artifacts {
+        let path = if digest == &assets.image_id {
+            assets.config_path.clone()
+        } else if digest == &assets.manifest_digest {
+            assets.manifest_path.clone()
+        } else {
+            assets
+                .ensure_layer_gz(digest)
+                .with_context(|| format!("failed to compress layer {digest}"))?
+                .with_context(|| format!("no local file for artifact {digest}"))?
+        };
+        out.push((digest.clone(), path));
     }
-    if digest == assets.manifest_digest {
-        return Some(assets.manifest_path.as_path());
-    }
-    assets.layer_path(digest).map(|p| p.as_path())
+    Ok(out)
 }
 
 /// Upload every planned artifact under the layer token, then commit the image.
@@ -245,12 +282,10 @@ async fn upload_artifacts(
     client: &reqwest::Client,
     base: &str,
     target: &UploadTarget,
-    assets: &UploadAssets,
-    artifacts: &[String],
+    artifacts: &[(String, std::path::PathBuf)],
     ci_mode: bool,
 ) -> Result<String> {
-    for digest in artifacts {
-        let path = artifact_path(assets, digest).with_context(|| format!("no local file for artifact {digest}"))?;
+    for (digest, path) in artifacts {
         chunked_upload(client, base, target, path, ci_mode, Scope::Blob(digest.as_str()), true).await?;
     }
     commit(client, base, &target.token).await

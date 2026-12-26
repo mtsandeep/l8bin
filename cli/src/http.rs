@@ -8,6 +8,7 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
@@ -45,9 +46,14 @@ impl Resolve for LocalhostAware {
     }
 }
 
-/// `reqwest::Client::builder()` with the CLI's resolver applied.
+/// `reqwest::Client::builder()` with the CLI's resolver and conservative
+/// keep-alive settings so idle sockets closed during interactive prompts
+/// aren't reused.
 pub fn builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().dns_resolver(Arc::new(LocalhostAware))
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(LocalhostAware))
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
 }
 
 /// `reqwest::Client::new()` with the CLI's resolver applied.

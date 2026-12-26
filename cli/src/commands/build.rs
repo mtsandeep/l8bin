@@ -274,9 +274,14 @@ pub(crate) async fn run(args: BuildArgs, ci_mode: &CiMode, out: &Out) -> Result<
     }
 
     if let Some(dest) = args.keep_tar {
-        std::fs::copy(&tar_path, &dest).with_context(|| format!("failed to copy tar to {}", dest.display()))?;
+        if tar_path.extension().and_then(|e| e.to_str()) == Some("gz") {
+            std::fs::copy(&tar_path, &dest).with_context(|| format!("failed to copy tar to {}", dest.display()))?;
+        } else {
+            litebin_common::image_layout::gzip_file(&tar_path, &dest)
+                .with_context(|| format!("failed to compress tar to {}", dest.display()))?;
+        }
     }
-    let _ = std::fs::remove_file(&tar_path);
+    image.cleanup();
 
     let duration_secs = started.elapsed().as_secs();
     out.ok(&BuildOutcome {

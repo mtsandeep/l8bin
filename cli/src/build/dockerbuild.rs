@@ -123,7 +123,6 @@ fn parse_docker_summary(output: &str) -> Option<String> {
 pub(super) fn save_tar(image_tag: &str) -> Result<SavedImage> {
     let safe_name = image_tag.replace(['/', ':'], "-");
     let tar_path = std::env::temp_dir().join(format!("l8b-{}.tar", safe_name));
-    let gz_path = std::env::temp_dir().join(format!("l8b-{}.tar.gz", safe_name));
     let tar_path_str = tar_path.to_string_lossy().to_string();
 
     // Use the tag as the image reference — docker save/load preserves tags,
@@ -142,15 +141,9 @@ pub(super) fn save_tar(image_tag: &str) -> Result<SavedImage> {
 
     let image_size = std::fs::metadata(&tar_path)?.len();
 
-    // Compress with gzip (using flate2 — cross-platform, no external tool needed)
-    let tar_file = std::fs::File::open(&tar_path)?;
-    let gz_file = std::fs::File::create(&gz_path)?;
-    let mut encoder = flate2::write::GzEncoder::new(gz_file, flate2::Compression::default());
-    std::io::copy(&mut std::io::BufReader::new(tar_file), &mut encoder)?;
-    encoder.finish()?;
-
     // Carve layer/config/manifest assets for the incremental upload path.
-    // Unsupported save layouts just mean full-tar upload.
+    // Neither the full tar nor the layers are compressed here — upload compresses
+    // only what the target node actually needs.
     let assets_dir = std::env::temp_dir().join(format!("l8b-{}-assets", safe_name));
     let _ = std::fs::remove_dir_all(&assets_dir);
     let assets = match litebin_common::image_layout::prepare_upload_assets(&tar_path, &assets_dir) {
@@ -162,10 +155,7 @@ pub(super) fn save_tar(image_tag: &str) -> Result<SavedImage> {
         }
     };
 
-    // Remove uncompressed tar
-    let _ = std::fs::remove_file(&tar_path);
-
-    Ok(SavedImage { path: gz_path.to_string_lossy().to_string(), image_id, image_size, assets })
+    Ok(SavedImage { path: tar_path.to_string_lossy().to_string(), image_id, image_size, assets })
 }
 
 pub(super) fn ensure_buildkit(quiet: bool, ci_mode: bool) -> Result<String> {
