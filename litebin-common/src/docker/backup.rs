@@ -7,10 +7,9 @@ use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveConta
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 
 use super::DockerManager;
-use crate::image_layout::{ImageManifest, capture_image_sync};
+use crate::image_layout::{ImageManifest, capture_image_stream_sync};
 
 const BACKUP_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const INIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -60,14 +59,10 @@ fn write_cached_image_meta(cache_root: &Path, captured: &RusticCapturedImage) ->
     Ok(())
 }
 
-/// Remove cached image metadata, orphaned OCI blobs, and stale `index.json`
-/// descriptors not referenced by `keep`.
-fn prune_image_cache(cache_root: &Path, keep: &[RusticCapturedImage]) {
-    let keep_refs: HashSet<&str> = keep.iter().map(|img| img.image_ref.as_str()).collect();
-    let keep_manifests: HashSet<&str> = keep.iter().map(|img| img.manifest_digest.as_str()).collect();
+fn collect_referenced_blobs(cache_root: &Path, images: &[RusticCapturedImage]) -> HashSet<String> {
     let mut keep_blobs: HashSet<String> = HashSet::new();
     let blobs_dir = cache_root.join("blobs").join("sha256");
-    for img in keep {
+    for img in images {
         if let Some(manifest_hex) = img.manifest_digest.strip_prefix("sha256:") {
             keep_blobs.insert(manifest_hex.to_string());
             if let Ok(bytes) = std::fs::read(blobs_dir.join(manifest_hex))
@@ -84,6 +79,38 @@ fn prune_image_cache(cache_root: &Path, keep: &[RusticCapturedImage]) {
             }
         }
     }
+    keep_blobs
+}
+
+/// Total size of blobs in this project's cache directory that are not referenced
+/// by `keep_hits` (and will therefore be pruned after capturing pending images).
+fn reclaimable_cache_bytes(cache_root: &Path, keep_hits: &[RusticCapturedImage]) -> u64 {
+    let keep_blobs = collect_referenced_blobs(cache_root, keep_hits);
+    let blobs_dir = cache_root.join("blobs").join("sha256");
+    let Ok(entries) = std::fs::read_dir(&blobs_dir) else { return 0 };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if keep_blobs.contains(name_str.as_ref()) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Remove cached image metadata, orphaned OCI blobs, stale `.tmp-*` files,
+/// and stale `index.json` descriptors not referenced by `keep`.
+fn prune_image_cache(cache_root: &Path, keep: &[RusticCapturedImage]) {
+    let keep_refs: HashSet<&str> = keep.iter().map(|img| img.image_ref.as_str()).collect();
+    let keep_manifests: HashSet<&str> = keep.iter().map(|img| img.manifest_digest.as_str()).collect();
+    let keep_blobs = collect_referenced_blobs(cache_root, keep);
+    let blobs_dir = cache_root.join("blobs").join("sha256");
     if let Ok(entries) = std::fs::read_dir(cache_root.join("meta")) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -99,7 +126,7 @@ fn prune_image_cache(cache_root: &Path, keep: &[RusticCapturedImage]) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if !keep_blobs.contains(name_str.as_ref()) {
+            if name_str.starts_with(".tmp-") || !keep_blobs.contains(name_str.as_ref()) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -332,9 +359,6 @@ impl DockerManager {
             .ok_or_else(|| anyhow::anyhow!("projects host directory unknown on this node"))?
             .to_string();
         let host_projects_root = host_projects_dir.trim_end_matches('/').to_string();
-        let spool_name = format!(".l8b-backup-images-{:x}{:x}", rand::random::<u64>(), rand::random::<u32>());
-        let spool_path = crate::types::projects_dir().join(&spool_name);
-        let spool_host = format!("{host_projects_root}/{spool_name}");
         // Persistent per-project OCI layout: unchanged images skip the docker export
         // entirely and rustic's parent-snapshot walk reuses their (stable-mtime) files.
         let cache_rel = format!("{}/{}", IMAGE_CACHE_DIR, crate::export::tree::slug(&spec.project_id));
@@ -343,93 +367,104 @@ impl DockerManager {
         tokio::fs::create_dir_all(&cache_path)
             .await
             .map_err(|e| anyhow::anyhow!("creating image cache failed: {e}"))?;
-        tokio::fs::create_dir_all(&spool_path)
+
+        // Partition refs: cache hits (meta + all blobs intact) skip the export.
+        let mut slots: Vec<Option<RusticCapturedImage>> = vec![None; image_refs.len()];
+        let mut pending: Vec<(usize, String)> = Vec::new();
+        let mut cached = 0usize;
+        for (index, image_ref) in image_refs.iter().enumerate() {
+            if let Some(meta) = read_cached_image(&cache_path, image_ref) {
+                slots[index] = Some(meta);
+                cached += 1;
+            } else {
+                pending.push((index, image_ref.clone()));
+            }
+        }
+        if !pending.is_empty() {
+            let pending_refs: Vec<String> = pending.iter().map(|(_, r)| r.clone()).collect();
+            let keep_hits: Vec<RusticCapturedImage> = slots.iter().flatten().cloned().collect();
+            let reclaimable = reclaimable_cache_bytes(&cache_path, &keep_hits);
+            self.preflight_image_spool(&pending_refs, &cache_host, reclaimable).await?;
+        }
+        for (index, image_ref) in &pending {
+            let captured = self.stream_capture_image(image_ref, &cache_path, Some(STAGE_BUFFER_MIN)).await?;
+            write_cached_image_meta(&cache_path, &captured)?;
+            slots[*index] = Some(captured);
+        }
+        let captured_images: Vec<RusticCapturedImage> = slots.into_iter().flatten().collect();
+        prune_image_cache(&cache_path, &captured_images);
+
+        let args = vec![
+            "backup".to_string(),
+            "--as-path".to_string(),
+            "/images".to_string(),
+            "--host".to_string(),
+            "litebin".to_string(),
+            "--tag".to_string(),
+            format!("litebin:images-for={}", spec.parent_snapshot_id),
+            "--json".to_string(),
+            "/images".to_string(),
+        ];
+        let binds = vec![format!("{cache_host}:/images:ro")];
+        let script = self.rustic_script(&spec.repository, &spec.password);
+        let (exit_code, output) =
+            self.run_rustic_container(args, binds, script, BACKUP_TIMEOUT, "rustic image backup").await?;
+        if exit_code != 0 {
+            anyhow::bail!("rustic image backup failed (exit {exit_code}): {}", output.trim());
+        }
+        let result = parse_rustic_json(&output)?;
+        Ok(RusticImagesBackupResult {
+            images_snapshot_id: result.snapshot_id,
+            captured_new: image_refs.len() - cached,
+            cached_reused: cached,
+            captured_images,
+        })
+    }
+
+    async fn stream_capture_image(
+        &self,
+        image_ref: &str,
+        images_root: &Path,
+        min_free_bytes: Option<u64>,
+    ) -> anyhow::Result<RusticCapturedImage> {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, String>>(8);
+        let root = images_root.to_path_buf();
+        let reference = image_ref.to_string();
+        let capture_task = tokio::task::spawn_blocking(move || {
+            let reader = ChannelReader { rx, current: bytes::Bytes::new(), pos: 0 };
+            capture_image_stream_sync(reader, &reference, &root, min_free_bytes)
+        });
+
+        let mut stream = self.docker.export_image(image_ref);
+        let mut send_err: Option<anyhow::Error> = None;
+        while let Some(chunk) = stream.next().await {
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!("exporting image {image_ref} failed: {e}");
+                    let _ = tx.send(Err(msg.clone())).await;
+                    send_err = Some(anyhow::anyhow!(msg));
+                    break;
+                }
+            };
+            if tx.send(Ok(bytes)).await.is_err() {
+                break;
+            }
+        }
+        drop(tx);
+
+        let captured = capture_task
             .await
-            .map_err(|e| anyhow::anyhow!("creating image backup spool failed: {e}"))?;
-
-        let outcome = async {
-            // Partition refs: cache hits (meta + all blobs intact) skip the export.
-            let mut slots: Vec<Option<RusticCapturedImage>> = vec![None; image_refs.len()];
-            let mut pending: Vec<(usize, String)> = Vec::new();
-            let mut cached = 0usize;
-            for (index, image_ref) in image_refs.iter().enumerate() {
-                if let Some(meta) = read_cached_image(&cache_path, image_ref) {
-                    slots[index] = Some(meta);
-                    cached += 1;
-                } else {
-                    pending.push((index, image_ref.clone()));
-                }
-            }
-            if !pending.is_empty() {
-                let pending_refs: Vec<String> = pending.iter().map(|(_, r)| r.clone()).collect();
-                self.preflight_image_spool(&pending_refs, &spool_host).await?;
-            }
-            for (index, image_ref) in &pending {
-                let save_tar = spool_path.join(format!("image-{index}-{:x}.tar", rand::random::<u64>()));
-                let mut file = tokio::fs::File::create(&save_tar)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("creating image export file failed: {e}"))?;
-                let mut stream = self.docker.export_image(image_ref);
-                while let Some(chunk) = stream.next().await {
-                    let bytes = chunk.map_err(|e| anyhow::anyhow!("exporting image {image_ref} failed: {e}"))?;
-                    file.write_all(&bytes).await.map_err(|e| anyhow::anyhow!("writing image export failed: {e}"))?;
-                }
-                file.flush().await.map_err(|e| anyhow::anyhow!("flushing image export failed: {e}"))?;
-                drop(file);
-
-                let tar_path = save_tar.clone();
-                let root = cache_path.clone();
-                let reference = image_ref.clone();
-                let captured = tokio::task::spawn_blocking(move || capture_image_sync(&tar_path, &reference, &root))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("image capture task failed: {e}"))?
-                    .map_err(|e| anyhow::anyhow!("capturing image {image_ref} failed: {e}"))?;
-                if let Err(error) = tokio::fs::remove_file(&save_tar).await {
-                    tracing::warn!(image_ref = %image_ref, error = %error, "failed to remove image export file");
-                }
-                let public = RusticCapturedImage {
-                    image_ref: captured.image_ref,
-                    manifest_digest: captured.manifest_digest,
-                    layers: captured.layers,
-                };
-                write_cached_image_meta(&cache_path, &public)?;
-                slots[*index] = Some(public);
-            }
-            let captured_images: Vec<RusticCapturedImage> = slots.into_iter().flatten().collect();
-            prune_image_cache(&cache_path, &captured_images);
-
-            let args = vec![
-                "backup".to_string(),
-                "--as-path".to_string(),
-                "/images".to_string(),
-                "--host".to_string(),
-                "litebin".to_string(),
-                "--tag".to_string(),
-                format!("litebin:images-for={}", spec.parent_snapshot_id),
-                "--json".to_string(),
-                "/images".to_string(),
-            ];
-            let binds = vec![format!("{cache_host}:/images:ro")];
-            let script = self.rustic_script(&spec.repository, &spec.password);
-            let (exit_code, output) =
-                self.run_rustic_container(args, binds, script, BACKUP_TIMEOUT, "rustic image backup").await?;
-            if exit_code != 0 {
-                anyhow::bail!("rustic image backup failed (exit {exit_code}): {}", output.trim());
-            }
-            let result = parse_rustic_json(&output)?;
-            Ok::<RusticImagesBackupResult, anyhow::Error>(RusticImagesBackupResult {
-                images_snapshot_id: result.snapshot_id,
-                captured_new: image_refs.len() - cached,
-                cached_reused: cached,
-                captured_images,
-            })
+            .map_err(|e| anyhow::anyhow!("image capture task failed: {e}"))?
+            .map_err(|e| anyhow::anyhow!("capturing image {image_ref} failed: {e}"))?;
+        if let Some(err) = send_err {
+            return Err(err);
         }
-        .await;
-
-        if let Err(error) = tokio::fs::remove_dir_all(&spool_path).await {
-            tracing::warn!(spool = %spool_path.display(), error = %error, "failed to remove image backup spool");
-        }
-        outcome
+        Ok(RusticCapturedImage {
+            image_ref: captured.image_ref,
+            manifest_digest: captured.manifest_digest,
+            layers: captured.layers,
+        })
     }
 
     /// Capture uploaded images into an OCI layout under `images_root`.
@@ -437,42 +472,15 @@ impl DockerManager {
         &self,
         image_refs: &[String],
         images_root: &Path,
-        spool_dir: &Path,
+        _spool_dir: &Path,
     ) -> anyhow::Result<Vec<RusticCapturedImage>> {
         let image_refs = validate_image_refs(image_refs)?;
         tokio::fs::create_dir_all(images_root)
             .await
             .map_err(|e| anyhow::anyhow!("creating image layout failed: {e}"))?;
-        tokio::fs::create_dir_all(spool_dir).await.map_err(|e| anyhow::anyhow!("creating image spool failed: {e}"))?;
         let mut captured_images = Vec::with_capacity(image_refs.len());
-        for (index, image_ref) in image_refs.iter().enumerate() {
-            let save_tar = spool_dir.join(format!("image-{index}-{:x}.tar", rand::random::<u64>()));
-            let mut file = tokio::fs::File::create(&save_tar)
-                .await
-                .map_err(|e| anyhow::anyhow!("creating image export file failed: {e}"))?;
-            let mut stream = self.docker.export_image(image_ref);
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|e| anyhow::anyhow!("exporting image {image_ref} failed: {e}"))?;
-                file.write_all(&bytes).await.map_err(|e| anyhow::anyhow!("writing image export failed: {e}"))?;
-            }
-            file.flush().await.map_err(|e| anyhow::anyhow!("flushing image export failed: {e}"))?;
-            drop(file);
-
-            let tar_path = save_tar.clone();
-            let root = images_root.to_path_buf();
-            let reference = image_ref.clone();
-            let captured = tokio::task::spawn_blocking(move || capture_image_sync(&tar_path, &reference, &root))
-                .await
-                .map_err(|e| anyhow::anyhow!("image capture task failed: {e}"))?
-                .map_err(|e| anyhow::anyhow!("capturing image {image_ref} failed: {e}"))?;
-            if let Err(error) = tokio::fs::remove_file(&save_tar).await {
-                tracing::warn!(image_ref = %image_ref, error = %error, "failed to remove image export file");
-            }
-            captured_images.push(RusticCapturedImage {
-                image_ref: captured.image_ref,
-                manifest_digest: captured.manifest_digest,
-                layers: captured.layers,
-            });
+        for image_ref in &image_refs {
+            captured_images.push(self.stream_capture_image(image_ref, images_root, Some(STAGE_BUFFER_MIN)).await?);
         }
         Ok(captured_images)
     }
@@ -483,10 +491,15 @@ impl DockerManager {
         if image_refs.is_empty() {
             return Ok(());
         }
-        self.preflight_image_spool(&image_refs, host_dir).await
+        self.preflight_image_spool(&image_refs, host_dir, 0).await
     }
 
-    async fn preflight_image_spool(&self, image_refs: &[String], spool_host: &str) -> anyhow::Result<()> {
+    async fn preflight_image_spool(
+        &self,
+        image_refs: &[String],
+        target_host: &str,
+        reclaimable_bytes: u64,
+    ) -> anyhow::Result<()> {
         let mut data_bytes = 0u64;
         for image_ref in image_refs {
             let info = self
@@ -503,11 +516,11 @@ impl DockerManager {
         if data_bytes == 0 {
             return Ok(());
         }
-        let data_bytes = data_bytes.saturating_mul(2);
-        let required = data_bytes.saturating_add(STAGE_BUFFER_MIN);
+        let net_bytes = data_bytes.saturating_sub(reclaimable_bytes);
+        let required = net_bytes.saturating_add(STAGE_BUFFER_MIN);
         let (code, output) = self
             .run_busybox(
-                vec![format!("{spool_host}:/spool:rw")],
+                vec![format!("{target_host}:/spool:rw")],
                 "df -Pk /spool | tail -1 | awk '{print $4}'",
                 "image backup preflight",
             )
@@ -519,6 +532,16 @@ impl DockerManager {
             output.lines().map(str::trim).rfind(|line| !line.is_empty()).and_then(|v| v.parse().ok()).unwrap_or(0);
         let free_bytes = free_kb.saturating_mul(1024);
         if free_bytes < required {
+            if reclaimable_bytes > 0 {
+                anyhow::bail!(
+                    "insufficient image backup space: need {} ({} images - {} existing cache + {} buffer), free {}",
+                    human_bytes(required),
+                    human_bytes(data_bytes),
+                    human_bytes(reclaimable_bytes),
+                    human_bytes(STAGE_BUFFER_MIN),
+                    human_bytes(free_bytes)
+                );
+            }
             anyhow::bail!(
                 "insufficient image backup space: need {} ({} images + {} buffer), free {}",
                 human_bytes(required),
@@ -974,6 +997,34 @@ impl DockerManager {
     }
 }
 
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
+    current: bytes::Bytes,
+    pos: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.pos < self.current.len() {
+                let remaining = &self.current[self.pos..];
+                let n = remaining.len().min(buf.len());
+                buf[..n].copy_from_slice(&remaining[..n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    self.current = chunk;
+                    self.pos = 0;
+                }
+                Some(Err(err)) => return Err(std::io::Error::other(err)),
+                None => return Ok(0),
+            }
+        }
+    }
+}
+
 fn stage_volume_specs(named_volumes: &[String]) -> Vec<(usize, String)> {
     named_volumes
         .iter()
@@ -1124,6 +1175,46 @@ mod tests {
         assert_eq!(pruned.manifests.len(), 1);
         assert_eq!(pruned.manifests[0].digest, format!("sha256:{keep_manifest}"));
         assert!(!root.join("blobs/sha256").join(&drop_manifest).exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reclaimable_cache_bytes_excludes_kept_hit_blobs() {
+        use crate::image_layout::{Descriptor, MEDIA_TYPE_MANIFEST};
+
+        let root =
+            std::env::temp_dir().join(format!("l8b-reclaim-{:x}{:x}", rand::random::<u64>(), rand::random::<u32>()));
+        let blobs = root.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let kept_layer = "a".repeat(64);
+        let old_layer = "b".repeat(64);
+        let kept_cfg = "c".repeat(64);
+        let desc = |hex: &str| Descriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar".to_string(),
+            digest: format!("sha256:{hex}"),
+            size: 10,
+            annotations: Default::default(),
+        };
+        let manifest = crate::image_layout::ImageManifest {
+            schema_version: 2,
+            media_type: MEDIA_TYPE_MANIFEST.to_string(),
+            config: desc(&kept_cfg),
+            layers: vec![desc(&kept_layer)],
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_hex = crate::image_layout::hex_sha256(&manifest_bytes);
+        std::fs::write(blobs.join(&manifest_hex), &manifest_bytes).unwrap();
+        std::fs::write(blobs.join(&kept_cfg), b"cfg").unwrap();
+        std::fs::write(blobs.join(&kept_layer), b"0123456789").unwrap();
+        std::fs::write(blobs.join(&old_layer), b"old-layer-bytes!!").unwrap(); // 17 bytes
+        std::fs::write(blobs.join(".tmp-stale"), b"12345").unwrap(); // 5 bytes
+
+        let hit = RusticCapturedImage {
+            image_ref: format!("sha256:{}", "1".repeat(64)),
+            manifest_digest: format!("sha256:{manifest_hex}"),
+            layers: vec![format!("sha256:{kept_layer}")],
+        };
+        assert_eq!(reclaimable_cache_bytes(&root, &[hit]), 22);
         std::fs::remove_dir_all(&root).ok();
     }
 }

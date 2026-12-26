@@ -302,3 +302,94 @@ fn gzipped_oci_hydrate_and_partial_tar_matches_diff_ids() {
     assets.cleanup();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stream_capture_legacy_and_dedupes_shared_layers() {
+    let dir = tmp();
+    let images = dir.join("images");
+    let base = layer_tar("stream-base");
+    let app1 = layer_tar("stream-app-one");
+    let app2 = layer_tar("stream-app-two");
+
+    let save1 = dir.join("save1.tar");
+    let cfg1 = legacy_save_tar(&save1, &[base.clone(), app1.clone()]);
+    let cap1 = capture_image_stream_sync(std::fs::File::open(&save1).unwrap(), "sha256:img1", &images, None).unwrap();
+    assert!(images.join(OCI_BLOBS_DIR).join(&cfg1).exists());
+    assert_eq!(cap1.layers.len(), 2);
+
+    let save2 = dir.join("save2.tar");
+    legacy_save_tar(&save2, &[base.clone(), app2.clone()]);
+    let cap2 = capture_image_stream_sync(std::fs::File::open(&save2).unwrap(), "sha256:img2", &images, None).unwrap();
+    assert_eq!(cap2.layers[0], cap1.layers[0]);
+    assert_ne!(cap1.manifest_digest, cap2.manifest_digest);
+
+    // 3 unique layers + 2 configs + 2 manifests, no stray .tmp-* files.
+    let blobs: Vec<_> = std::fs::read_dir(images.join(OCI_BLOBS_DIR)).unwrap().flatten().collect();
+    assert_eq!(blobs.len(), 3 + 2 + 2);
+    assert!(!blobs.iter().any(|e| e.file_name().to_string_lossy().starts_with(".tmp-")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stream_capture_oci_with_manifest_last_and_skips_existing_blob() {
+    let dir = tmp();
+    let images = dir.join("images");
+    let layer = layer_tar("manifest-last");
+    let layer_hex = hex_sha256(&layer);
+    let diff_ids = vec![format!("sha256:{layer_hex}")];
+    let config = config_json(&diff_ids);
+    let config_hex = hex_sha256(&config);
+
+    // Build an OCI save tar with layer + config FIRST and manifest.json LAST.
+    let save = dir.join("late-manifest.tar");
+    let mut builder = tar::Builder::new(std::fs::File::create(&save).unwrap());
+    write_member(&mut builder, "oci-layout", OCI_LAYOUT_JSON.as_bytes());
+    write_member(&mut builder, &format!("blobs/sha256/{layer_hex}"), &layer);
+    write_member(&mut builder, &format!("blobs/sha256/{config_hex}"), &config);
+    let docker_manifest = serde_json::json!([{
+        "Config": format!("blobs/sha256/{config_hex}"),
+        "RepoTags": null,
+        "Layers": [format!("blobs/sha256/{layer_hex}")]
+    }]);
+    write_member(&mut builder, OCI_MANIFEST_FILE, &serde_json::to_vec(&docker_manifest).unwrap());
+    builder.finish().unwrap();
+
+    // Pre-populate the layer blob and record its mtime so we verify it is skipped.
+    let blob_dir = images.join(OCI_BLOBS_DIR);
+    std::fs::create_dir_all(&blob_dir).unwrap();
+    let existing_layer = blob_dir.join(&layer_hex);
+    std::fs::write(&existing_layer, &layer).unwrap();
+    let before_mtime = std::fs::metadata(&existing_layer).unwrap().modified().unwrap();
+
+    let cap = capture_image_stream_sync(std::fs::File::open(&save).unwrap(), "sha256:late", &images, None).unwrap();
+    assert_eq!(cap.layers, diff_ids);
+    let after_mtime = std::fs::metadata(&existing_layer).unwrap().modified().unwrap();
+    assert_eq!(before_mtime, after_mtime, "existing OCI blob must be skipped without rewriting");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn stream_capture_error_cleans_up_created_blobs() {
+    let dir = tmp();
+    let images = dir.join("images");
+    let layer = layer_tar("bad-diff");
+    let wrong_diff = vec![format!("sha256:{}", "0".repeat(64))];
+    let config = config_json(&wrong_diff);
+    let config_hex = hex_sha256(&config);
+    let save = dir.join("bad.tar");
+    let mut builder = tar::Builder::new(std::fs::File::create(&save).unwrap());
+    write_member(&mut builder, "layer0/layer.tar", &layer);
+    write_member(&mut builder, &format!("{config_hex}.json"), &config);
+    let docker_manifest = serde_json::json!([{
+        "Config": format!("{config_hex}.json"),
+        "RepoTags": null,
+        "Layers": ["layer0/layer.tar"]
+    }]);
+    write_member(&mut builder, OCI_MANIFEST_FILE, &serde_json::to_vec(&docker_manifest).unwrap());
+    builder.finish().unwrap();
+
+    assert!(capture_image_stream_sync(std::fs::File::open(&save).unwrap(), "sha256:bad", &images, None).is_err());
+    let blobs: Vec<_> = std::fs::read_dir(images.join(OCI_BLOBS_DIR)).unwrap().flatten().collect();
+    assert!(blobs.is_empty(), "failed stream capture must clean up newly created blobs");
+    std::fs::remove_dir_all(&dir).ok();
+}

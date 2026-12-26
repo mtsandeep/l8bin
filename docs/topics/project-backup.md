@@ -30,6 +30,23 @@ Notes:
 - Repository, password, tags, and whether to initialize the repository are supplied per job by the calling tool. LiteBin stores none of them.
 - There is no scheduler. Each backup is a single on-demand job.
 
+### Image backup disk space and preflight
+
+Uploaded images are **streamed directly** from `docker export` into `.l8b-image-cache/<project>/blobs/sha256/` in a single forward pass — no full temporary `save_tar` file is written to disk. Existing `blobs/sha256/<hex>` layers are skipped without rewriting, so peak extra disk usage during backup is **at most ~1×** the new image data (and **0** for unchanged cache hits).
+
+Before exporting pending (cache-miss) images, preflight checks free space on the cache filesystem:
+
+```text
+required = max(0, sum(pending_image_inspect_sizes) - reclaimable_project_cache) + 256 MiB
+```
+
+- **Why `1×` instead of a smaller factor (e.g. `0.5×` or `0.7×`):** `docker inspect`'s `.Size` always reports the **uncompressed** size. On **classic `overlay2`** (Docker Engine 28 and earlier), `docker export` outputs uncompressed layer tars (~`1.0×` of `info.size`). On **Docker Engine 29+ with the containerd image store** (`io.containerd.snapshotter.v1`), pulled/compressed layers are exported compressed (often `0.3×–0.5×` of `info.size`), *but* uncompressed local uploads or incompressible layers (weights, media, binaries) can still be `~1.0×`. Keeping `1×` avoids fragile driver-specific heuristics and guarantees safe headroom on every host.
+- **Why only `reclaimable_project_cache` is subtracted:** On a rebuilt image, old blobs remain in `.l8b-image-cache/<project>/` until `prune_image_cache` runs after capture (so shared base layers can be reused first). Preflight credits back **only** blobs in that same project's cache that are not referenced by kept cache-hit images — never another project's cache or images that must stay cached.
+- **Live safety floor during streaming:** While writing blobs, LiteBin checks available disk space every 16 MiB. If free space drops below **256 MiB**, the stream aborts cleanly and removes `.tmp-*` and any newly created blobs from that failed image so Docker and running apps are never starved of disk.
+- **Checking real export size vs `info.size`:** You can inspect your node's Docker driver with `docker info --format '{{.Driver}} | {{.DriverStatus}}'` and measure an image's actual exported size (without writing to disk) with `docker save <image_id> | wc -c`.
+
+**Planned enhancement (`skip_space_preflight`):** For tight containerd nodes where a user knows the compressed export fits even though `free < 1× sum(inspect.Size)`, a future opt-in `skip_space_preflight: bool` flag (default `false`) will bypass only the upfront `df -Pk` check and log a warning — **always keeping the 256 MiB live free-space floor active** during streaming.
+
 ## Master API
 
 All `/project-backup/*` routes accept a dashboard session or a backup-scoped deploy token.

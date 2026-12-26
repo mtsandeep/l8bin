@@ -141,6 +141,183 @@ pub fn capture_image_sync(save_tar: &Path, image_ref: &str, images_root: &Path) 
     Ok(captured)
 }
 
+const STREAM_METADATA_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+struct StreamedBlob {
+    hex: String,
+    size: u64,
+    gzip: bool,
+    /// True when this call created the final blob file (safe to delete if unreferenced or on error).
+    created_new: bool,
+}
+
+fn is_sha256_blob_member(member_name: &str) -> Option<&str> {
+    let hex = member_name.strip_prefix("blobs/sha256/")?;
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) { Some(hex) } else { None }
+}
+
+fn peek_gzip_file(path: &Path) -> anyhow::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut head = [0u8; 2];
+    let n = file.read(&mut head)?;
+    Ok(n >= 2 && head[0] == 0x1f && head[1] == 0x8b)
+}
+
+fn is_gzip_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+}
+
+/// Stream a `docker save` archive directly into the OCI blob store in a single
+/// forward pass without staging a full tar file on disk.
+///
+/// Works for both legacy (`<id>/layer.tar`) and OCI-layout (`blobs/sha256/<hex>`)
+/// archives, regardless of whether `manifest.json` appears before or after layers.
+/// Existing `blobs/sha256/<hex>` entries are skipped without rewriting disk.
+pub fn capture_image_stream_sync(
+    reader: impl Read,
+    image_ref: &str,
+    images_root: &Path,
+    min_free_bytes: Option<u64>,
+) -> anyhow::Result<CapturedImage> {
+    ensure_layout(images_root)?;
+    let blobs = images_root.join(OCI_BLOBS_DIR);
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut members: HashMap<String, StreamedBlob> = HashMap::new();
+    let mut created_hexes: Vec<String> = Vec::new();
+    let mut result_ok = false;
+
+    let outcome = (|| -> anyhow::Result<CapturedImage> {
+        let mut archive = tar::Archive::new(reader);
+        for entry_res in archive.entries()? {
+            let mut tar_entry = entry_res?;
+            if !tar_entry.header().entry_type().is_file() {
+                continue;
+            }
+            let raw = tar_entry.path()?.to_string_lossy().into_owned();
+            let member_name = normalize_member(&raw).to_string();
+
+            if member_name == OCI_MANIFEST_FILE {
+                if tar_entry.size() > STREAM_METADATA_MAX_BYTES {
+                    anyhow::bail!("{OCI_MANIFEST_FILE} exceeds size limit");
+                }
+                let mut buf = Vec::with_capacity(usize::try_from(tar_entry.size())?);
+                tar_entry.read_to_end(&mut buf)?;
+                manifest_bytes = Some(buf);
+                continue;
+            }
+
+            if matches!(member_name.as_str(), OCI_LAYOUT_FILE | OCI_INDEX_FILE | "repositories" | "VERSION")
+                || member_name.ends_with("/VERSION")
+                || member_name.ends_with("/json")
+            {
+                continue;
+            }
+
+            if let Some(hex) = is_sha256_blob_member(&member_name) {
+                let hex = hex.to_string();
+                let existing = blobs.join(&hex);
+                if existing.is_file() {
+                    let size = std::fs::metadata(&existing)?.len();
+                    let gzip = peek_gzip_file(&existing)?;
+                    members.entry(member_name).or_insert(StreamedBlob { hex, size, gzip, created_new: false });
+                    continue;
+                }
+            }
+
+            let streamed = copy_reader_to_blob_tracked(&mut tar_entry, &blobs, min_free_bytes)?;
+            if streamed.created_new {
+                created_hexes.push(streamed.hex.clone());
+            }
+            members.entry(member_name).or_insert(streamed);
+        }
+
+        let manifest_raw =
+            manifest_bytes.ok_or_else(|| anyhow::anyhow!("docker save archive has no {OCI_MANIFEST_FILE}"))?;
+        let entries: Vec<DockerSaveEntry> = serde_json::from_slice(&manifest_raw)?;
+        let entry = entries.into_iter().next().ok_or_else(|| anyhow::anyhow!("empty {OCI_MANIFEST_FILE}"))?;
+
+        let config_name = normalize_member(&entry.config);
+        let config_blob = members
+            .get(config_name)
+            .ok_or_else(|| anyhow::anyhow!("docker save archive is missing config member '{}'", entry.config))?;
+        let config_bytes = std::fs::read(blobs.join(&config_blob.hex))?;
+        let config: ImageConfig = serde_json::from_slice(&config_bytes)?;
+        if config.rootfs.diff_ids.len() != entry.layers.len() {
+            anyhow::bail!(
+                "config lists {} diffIDs but the archive has {} layers",
+                config.rootfs.diff_ids.len(),
+                entry.layers.len()
+            );
+        }
+        let config_hex = config_blob.hex.clone();
+
+        let mut keep_hexes: HashSet<String> = HashSet::new();
+        keep_hexes.insert(config_hex.clone());
+
+        let mut layers = Vec::with_capacity(entry.layers.len());
+        for (i, member) in entry.layers.iter().enumerate() {
+            let member_name = normalize_member(member);
+            let streamed = members
+                .get(member_name)
+                .ok_or_else(|| anyhow::anyhow!("docker save archive is missing member '{member}'"))?;
+            let diff_id = &config.rootfs.diff_ids[i];
+            let diff_hex = diff_id.strip_prefix("sha256:").unwrap_or(diff_id);
+            if !streamed.gzip && streamed.hex != diff_hex {
+                anyhow::bail!("layer '{member}' digest {} does not match diffID {diff_hex}", streamed.hex);
+            }
+            let media_type = if streamed.gzip { MEDIA_TYPE_LAYER_TAR_GZIP } else { MEDIA_TYPE_LAYER_TAR };
+            keep_hexes.insert(streamed.hex.clone());
+            layers.push(Descriptor {
+                media_type: media_type.to_string(),
+                digest: format!("sha256:{}", streamed.hex),
+                size: streamed.size,
+                annotations: BTreeMap::new(),
+            });
+        }
+
+        let manifest = ImageManifest {
+            schema_version: 2,
+            media_type: MEDIA_TYPE_MANIFEST.to_string(),
+            config: Descriptor {
+                media_type: MEDIA_TYPE_CONFIG.to_string(),
+                digest: format!("sha256:{config_hex}"),
+                size: config_bytes.len() as u64,
+                annotations: BTreeMap::new(),
+            },
+            layers,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        let manifest_hex = hex_sha256(&manifest_bytes);
+        write_blob(&blobs, &manifest_hex, &manifest_bytes)?;
+        keep_hexes.insert(manifest_hex.clone());
+
+        let captured = CapturedImage {
+            image_ref: image_ref.to_string(),
+            config_digest: format!("sha256:{config_hex}"),
+            manifest_digest: format!("sha256:{manifest_hex}"),
+            manifest_size: manifest_bytes.len() as u64,
+            layers: config.rootfs.diff_ids,
+        };
+        add_to_index(images_root, &captured)?;
+
+        // Drop any newly created blobs that weren't referenced by config or layers.
+        for hex in &created_hexes {
+            if !keep_hexes.contains(hex) {
+                let _ = std::fs::remove_file(blobs.join(hex));
+            }
+        }
+        result_ok = true;
+        Ok(captured)
+    })();
+
+    if !result_ok {
+        for hex in &created_hexes {
+            let _ = std::fs::remove_file(blobs.join(hex));
+        }
+    }
+    outcome
+}
+
 /// Pack one stored image as a `docker load`-able bundle entry tar (OCI layout files +
 /// docker-compat `manifest.json`), holding only that image's blobs.
 pub fn write_image_bundle_tar(images_root: &Path, manifest_digest: &str, out_path: &Path) -> anyhow::Result<()> {
@@ -322,34 +499,77 @@ pub(super) fn read_tar_member(tar_path: &Path, wanted: &str) -> anyhow::Result<O
     Ok(None)
 }
 
-fn copy_reader_to_blob(mut reader: impl Read, blobs: &Path) -> anyhow::Result<(String, u64, bool)> {
+fn copy_reader_to_blob(reader: impl Read, blobs: &Path) -> anyhow::Result<(String, u64, bool)> {
+    let streamed = copy_reader_to_blob_tracked(reader, blobs, None)?;
+    Ok((streamed.hex, streamed.size, streamed.gzip))
+}
+
+fn free_bytes_for_path(path: &Path) -> Option<u64> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .iter()
+        .filter(|disk| target.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .map(|disk| disk.available_space())
+}
+
+fn copy_reader_to_blob_tracked(
+    mut reader: impl Read,
+    blobs: &Path,
+    min_free_bytes: Option<u64>,
+) -> anyhow::Result<StreamedBlob> {
     let tmp = blobs.join(format!(".tmp-{}", unique_suffix()));
     let mut out = std::fs::File::create(&tmp)?;
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     let mut gzip = false;
     let mut first = true;
+    let mut since_check = 0u64;
     let mut buf = vec![0u8; 128 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    const FREE_CHECK_INTERVAL: u64 = 16 * 1024 * 1024;
+    let write_res = (|| -> anyhow::Result<()> {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if first {
+                gzip = is_gzip_bytes(&buf[..n]);
+                first = false;
+            }
+            if let Some(floor) = min_free_bytes
+                && since_check >= FREE_CHECK_INTERVAL
+            {
+                since_check = 0;
+                if let Some(avail) = free_bytes_for_path(blobs)
+                    && avail < floor
+                {
+                    anyhow::bail!(
+                        "insufficient free space while streaming image blob: available {avail} bytes < floor {floor} bytes"
+                    );
+                }
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            size += n as u64;
+            since_check += n as u64;
         }
-        if first {
-            gzip = n >= 2 && buf[0] == 0x1f && buf[1] == 0x8b;
-            first = false;
-        }
-        hasher.update(&buf[..n]);
-        out.write_all(&buf[..n])?;
-        size += n as u64;
-    }
+        Ok(())
+    })();
     drop(out);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     let hex = hex::encode(hasher.finalize());
     let fin = blobs.join(&hex);
-    if fin.exists() {
+    let created_new = if fin.exists() {
         let _ = std::fs::remove_file(&tmp);
+        false
     } else {
         std::fs::rename(&tmp, &fin)?;
-    }
-    Ok((hex, size, gzip))
+        true
+    };
+    Ok(StreamedBlob { hex, size, gzip, created_new })
 }

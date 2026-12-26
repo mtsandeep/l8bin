@@ -718,6 +718,12 @@ If an image is still in use by another container (e.g. two projects share `postg
 
 Dangling images are untagged images left behind by Docker when a tag is reassigned to a newer version. LiteBin's digest-based cleanup prevents this from happening during normal operations. You can also manually prune any remaining dangling images from the dashboard (Nodes → Prune Images).
 
+### Why does image backup ask for more free disk space than my compressed images?
+
+Image backup preflight reads `docker inspect`'s `.Size`, which is always the **uncompressed** size. On classic `overlay2` (Docker 28 and earlier), exported layers are uncompressed (~`1.0×` of `.Size`). On Docker 29+ with the containerd image store (`io.containerd.snapshotter.v1`), compressed layers often export at `0.3×–0.5×` of `.Size`, but uncompressed or incompressible layers can still be `~1.0×`.
+
+LiteBin streams `docker export` directly into `.l8b-image-cache/<project>/blobs/sha256/` (no temporary `save_tar` copy) and checks `max(0, sum(pending) - reclaimable_project_cache) + 256 MiB`, guarded by a 256 MiB live free-space floor during streaming. To see an image's actual exported size without writing to disk, run `docker save <image_id> | wc -c`. See [Project Backup — Image backup disk space and preflight](project-backup.md#image-backup-disk-space-and-preflight) for the full breakdown and the planned `skip_space_preflight` option.
+
 ### My disk is full of Docker images
 
 LiteBin cleans up automatically on redeploy and delete. If you still need to reclaim space:
