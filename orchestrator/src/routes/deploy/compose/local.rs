@@ -18,6 +18,7 @@ pub(super) async fn run_local_compose_deploy(
     target_services_clone: Option<Vec<String>>,
     old_service_digests_clone: HashMap<String, String>,
     existing_node_id_clone: Option<String>,
+    was_stopped: bool,
     force_pull: bool,
 ) -> Result<(), anyhow::Error> {
     // Partial redeploy: only recreate targeted services
@@ -49,15 +50,18 @@ pub(super) async fn run_local_compose_deploy(
             }
         }
 
-        // Start only the targeted services
+        // Start only targeted services when running; if stopped, start all so dependencies come up together.
+        if was_stopped {
+            tracing::info!(project = %project_id_clone, "partial compose redeploy on stopped project; starting all services");
+        }
         if let Err(e) = crate::routes::manage::start_services(
             &state_clone,
             &project_clone,
             crate::routes::manage::StartServicesOpts {
-                force_recreate: true,
+                force_recreate: !was_stopped,
                 pull_images: false,
                 force_pull: false,
-                services: Some(target_set),
+                services: if was_stopped { None } else { Some(target_set) },
                 connect_orchestrator: true,
                 rollback_on_failure: true,
                 skip_dns_wait: false,

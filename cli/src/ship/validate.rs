@@ -61,8 +61,14 @@ pub(super) async fn validate_compose_for_deploy(
     if let Some(f) = findings.iter().find(|f| {
         f["disposition"] == "translated" && f["message"].as_str().unwrap_or("").contains("is the public HTTP service")
     }) {
-        println!("  {} Compose", "::".dimmed());
-        println!("     {}", f["message"].as_str().unwrap_or("").dimmed());
+        let print_note = || {
+            println!("  {} Compose", "::".dimmed());
+            println!("     {}", f["message"].as_str().unwrap_or("").dimmed());
+        };
+        match spinner {
+            Some(sp) => sp.suspend(print_note),
+            None => print_note(),
+        }
     }
 
     let mut grants: Vec<String> = pregranted.to_vec();

@@ -18,6 +18,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Partial compose redeploy no longer wipes untouched services in the DB** — redeploying a single service now preserves the state and runtime details of the other services in the project.
+- **Avoid panic in multi-service start on missing run-plan config** — `start_services` now logs a warning and skips a service if it's absent from `configs_map` instead of indexing directly and panicking.
 - **CLI image compression now runs only when needed** — builds no longer gzip the full image tar and all layers up front; only the missing layers (or full tar for full uploads/`--keep-tar`) are compressed, using buffered I/O.
 - **CLI staged start could fail on a stale connection** — lowered the HTTP client's idle pool timeout, enabled TCP keep-alive, and added a one-time retry on transport errors when starting a staged project.
 - **Compose deploy build output showed compressed size instead of full image size** — it now prints the uncompressed size before upload so the compression step is clear, matching single-service deploys.

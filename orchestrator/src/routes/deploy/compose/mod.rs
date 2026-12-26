@@ -199,7 +199,7 @@ pub async fn deploy_compose(
         force_pull,
     };
 
-    let v = match validate_compose_request(&state, &form).await {
+    let mut v = match validate_compose_request(&state, &form).await {
         Ok(v) => v,
         Err(validate::ValidationRejection::Error(e)) => return Err(e),
         Err(validate::ValidationRejection::Detailed(resp)) => return Ok(resp),
@@ -207,7 +207,7 @@ pub async fn deploy_compose(
 
     let now = chrono::Utc::now().timestamp();
 
-    let p = persist_compose_deploy(&state, &user_id, &form, &v, now).await?;
+    let p = persist_compose_deploy(&state, &user_id, &form, &mut v, now).await?;
 
     // First-deploy staging: prepare compose + runtime .env, do not start containers.
     if v.stage_only {
@@ -229,6 +229,7 @@ pub async fn deploy_compose(
     let target_services_clone = v.target_services.clone();
     let old_service_digests_clone = p.old_service_digests.clone();
     let existing_node_id_clone = p.existing_node_id.clone();
+    let was_stopped_clone = p.was_stopped;
     let force_pull_clone = form.force_pull;
 
     tokio::spawn(async move {
@@ -244,6 +245,7 @@ pub async fn deploy_compose(
             target_services_clone.clone(),
             old_service_digests_clone,
             existing_node_id_clone,
+            was_stopped_clone,
             force_pull_clone,
         )
         .await;

@@ -409,7 +409,14 @@ pub async fn start_services(
                 continue;
             }
 
-            let run_config = configs_map[svc_name].clone();
+            let Some(run_config) = configs_map.get(svc_name).cloned() else {
+                tracing::warn!(
+                    project_id = %project_id,
+                    service = %svc_name,
+                    "service missing from run plan configs; skipping"
+                );
+                continue;
+            };
             let db = state.db.clone();
             let docker = state.docker.clone();
             let svc = svc_name.clone();
