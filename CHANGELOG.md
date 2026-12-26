@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **CLI deploy polling now reports stopped/degraded/completed states directly** — `l8b ship` no longer shows *"Deployment is taking longer than expected"* when a deploy finishes in `stopped`, `degraded`, or `completed`; it reports the outcome with `l8b status`/`l8b logs` hints and only prompts `Wait`/`Detach` on an actual timeout.
 - **Partial compose redeploy no longer wipes untouched services in the DB** — redeploying a single service now preserves the state and runtime details of the other services in the project.
 - **Avoid panic in multi-service start on missing run-plan config** — `start_services` now logs a warning and skips a service if it's absent from `configs_map` instead of indexing directly and panicking.
 - **CLI image compression now runs only when needed** — builds no longer gzip the full image tar and all layers up front; only the missing layers (or full tar for full uploads/`--keep-tar`) are compressed, using buffered I/O.

@@ -545,6 +545,50 @@ fn select_background_project() -> Result<bool> {
     Ok(selection == 1)
 }
 
+fn handle_terminal_status(
+    status: Option<&ProjectStatus>,
+    project_id: &str,
+    success_label: &str,
+    fail_label: &str,
+) -> Option<Result<()>> {
+    match status {
+        Some(ProjectStatus::Running) => {
+            println!("  {} {}", "✔".green(), success_label);
+            Some(Ok(()))
+        }
+        Some(ProjectStatus::Completed) => {
+            println!("  {} Completed", "✔".green());
+            Some(Ok(()))
+        }
+        Some(ProjectStatus::Error) => {
+            println!("  {} {}", "✘".red(), fail_label);
+            println!("     {}", format!("Check logs: l8b logs --project {}", project_id).dimmed());
+            Some(Err(anyhow::anyhow!("{}", fail_label)))
+        }
+        Some(ProjectStatus::Stopped) => {
+            let msg = format!("Project '{}' stopped after deploy", project_id);
+            println!("  {} {}", "✘".red(), msg);
+            println!(
+                "     {}",
+                format!("Check status/logs: l8b status --project {project_id} / l8b logs --project {project_id}")
+                    .dimmed()
+            );
+            Some(Err(anyhow::anyhow!("{}", msg)))
+        }
+        Some(ProjectStatus::Degraded) => {
+            let msg = format!("Project '{}' is degraded after deploy", project_id);
+            println!("  {} {}", "!".yellow(), msg);
+            println!(
+                "     {}",
+                format!("Check status/logs: l8b status --project {project_id} / l8b logs --project {project_id}")
+                    .dimmed()
+            );
+            Some(Err(anyhow::anyhow!("{}", msg)))
+        }
+        _ => None,
+    }
+}
+
 pub(super) async fn poll_deploy_status(
     client: &reqwest::Client,
     server: &str,
@@ -553,45 +597,26 @@ pub(super) async fn poll_deploy_status(
     fail_label: &str,
 ) -> Result<()> {
     let final_status = crate::status::poll_project_status(client, server, project_id, 120, false).await?;
+    if let Some(result) = handle_terminal_status(final_status.as_ref(), project_id, success_label, fail_label) {
+        return result;
+    }
 
-    match final_status.as_ref() {
-        Some(ProjectStatus::Running) => {
-            println!("  {} {}", "✔".green(), success_label);
-            Ok(())
-        }
-        Some(ProjectStatus::Error) => {
-            println!("  {} {}", "✘".red(), fail_label);
-            anyhow::bail!("{}", fail_label);
-        }
-        _ => {
-            println!("  {} Deployment is taking longer than expected.", "!".yellow());
-            let choices = vec!["Wait", "Detach"];
-            let selection =
-                Select::new().with_prompt("Continue waiting or detach?").items(&choices).default(0).interact()?;
+    println!("  {} Deployment is taking longer than expected.", "!".yellow());
+    let choices = vec!["Wait", "Detach"];
+    let selection = Select::new().with_prompt("Continue waiting or detach?").items(&choices).default(0).interact()?;
 
-            if selection == 0 {
-                let final_status = crate::status::poll_project_status(client, server, project_id, 300, false).await?;
-                match final_status.as_ref() {
-                    Some(ProjectStatus::Running) => {
-                        println!("  {} {}", "✔".green(), success_label);
-                        Ok(())
-                    }
-                    Some(ProjectStatus::Error) => {
-                        println!("  {} {}", "✘".red(), fail_label);
-                        anyhow::bail!("{}", fail_label);
-                    }
-                    _ => {
-                        println!("  Still deploying. Check status with:");
-                        println!("    {}", format!("l8b status --project {}", project_id).cyan());
-                        Ok(())
-                    }
-                }
-            } else {
-                println!("  Detached. Check status with:");
-                println!("    {}", format!("l8b status --project {}", project_id).cyan());
-                Ok(())
-            }
+    if selection == 0 {
+        let final_status = crate::status::poll_project_status(client, server, project_id, 300, false).await?;
+        if let Some(result) = handle_terminal_status(final_status.as_ref(), project_id, success_label, fail_label) {
+            return result;
         }
+        println!("  Still deploying. Check status with:");
+        println!("    {}", format!("l8b status --project {}", project_id).cyan());
+        Ok(())
+    } else {
+        println!("  Detached. Check status with:");
+        println!("    {}", format!("l8b status --project {}", project_id).cyan());
+        Ok(())
     }
 }
 

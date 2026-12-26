@@ -60,6 +60,16 @@ pub(crate) fn resolve_env_files(
     interactive: bool,
     quiet: bool,
 ) -> Result<Vec<PathBuf>> {
+    resolve_env_files_with_default(project_dir, source, interactive, quiet, false)
+}
+
+pub(super) fn resolve_env_files_with_default(
+    project_dir: &Path,
+    source: &EnvSource,
+    interactive: bool,
+    quiet: bool,
+    default_skip: bool,
+) -> Result<Vec<PathBuf>> {
     match source {
         EnvSource::Explicit(files) => Ok(files.clone()),
         EnvSource::Disabled => Ok(Vec::new()),
@@ -77,13 +87,17 @@ pub(crate) fn resolve_env_files(
 
             println!("  {} Found .env files: {}", "::".dimmed(), env_files.join(", ").dimmed());
             loop {
-                let choices = ["Use these files", "Pick specific files...", "Skip build env"];
+                let choices = if default_skip {
+                    ["Skip build env", "Use these files", "Pick specific files..."]
+                } else {
+                    ["Use these files", "Pick specific files...", "Skip build env"]
+                };
                 let selection =
                     Select::new().with_prompt("  🔒 Build-time env").items(choices).default(0).interact()?;
 
-                match selection {
-                    0 => return Ok(env_files.iter().map(|n| project_dir.join(n)).collect()),
-                    1 => {
+                match choices[selection] {
+                    "Use these files" => return Ok(env_files.iter().map(|n| project_dir.join(n)).collect()),
+                    "Pick specific files..." => {
                         let chosen = MultiSelect::new()
                             .with_prompt("  🔒 Select files [Space to select, Enter to confirm]")
                             .items(&env_files)

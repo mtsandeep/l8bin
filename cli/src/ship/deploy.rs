@@ -144,7 +144,7 @@ pub(super) async fn build_and_deploy(
         }
     }
 
-    let env_files = super::env::resolve_env_files(project_dir, &env_source, true, false)?;
+    let env_files = super::env::resolve_env_files_with_default(project_dir, &env_source, true, false, !is_new_project)?;
 
     // Runtime-env checkpoint for single-image redeploys, after build-env selection
     // (same order as the first-deploy flow). Compose asks in `deploy_compose`.
@@ -384,7 +384,8 @@ async fn deploy_compose(
     // order as the single-image flow. Runtime env must be pushed before submit:
     // the deploy auto-starts on the server, while first deploys stage and ask
     // after submit instead.
-    let root_env_paths = super::env::resolve_env_files(project_dir, &env_source, true, false)?;
+    let root_env_paths =
+        super::env::resolve_env_files_with_default(project_dir, &env_source, true, false, !is_new_project)?;
     if !is_new_project {
         super::flow::maybe_update_runtime_env(client, server, project_id).await?;
     }
