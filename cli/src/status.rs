@@ -44,6 +44,17 @@ pub struct StatusResult {
     pub health: Option<HealthResult>,
 }
 
+// Fast at first: deploys usually finish within seconds.
+fn poll_interval(elapsed: std::time::Duration) -> std::time::Duration {
+    if elapsed < std::time::Duration::from_secs(5) {
+        std::time::Duration::from_millis(500)
+    } else if elapsed < std::time::Duration::from_secs(15) {
+        std::time::Duration::from_secs(1)
+    } else {
+        std::time::Duration::from_secs(3)
+    }
+}
+
 /// Poll project status until it reaches a terminal state (running, stopped, error).
 /// Returns the final status, or None on timeout (still deploying).
 pub async fn poll_project_status(
@@ -54,7 +65,6 @@ pub async fn poll_project_status(
     json: bool,
 ) -> Result<Option<ProjectStatus>> {
     let start = std::time::Instant::now();
-    let poll_interval = std::time::Duration::from_secs(3);
     let timeout = std::time::Duration::from_secs(timeout_secs);
     let mut seen_lines: HashSet<String> = HashSet::new();
 
@@ -91,7 +101,7 @@ pub async fn poll_project_status(
             return Ok(None);
         }
 
-        tokio::time::sleep(poll_interval).await;
+        tokio::time::sleep(poll_interval(start.elapsed())).await;
     }
 }
 
@@ -324,5 +334,17 @@ mod tests {
         let result = probe_url(&url).await;
         assert!(!result.ok);
         assert_eq!(result.http_status, Some(503));
+    }
+
+    #[test]
+    fn poll_interval_is_fast_at_first_then_settles() {
+        use std::time::Duration;
+
+        assert_eq!(poll_interval(Duration::ZERO), Duration::from_millis(500));
+        assert_eq!(poll_interval(Duration::from_millis(4_999)), Duration::from_millis(500));
+        assert_eq!(poll_interval(Duration::from_secs(5)), Duration::from_secs(1));
+        assert_eq!(poll_interval(Duration::from_secs(14)), Duration::from_secs(1));
+        assert_eq!(poll_interval(Duration::from_secs(15)), Duration::from_secs(3));
+        assert_eq!(poll_interval(Duration::from_secs(600)), Duration::from_secs(3));
     }
 }

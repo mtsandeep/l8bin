@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use dialoguer::Select;
 
+use super::ui::pausing;
+
 fn expand_port_templates(port: &str) -> String {
     let mut out = String::new();
     let mut rest = port;
@@ -107,8 +109,9 @@ pub(super) fn pick_public_service(compose: &serde_yaml::Value, current_public: O
         candidates.iter().map(|(name, port)| format_candidate_label(name, *port, current_public)).collect();
 
     println!("  {} Multiple services expose ports — select the public service", "!".yellow());
-    let selection =
-        Select::new().with_prompt("Public service (main subdomain entry point)").items(&items).default(0).interact()?;
+    let selection = pausing(|| {
+        Select::new().with_prompt("Public service (main subdomain entry point)").items(&items).default(0).interact()
+    })?;
 
     Ok(Some(candidates[selection].0.clone()))
 }

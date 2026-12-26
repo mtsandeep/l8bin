@@ -9,6 +9,7 @@ use crate::auth;
 
 use super::env::service_env_files;
 use super::public_service::inject_public_label;
+use super::ui::{ShipTimer, start_buildkit_stop};
 
 #[derive(Clone)]
 pub(super) struct BuildInfo {
@@ -89,6 +90,7 @@ pub(super) async fn build_and_upload_services(
     platform: Option<&str>,
     mode: crate::upload::UploadMode,
     ci_mode: bool,
+    mut timer: Option<&mut ShipTimer>,
 ) -> Result<(HashMap<String, String>, Option<String>)> {
     let mut resolved_images = HashMap::new();
     // First concrete node the broker placed an image on; the compose submit pins to it.
@@ -111,7 +113,9 @@ pub(super) async fn build_and_upload_services(
 
     // Services sharing an identical (context, dockerfile) produce the same image;
     // build + upload once per group and share the resulting image ID.
-    for group in group_build_infos(build_infos) {
+    let groups = group_build_infos(build_infos);
+    let group_count = groups.len();
+    for (idx, group) in groups.into_iter().enumerate() {
         let primary = &group[0];
         // dunce::canonicalize strips Windows' verbatim "\\?\" prefix (which Docker
         // rejects), unlike std::fs::canonicalize. No-op on Unix.
@@ -133,6 +137,7 @@ pub(super) async fn build_and_upload_services(
             if group.len() > 1 { format!("{} (shared image)", names.join(", ")) } else { primary.svc_name.clone() };
         println!("    {} {} ({})", "→".dimmed(), label.cyan(), svc_dir.display());
 
+        let build_started = std::time::Instant::now();
         let saved_image = crate::build::build_project(
             &svc_dir,
             primary.dockerfile.as_deref(),
@@ -142,8 +147,16 @@ pub(super) async fn build_and_upload_services(
             platform,
         )
         .await?;
+        if let Some(t) = timer.as_deref_mut() {
+            t.add_build(build_started.elapsed());
+        }
         println!("    {} {} — {}", "  ✓".green(), names.join(", "), HumanBytes(saved_image.image_size));
+        // Image is in Docker's store, so BuildKit is no longer needed.
+        if idx + 1 == group_count {
+            start_buildkit_stop();
+        }
 
+        let upload_started = std::time::Instant::now();
         let resolved_id = if let Some(ref pd) = push_reg {
             let (user, pass) = pd.credentials();
             println!("    {} Pushing {} to registry...", "→".dimmed(), image_tag.cyan());
@@ -165,6 +178,9 @@ pub(super) async fn build_and_upload_services(
             resolved_node = resolved_node.or(uploaded.node_id);
             uploaded.image_id
         };
+        if let Some(t) = timer.as_deref_mut() {
+            t.add_upload(upload_started.elapsed());
+        }
         saved_image.cleanup();
 
         for info in &group {
@@ -258,6 +274,7 @@ pub(super) async fn prepare_compose_deployment(
     platform: Option<&str>,
     mode: crate::upload::UploadMode,
     ci_mode: bool,
+    timer: Option<&mut ShipTimer>,
 ) -> Result<(String, Option<String>)> {
     let (resolved_images, resolved_node) = build_and_upload_services(
         client,
@@ -270,6 +287,7 @@ pub(super) async fn prepare_compose_deployment(
         platform,
         mode,
         ci_mode,
+        timer,
     )
     .await?;
 

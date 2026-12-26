@@ -16,13 +16,36 @@ pub(super) fn spinner(template: &str) -> ProgressBar {
     pb
 }
 
-pub(super) fn stop_buildkit() {
-    println!("  🧹 Stopping BuildKit...");
+static BUILDKIT_STOP: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+fn run_buildkit_stop() {
     let _ = std::process::Command::new("docker")
         .args(["stop", "buildkit"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+/// Starts the stop early, so it overlaps upload and start.
+pub(super) fn start_buildkit_stop() {
+    let Ok(mut slot) = BUILDKIT_STOP.lock() else { return };
+    if slot.is_none() {
+        println!("  🧹 Stopping BuildKit...");
+        *slot = Some(std::thread::spawn(run_buildkit_stop));
+    }
+}
+
+pub(super) fn stop_buildkit() {
+    let begun = BUILDKIT_STOP.lock().ok().and_then(|mut slot| slot.take());
+    match begun {
+        Some(handle) => {
+            let _ = handle.join();
+        }
+        None => {
+            println!("  🧹 Stopping BuildKit...");
+            run_buildkit_stop();
+        }
+    }
 }
 
 pub(super) async fn resolve_live_url(
@@ -92,15 +115,195 @@ pub(super) fn short_image(image: &str) -> String {
     if hash.len() > 12 { hash[..12].to_string() } else { hash.to_string() }
 }
 
-pub(super) fn print_live_url(url: &str) {
+// Nanoseconds blocked on the user at prompts. Process-wide: one ship per process.
+static PAUSED_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Nested pauses join the open one rather than stacking.
+static PAUSE_OPENED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn paused_nanos() -> u64 {
+    PAUSED_NANOS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs a prompt with the ship clock paused.
+pub(super) fn pausing<T>(prompt: impl FnOnce() -> T) -> T {
+    let _pause = pause();
+    prompt()
+}
+
+pub(super) fn pause() -> PauseGuard {
+    let mut opened = PAUSE_OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    let outermost = opened.is_none();
+    if outermost {
+        *opened = Some(std::time::Instant::now());
+    }
+    PauseGuard(outermost)
+}
+
+pub(super) struct PauseGuard(bool);
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let mut opened = PAUSE_OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(since) = opened.take() {
+            let elapsed = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            PAUSED_NANOS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Ship time: wall-clock less time blocked on the user.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShipTimer {
+    started: std::time::Instant,
+    finished: Option<std::time::Instant>,
+    paused_at_start: u64,
+    pub build: std::time::Duration,
+    pub upload: std::time::Duration,
+    pub start: std::time::Duration,
+}
+
+impl Default for ShipTimer {
+    fn default() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            finished: None,
+            paused_at_start: paused_nanos(),
+            build: std::time::Duration::ZERO,
+            upload: std::time::Duration::ZERO,
+            start: std::time::Duration::ZERO,
+        }
+    }
+}
+
+impl ShipTimer {
+    pub(super) fn add_build(&mut self, d: std::time::Duration) {
+        self.build += d;
+    }
+
+    pub(super) fn add_upload(&mut self, d: std::time::Duration) {
+        self.upload += d;
+    }
+
+    pub(super) fn add_start(&mut self, d: std::time::Duration) {
+        self.start += d;
+    }
+
+    /// The app is live.
+    pub(super) fn finish(&mut self) {
+        self.finished = Some(std::time::Instant::now());
+    }
+
+    // Everything outside the three timed phases.
+    pub(super) fn other(&self) -> std::time::Duration {
+        self.active().saturating_sub(self.build + self.upload + self.start)
+    }
+
+    pub(super) fn total(&self) -> std::time::Duration {
+        self.build + self.upload + self.start + self.other()
+    }
+
+    fn active(&self) -> std::time::Duration {
+        let until = self.finished.unwrap_or_else(std::time::Instant::now);
+        let paused = paused_nanos().saturating_sub(self.paused_at_start);
+        until.duration_since(self.started).saturating_sub(std::time::Duration::from_nanos(paused))
+    }
+
+    /// Plain-text `(total, detail)` breakdown for the post-deploy summary.
+    /// Returns `None` when no active phase was timed.
+    pub(super) fn summary_parts(&self) -> Option<(String, String)> {
+        breakdown(self.build, self.upload, self.start, self.other())
+    }
+}
+
+// `other` only shows once it rounds to a second.
+fn breakdown(
+    build: std::time::Duration,
+    upload: std::time::Duration,
+    start: std::time::Duration,
+    other: std::time::Duration,
+) -> Option<(String, String)> {
+    let total = build + upload + start + other;
+    if total.is_zero() {
+        return None;
+    }
+    let mut active: Vec<(&str, std::time::Duration)> = Vec::new();
+    if !build.is_zero() {
+        active.push(("build", build));
+    }
+    if !upload.is_zero() {
+        active.push(("upload", upload));
+    }
+    if !start.is_zero() {
+        active.push(("start", start));
+    }
+    if other >= std::time::Duration::from_secs(1) {
+        active.push(("other", other));
+    }
+    let detail = if active.len() == 1 {
+        String::new()
+    } else {
+        active.iter().map(|(name, d)| format!("{name} {}", format_elapsed(*d))).collect::<Vec<_>>().join(" · ")
+    };
+    Some((format_elapsed(total), detail))
+}
+
+pub(super) fn format_elapsed(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs == 0 {
+        return "<1s".to_string();
+    }
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        if s > 0 {
+            format!("{h}h{m}m{s}s")
+        } else if m > 0 {
+            format!("{h}h{m}m")
+        } else {
+            format!("{h}h")
+        }
+    } else if m > 0 {
+        if s > 0 { format!("{m}m{s}s") } else { format!("{m}m") }
+    } else {
+        format!("{s}s")
+    }
+}
+
+fn elapsed_icon(d: std::time::Duration) -> &'static str {
+    if d < std::time::Duration::from_secs(120) { "⚡" } else { "🕒" }
+}
+
+fn print_elapsed_line(timer: Option<&ShipTimer>) {
+    let Some(t) = timer else {
+        return;
+    };
+    let Some((total, detail)) = t.summary_parts() else {
+        return;
+    };
+    let icon = elapsed_icon(t.total());
+    if detail.is_empty() {
+        println!("  {icon} Shipped in {total}");
+    } else {
+        println!("  {icon} Shipped in {total}  {}", format!("({detail})").dimmed());
+    }
+}
+
+pub(super) fn print_live_url(url: &str, timer: Option<&ShipTimer>) {
     println!();
     println!("  {} Live at: {}", "🌐".dimmed(), url.green().bold());
+    print_elapsed_line(timer);
     println!();
 }
 
-pub(super) fn print_no_managed_url() {
+pub(super) fn print_no_managed_url(timer: Option<&ShipTimer>) {
     println!();
     println!("  {} No managed URL (background project)", "⚙".dimmed());
+    print_elapsed_line(timer);
     println!();
 }
 
@@ -348,5 +551,65 @@ mod tests {
         assert_eq!(platform_for_arch("aarch64"), "linux/arm64");
         assert_eq!(platform_for_arch("x86_64"), "linux/amd64");
         assert_eq!(platform_for_arch("armv7l"), "linux/armv7l");
+    }
+
+    #[test]
+    fn format_elapsed_variants() {
+        use std::time::Duration;
+        assert_eq!(format_elapsed(Duration::from_millis(400)), "<1s");
+        assert_eq!(format_elapsed(Duration::from_secs(8)), "8s");
+        assert_eq!(format_elapsed(Duration::from_secs(60)), "1m");
+        assert_eq!(format_elapsed(Duration::from_secs(151)), "2m31s");
+        assert_eq!(format_elapsed(Duration::from_secs(3600)), "1h");
+        assert_eq!(format_elapsed(Duration::from_secs(3660)), "1h1m");
+        assert_eq!(format_elapsed(Duration::from_secs(3665)), "1h1m5s");
+    }
+
+    #[test]
+    fn ship_timer_summary_parts() {
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        let zero = Duration::ZERO;
+
+        assert_eq!(breakdown(zero, zero, zero, zero), None);
+        assert_eq!(
+            breakdown(s(112), s(31), s(8), zero),
+            Some(("2m31s".into(), "build 1m52s · upload 31s · start 8s".into()))
+        );
+        assert_eq!(breakdown(zero, zero, s(8), zero), Some(("8s".into(), String::new())));
+
+        // `other` hides under a second.
+        assert_eq!(
+            breakdown(s(5), zero, s(6), Duration::from_millis(999)),
+            Some(("11s".into(), "build 5s · start 6s".into()))
+        );
+        assert_eq!(breakdown(s(5), zero, s(6), s(2)), Some(("13s".into(), "build 5s · start 6s · other 2s".into())));
+
+        assert_eq!(elapsed_icon(Duration::from_secs(119)), "⚡");
+        assert_eq!(elapsed_icon(Duration::from_secs(120)), "🕒");
+    }
+
+    // Shares process-wide pause state, so the pause checks sit in one test.
+    #[test]
+    fn ship_timer_skips_prompts_and_stops_when_finished() {
+        use std::time::Duration;
+
+        let timer = ShipTimer::default();
+        pausing(|| std::thread::sleep(Duration::from_millis(60)));
+        assert!(timer.other() < Duration::from_millis(30));
+
+        // Nested pauses must not stack: ~60ms, not ~120ms.
+        let before = paused_nanos();
+        {
+            let _outer = pause();
+            let _inner = pause();
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(paused_nanos() - before < 100_000_000);
+
+        let mut timer = ShipTimer::default();
+        timer.finish();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(timer.total() < Duration::from_millis(30));
     }
 }

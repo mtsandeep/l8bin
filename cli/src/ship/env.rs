@@ -4,6 +4,8 @@ use anyhow::Result;
 use colored::Colorize;
 use dialoguer::{MultiSelect, Select};
 
+use super::ui::pausing;
+
 pub(super) fn env_precedence_score(name: &str) -> i32 {
     if name == ".env.example" {
         0
@@ -93,15 +95,17 @@ pub(super) fn resolve_env_files_with_default(
                     ["Use these files", "Pick specific files...", "Skip build env"]
                 };
                 let selection =
-                    Select::new().with_prompt("  🔒 Build-time env").items(choices).default(0).interact()?;
+                    pausing(|| Select::new().with_prompt("  🔒 Build-time env").items(choices).default(0).interact())?;
 
                 match choices[selection] {
                     "Use these files" => return Ok(env_files.iter().map(|n| project_dir.join(n)).collect()),
                     "Pick specific files..." => {
-                        let chosen = MultiSelect::new()
-                            .with_prompt("  🔒 Select files [Space to select, Enter to confirm]")
-                            .items(&env_files)
-                            .interact()?;
+                        let chosen = pausing(|| {
+                            MultiSelect::new()
+                                .with_prompt("  🔒 Select files [Space to select, Enter to confirm]")
+                                .items(&env_files)
+                                .interact()
+                        })?;
 
                         if chosen.is_empty() {
                             println!(

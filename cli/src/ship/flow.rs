@@ -9,8 +9,8 @@ use serde_json::json;
 use crate::auth;
 
 use super::ui::{
-    print_live_url, print_no_managed_url, project_is_staged, resolve_app_port, resolve_node_name, short_image,
-    show_env_path, spinner,
+    ShipTimer, pause, pausing, print_live_url, print_no_managed_url, project_is_staged, resolve_app_port,
+    resolve_node_name, short_image, show_env_path, spinner,
 };
 
 /// True when an API error is an auth rejection (expired token / 401).
@@ -245,7 +245,7 @@ async fn deploy_existing(
         Some(resolve_app_port(project_dir, port_override)?)
     };
     let current_public = project.public_stats.as_ref().map(|s| s.service_name.as_str());
-    let url = super::deploy::build_and_deploy(
+    let (url, timer) = super::deploy::build_and_deploy(
         client,
         server,
         &project.id,
@@ -261,15 +261,15 @@ async fn deploy_existing(
         ship_opts.force_pull,
     )
     .await?;
-    print_deploy_result(url.as_deref(), project.is_background);
+    print_deploy_result(url.as_deref(), project.is_background, Some(&timer));
     Ok(())
 }
 
-fn print_deploy_result(url: Option<&str>, is_background: bool) {
+fn print_deploy_result(url: Option<&str>, is_background: bool, timer: Option<&ShipTimer>) {
     if let Some(url) = url {
-        print_live_url(url);
+        print_live_url(url, timer);
     } else if is_background {
-        print_no_managed_url();
+        print_no_managed_url(timer);
     }
 }
 
@@ -280,17 +280,20 @@ async fn resume_existing(client: &reqwest::Client, server: &str, project: &Proje
         _ => Vec::new(),
     };
     let node_name = resolve_node_name(&nodes, project.node_id.as_deref());
+    let mut timer = ShipTimer::default();
     let started =
-        await_runtime_config_and_start(client, server, &project.id, project.node_id.as_deref(), node_name).await?;
+        await_runtime_config_and_start(client, server, &project.id, project.node_id.as_deref(), node_name, &mut timer)
+            .await?;
+    timer.finish();
     if started {
         if project.is_background {
-            print_no_managed_url();
+            print_no_managed_url(Some(&timer));
         } else {
             let live_url = match project.custom_domain.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
                 Some(d) => format!("https://{d}"),
                 None => auth::project_live_url(&project.id, &auth::fetch_platform_domain(client, server).await),
             };
-            print_live_url(&live_url);
+            print_live_url(&live_url, Some(&timer));
         }
     }
     Ok(())
@@ -362,7 +365,7 @@ async fn new_project_flow(
         Some(resolve_app_port(project_dir, port_override)?)
     };
 
-    let url = super::deploy::build_and_deploy(
+    let (url, timer) = super::deploy::build_and_deploy(
         client,
         server,
         &name,
@@ -379,7 +382,7 @@ async fn new_project_flow(
     )
     .await?;
 
-    print_deploy_result(url.as_deref(), is_background);
+    print_deploy_result(url.as_deref(), is_background, Some(&timer));
     if let Some(token) = minted_token {
         println!("  {} Use this token to redeploy from CI/CD:", "💡".dimmed());
         println!("  {}", format!("L8B_TOKEN={token} l8b deploy --project {name}").dimmed());
@@ -595,18 +598,24 @@ pub(super) async fn poll_deploy_status(
     project_id: &str,
     success_label: &str,
     fail_label: &str,
+    timer: &mut ShipTimer,
 ) -> Result<()> {
+    let poll_started = std::time::Instant::now();
     let final_status = crate::status::poll_project_status(client, server, project_id, 120, false).await?;
+    timer.add_start(poll_started.elapsed());
     if let Some(result) = handle_terminal_status(final_status.as_ref(), project_id, success_label, fail_label) {
         return result;
     }
 
     println!("  {} Deployment is taking longer than expected.", "!".yellow());
     let choices = vec!["Wait", "Detach"];
-    let selection = Select::new().with_prompt("Continue waiting or detach?").items(&choices).default(0).interact()?;
+    let selection =
+        pausing(|| Select::new().with_prompt("Continue waiting or detach?").items(&choices).default(0).interact())?;
 
     if selection == 0 {
+        let poll_started = std::time::Instant::now();
         let final_status = crate::status::poll_project_status(client, server, project_id, 300, false).await?;
+        timer.add_start(poll_started.elapsed());
         if let Some(result) = handle_terminal_status(final_status.as_ref(), project_id, success_label, fail_label) {
             return result;
         }
@@ -626,7 +635,10 @@ pub(super) async fn await_runtime_config_and_start(
     project_id: &str,
     node_id: Option<&str>,
     node_name: Option<&str>,
+    timer: &mut ShipTimer,
 ) -> Result<bool> {
+    // The checkpoint is configuration, not shipping.
+    let checkpoint = pause();
     println!();
     println!("  {} {}", "⏸".yellow(), "Awaiting runtime configuration".bold());
     println!(
@@ -695,6 +707,8 @@ pub(super) async fn await_runtime_config_and_start(
         }
     }
 
+    drop(checkpoint);
+    let start_started = std::time::Instant::now();
     let start_spinner = spinner("  🚀 {spinner} {msg}");
     start_spinner.set_message("Starting containers...");
 
@@ -717,6 +731,7 @@ pub(super) async fn await_runtime_config_and_start(
 
     start_spinner.set_message("Waiting for deployment...");
     start_spinner.finish_and_clear();
+    timer.add_start(start_started.elapsed());
 
     poll_deploy_status(
         client,
@@ -724,6 +739,7 @@ pub(super) async fn await_runtime_config_and_start(
         project_id,
         "Deploy successful!",
         &format!("Deploy failed for project '{}'", project_id),
+        timer,
     )
     .await?;
     Ok(true)
@@ -733,8 +749,10 @@ pub(super) async fn await_runtime_config_and_start(
 /// local file. Prints nothing unless you push.
 pub(super) async fn maybe_update_runtime_env(client: &reqwest::Client, server: &str, project_id: &str) -> Result<()> {
     let choices = vec!["Skip, no changes to env", "Push from a local .env file"];
-    let selection = Select::new().with_prompt("  🔒 Runtime env").items(&choices).default(0).interact()?;
+    let selection = pausing(|| Select::new().with_prompt("  🔒 Runtime env").items(&choices).default(0).interact())?;
     if selection == 1 {
+        // User-driven configuration, not ship work.
+        let _pause = pause();
         push_runtime_env_file(client, server, project_id).await?;
     }
     Ok(())
@@ -768,7 +786,9 @@ pub(super) async fn select_target_node(
                 })
                 .collect();
             let default_idx = nodes.iter().position(|n| n.recommended == Some(true)).unwrap_or(0);
-            let idx = Select::new().with_prompt("Select target node").items(&items).default(default_idx).interact()?;
+            let idx = pausing(|| {
+                Select::new().with_prompt("Select target node").items(&items).default(default_idx).interact()
+            })?;
             Ok(Some(nodes[idx].id.clone()))
         }
     }
@@ -799,7 +819,7 @@ pub(super) fn resolve_upload_mode(
         && n.public_ip.as_deref().filter(|s| !s.is_empty()).is_some()
     {
         let items = ["Direct to agent (recommended)", "Relay via master"];
-        let idx = Select::new().with_prompt("Upload path").items(items).default(0).interact().unwrap_or(0);
+        let idx = pausing(|| Select::new().with_prompt("Upload path").items(items).default(0).interact()).unwrap_or(0);
         return if idx == 0 { UploadMode::Direct } else { UploadMode::Relay };
     }
     UploadMode::Auto

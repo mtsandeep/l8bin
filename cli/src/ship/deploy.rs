@@ -16,8 +16,8 @@ use super::env::EnvSource;
 use super::flow::{await_runtime_config_and_start, poll_deploy_status, resolve_upload_mode, select_target_node};
 use super::public_service::{auto_pick_public_service, pick_public_service};
 use super::ui::{
-    print_building_services, print_compose_build_summary, resolve_live_url, resolve_node_name, resolve_platform,
-    show_env_path, spinner, stop_buildkit,
+    ShipTimer, pausing, print_building_services, print_compose_build_summary, resolve_live_url, resolve_node_name,
+    resolve_platform, show_env_path, spinner, start_buildkit_stop, stop_buildkit,
 };
 use super::validate::validate_compose_for_deploy;
 
@@ -101,7 +101,8 @@ pub(super) async fn build_and_deploy(
     current_public_service: Option<&str>,
     force_build: bool,
     force_pull: bool,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, ShipTimer)> {
+    let mut timer = ShipTimer::default();
     // Sticky project node wins; else destination node for this server.
     let dest_node = crate::project_config::resolve_stored_node_for_server(project_dir, server);
     let selected_node = select_target_node(client, server, dest_node.as_deref().or(node_id)).await?;
@@ -110,7 +111,7 @@ pub(super) async fn build_and_deploy(
 
     if let Some(compose_files) = super::ui::resolve_compose_files(project_dir, compose_file) {
         let platform = resolve_platform(&nodes, selected_node.as_deref());
-        return deploy_compose(
+        let url = deploy_compose(
             client,
             server,
             project_id,
@@ -126,8 +127,10 @@ pub(super) async fn build_and_deploy(
             current_public_service,
             force_build,
             force_pull,
+            &mut timer,
         )
-        .await;
+        .await?;
+        return Ok((url, timer));
     }
 
     println!("  🔍 Analyzing project...");
@@ -180,11 +183,16 @@ pub(super) async fn build_and_deploy(
     };
 
     let build_env = crate::build::BuildEnv { context_files: env_files, external_files: Vec::new() };
+    let build_started = std::time::Instant::now();
     let image =
         crate::build::build_project(project_dir, None, &image_tag, build_env, false, platform.as_deref()).await?;
+    timer.add_build(build_started.elapsed());
 
     println!("  📦 Image built — {}", HumanBytes(image.image_size));
+    // Image is in Docker's store, so BuildKit is no longer needed.
+    start_buildkit_stop();
 
+    let upload_started = std::time::Instant::now();
     let (image_id, selected_node) = if let Some(ref pd) = push_reg {
         let (user, pass) = pd.credentials();
         println!("  {} Pushing {} to registry...", "::".dimmed(), image_tag.cyan());
@@ -206,9 +214,11 @@ pub(super) async fn build_and_deploy(
         // Echo the broker's node so the deploy lands where the image did.
         (uploaded.image_id, uploaded.node_id.or(selected_node))
     };
+    timer.add_upload(upload_started.elapsed());
 
     let deploy_spinner = spinner("  🚢 {spinner} {msg}");
     deploy_spinner.set_message(if is_new_project { "Staging deployment..." } else { "Deploying..." });
+    let start_started = std::time::Instant::now();
     let deploy_resp = crate::deploy::redeploy(
         client,
         server,
@@ -225,6 +235,7 @@ pub(super) async fn build_and_deploy(
         is_new_project,
     )
     .await?;
+    timer.add_start(start_started.elapsed());
 
     let url = finish_deploy_response(
         client,
@@ -242,11 +253,12 @@ pub(super) async fn build_and_deploy(
         "Deploy successful!",
         &format!("Deploy failed for project '{}'", project_id),
         Some(image.path.as_str()),
+        &mut timer,
     )
     .await?;
 
     record_ship_deploy(project_dir, project_id, selected_node.as_deref(), server);
-    Ok(url)
+    Ok((url, timer))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,16 +278,19 @@ pub(super) async fn finish_deploy_response(
     success_label: &str,
     fail_label: &str,
     cleanup_tar: Option<&str>,
+    timer: &mut ShipTimer,
 ) -> Result<Option<String>> {
     if status == ProjectStatus::Unconfigured {
         deploy_spinner.finish_and_clear();
         println!("  {} {}", "✔".green(), staged_label);
         let stage_node_name = resolve_node_name(nodes, stage_node);
-        let started = await_runtime_config_and_start(client, server, project_id, stage_node, stage_node_name).await?;
+        let started =
+            await_runtime_config_and_start(client, server, project_id, stage_node, stage_node_name, timer).await?;
         if let Some(path) = cleanup_tar {
             let _ = std::fs::remove_file(path);
         }
         stop_buildkit();
+        timer.finish();
         if !started {
             return Ok(None);
         }
@@ -289,7 +304,7 @@ pub(super) async fn finish_deploy_response(
     if status == ProjectStatus::Deploying {
         deploy_spinner.set_message("Waiting for deployment...");
         deploy_spinner.finish_and_clear();
-        poll_deploy_status(client, server, project_id, success_label, fail_label).await?;
+        poll_deploy_status(client, server, project_id, success_label, fail_label, timer).await?;
         show_env_path(server, project_id, env_node, env_node_name);
     } else {
         deploy_spinner.finish_and_clear();
@@ -302,6 +317,7 @@ pub(super) async fn finish_deploy_response(
         let _ = std::fs::remove_file(path);
     }
     stop_buildkit();
+    timer.finish();
 
     if is_background {
         return Ok(None);
@@ -326,6 +342,7 @@ async fn deploy_compose(
     current_public_service: Option<&str>,
     force_build: bool,
     force_pull: bool,
+    timer: &mut ShipTimer,
 ) -> Result<Option<String>> {
     let compose = super::ui::load_compose_files(project_dir, compose_files)?;
     let selected_public = if is_background { None } else { pick_public_service(&compose, current_public_service)? };
@@ -335,11 +352,13 @@ async fn deploy_compose(
         if !dual.is_empty() {
             println!("  {} Service(s) [{}] define both 'build' and 'image'", "🔨".dimmed(), dual.join(", "));
             let choices = vec!["Use image from compose", "Build locally instead"];
-            let pick = Select::new()
-                .with_prompt("  🔨 How should these services deploy?")
-                .items(&choices)
-                .default(0)
-                .interact()?;
+            let pick = pausing(|| {
+                Select::new()
+                    .with_prompt("  🔨 How should these services deploy?")
+                    .items(&choices)
+                    .default(0)
+                    .interact()
+            })?;
             if pick == 1 {
                 build_infos = collect_build_infos(&compose, true);
             }
@@ -352,16 +371,19 @@ async fn deploy_compose(
         let svc_names: Vec<&str> = build_infos.iter().map(|b| b.svc_name.as_str()).collect();
         loop {
             let choices = vec!["Build all", "Pick specific..."];
-            let selection =
-                Select::new().with_prompt("  🔨 Which services to build?").items(&choices).default(0).interact()?;
+            let selection = pausing(|| {
+                Select::new().with_prompt("  🔨 Which services to build?").items(&choices).default(0).interact()
+            })?;
 
             match selection {
                 0 => break,
                 1 => {
-                    let chosen = MultiSelect::new()
-                        .with_prompt("  🔨 Select services to build [Space to select, Enter to confirm]")
-                        .items(&svc_names)
-                        .interact()?;
+                    let chosen = pausing(|| {
+                        MultiSelect::new()
+                            .with_prompt("  🔨 Select services to build [Space to select, Enter to confirm]")
+                            .items(&svc_names)
+                            .interact()
+                    })?;
                     if chosen.is_empty() {
                         println!(
                             "  {} {}",
@@ -407,6 +429,7 @@ async fn deploy_compose(
         platform,
         upload_mode,
         false,
+        Some(timer),
     )
     .await?;
 
@@ -428,6 +451,7 @@ async fn deploy_compose(
     .await?;
 
     let compose_label = if compose_files.len() == 1 { compose_files[0].clone() } else { compose_files.join("+") };
+    let start_started = std::time::Instant::now();
     let resp = submit_compose(
         client,
         server,
@@ -448,6 +472,7 @@ async fn deploy_compose(
         force_pull,
     )
     .await?;
+    timer.add_start(start_started.elapsed());
 
     let resp_status: ProjectStatus = resp["status"]
         .as_str()
@@ -472,6 +497,7 @@ async fn deploy_compose(
             "Compose deploy successful!",
             &format!("Compose deploy failed for project '{}'", project_id),
             None,
+            timer,
         )
         .await?
     } else {
@@ -560,6 +586,7 @@ pub async fn deploy_compose_noninteractive(
         platform,
         opts.upload,
         true,
+        None,
     )
     .await?;
 
