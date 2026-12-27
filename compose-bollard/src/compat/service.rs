@@ -61,6 +61,7 @@ pub(super) fn analyze_service(
         ("working_dir", svc.working_dir.is_some()),
         ("user", svc.user.is_some()),
         ("environment", svc.environment.is_some()),
+        ("env_file", svc.env_file.is_some()),
         ("labels", svc.labels.is_some()),
         ("ports", svc.ports.is_some()),
         ("depends_on", svc.depends_on.is_some()),
@@ -108,6 +109,13 @@ pub(super) fn analyze_service(
                 Some(svc_name.into()),
                 FindingDisposition::Translated,
                 "build context is built by the CLI and the resulting image is deployed",
+                None,
+            )),
+            "env_file" => findings.push(finding(
+                format!("{prefix}.env_file"),
+                Some(svc_name.into()),
+                FindingDisposition::Translated,
+                "env_file is loaded from the project directory on the node (relative paths resolve beside compose.yaml) when containers start; ${VAR} in values resolves against the runtime env",
                 None,
             )),
             _ => findings.push(finding(

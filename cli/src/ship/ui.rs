@@ -426,6 +426,11 @@ fn merge_compose_value(base: &mut serde_yaml::Value, over: &serde_yaml::Value) {
 pub(super) fn load_compose_files(project_dir: &Path, names: &[String]) -> Result<serde_yaml::Value> {
     let label = if names.len() == 1 { names[0].clone() } else { format!("{} (merged in order)", names.join(" + ")) };
     println!("  {} Found {} — deploying as multi-service", "🐳".dimmed(), label.cyan());
+    parse_merged_compose_files(project_dir, names)
+}
+
+/// Read and merge compose files in order into one document, without output.
+pub(super) fn parse_merged_compose_files(project_dir: &Path, names: &[String]) -> Result<serde_yaml::Value> {
     let mut merged: Option<serde_yaml::Value> = None;
     for name in names {
         let raw = std::fs::read_to_string(project_dir.join(name)).with_context(|| format!("failed to read {name}"))?;
@@ -436,6 +441,55 @@ pub(super) fn load_compose_files(project_dir: &Path, names: &[String]) -> Result
         }
     }
     merged.ok_or_else(|| anyhow::anyhow!("no compose files given"))
+}
+
+/// One `env_file:` reference collected from a compose file.
+pub(super) struct EnvFileRef {
+    pub name: String,
+    /// `required: true` (the compose default) — a missing file fails the start.
+    pub required: bool,
+}
+
+/// Collect all `env_file:` paths referenced by any service, deduped in
+/// first-seen order with `./` stripped. Handles the string form, the
+/// list-of-strings form, and the long `{ path, required }` entries.
+pub(super) fn collect_env_file_refs(compose: &serde_yaml::Value) -> Vec<EnvFileRef> {
+    let mut refs: Vec<EnvFileRef> = Vec::new();
+    let Some(services) = compose.get("services").and_then(|s| s.as_mapping()) else {
+        return refs;
+    };
+    for (_name, svc) in services {
+        let Some(env_file) = svc.get("env_file") else { continue };
+        match env_file {
+            serde_yaml::Value::String(p) => push_env_file_ref(&mut refs, p, true),
+            serde_yaml::Value::Sequence(list) => {
+                for item in list {
+                    match item {
+                        serde_yaml::Value::String(p) => push_env_file_ref(&mut refs, p, true),
+                        serde_yaml::Value::Mapping(m) => {
+                            if let Some(p) = m.get(serde_yaml::Value::String("path".into())).and_then(|v| v.as_str()) {
+                                let required = m
+                                    .get(serde_yaml::Value::String("required".into()))
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(true);
+                                push_env_file_ref(&mut refs, p, required);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    refs
+}
+
+fn push_env_file_ref(refs: &mut Vec<EnvFileRef>, p: &str, required: bool) {
+    let name = p.trim().trim_start_matches("./").to_string();
+    if !name.is_empty() && !refs.iter().any(|r| r.name == name) {
+        refs.push(EnvFileRef { name, required });
+    }
 }
 
 /// Docker platform string for a node's `uname -m` architecture.

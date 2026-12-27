@@ -74,11 +74,15 @@ impl ComposeRunPlan {
 
     /// Build a `ComposeRunPlan` from a pre-parsed `ComposeFile`.
     /// Use this when you've already parsed/validated the compose (e.g. deploy path).
+    ///
+    /// `strict` (real container start) also enforces compose `env_file`:
+    /// a missing required file fails the plan; lenient parses skip it.
     pub fn from_compose(
         compose: &ComposeFile,
         project_id: &str,
         extra_env: &[String],
         instance_id: Option<&str>,
+        strict: bool,
     ) -> anyhow::Result<Self> {
         if compose.services.contains_key(crate::types::DOCKER_PROXY_SERVICE) {
             anyhow::bail!(
@@ -111,7 +115,8 @@ impl ComposeRunPlan {
             &pub_service_name,
             &service_order,
             &oneshot_names,
-        );
+            strict,
+        )?;
 
         Ok(Self { service_order, service_levels, dependency_conditions, pub_service_name, configs })
     }
@@ -301,9 +306,10 @@ pub fn build_compose_run_plan(
     let compose = ComposeParser::parse_with_interpolation(compose_yaml, extra_env, strict)
         .map_err(|e| anyhow::anyhow!("invalid compose: {}", e))?;
 
-    ComposeRunPlan::from_compose(&compose, project_id, extra_env, instance_id)
+    ComposeRunPlan::from_compose(&compose, project_id, extra_env, instance_id, strict)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_configs(
     compose: &ComposeFile,
     project_id: &str,
@@ -312,7 +318,8 @@ fn build_configs(
     pub_service_name: &Option<String>,
     service_order: &[String],
     oneshot_names: &std::collections::HashSet<String>,
-) -> Vec<RunServiceConfig> {
+    strict: bool,
+) -> anyhow::Result<Vec<RunServiceConfig>> {
     let env_map: HashMap<String, String> = extra_env
         .iter()
         .filter_map(|s| {
@@ -323,70 +330,108 @@ fn build_configs(
 
     let options = BollardMappingOptions { env_overrides: env_map, auto_tmpfs_for_readonly: true };
 
-    service_order
-        .iter()
-        .filter_map(|svc_name| {
-            let svc = compose.services.get(svc_name)?;
-            let image = svc.image.clone()?;
+    // The compose file lives at projects/<id>/compose.yaml on this node.
+    let env_file_base = crate::types::projects_dir().join(project_id);
 
-            let is_public = pub_service_name.as_deref() == Some(svc_name.as_str());
-            let is_oneshot = oneshot_names.contains(svc_name);
+    let mut configs = Vec::new();
+    for svc_name in service_order {
+        let Some(svc) = compose.services.get(svc_name) else { continue };
+        let Some(image) = svc.image.clone() else { continue };
 
-            let port: Option<u16> = svc.ports.as_ref().and_then(|p| p.first()).and_then(|p| container_port(p));
+        let is_public = pub_service_name.as_deref() == Some(svc_name.as_str());
+        let is_oneshot = oneshot_names.contains(svc_name);
 
-            let bollard_config = svc.to_bollard_config(&options);
+        let port: Option<u16> = svc.ports.as_ref().and_then(|p| p.first()).and_then(|p| container_port(p));
 
-            // Preserve explicit compose host-port remaps for the raw-ports binder.
-            let raw_port_host_overrides: HashMap<String, u16> = svc
-                .port_specs()
-                .into_iter()
-                .filter_map(|(cport, proto, hport)| hport.map(|h| (format!("{}/{}", cport, proto), h)))
-                .collect();
+        let bollard_config = svc.to_bollard_config(&options);
 
-            let memory_limit_mb: Option<i64> = svc.memory_bytes().map(|bytes| (bytes / (1024 * 1024)) as i64);
-            let cpu_limit: Option<f64> =
-                svc.cpus.as_ref().and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())));
+        // Preserve explicit compose host-port remaps for the raw-ports binder.
+        let raw_port_host_overrides: HashMap<String, u16> = svc
+            .port_specs()
+            .into_iter()
+            .filter_map(|(cport, proto, hport)| hport.map(|h| (format!("{}/{}", cport, proto), h)))
+            .collect();
 
-            // Scope named volumes to the project (e.g. "pgdata" -> "myproject_pgdata").
-            // Only prefix volumes whose source doesn't start with / or ./ (those are
-            // host bind mounts, not Docker named volumes).
-            let binds = svc
-                .volumes
-                .as_ref()
-                .map(|vols| vols.iter().map(|v| scope_volume_name(v, project_id)).collect::<Vec<_>>());
+        let memory_limit_mb: Option<i64> = svc.memory_bytes().map(|bytes| (bytes / (1024 * 1024)) as i64);
+        let cpu_limit: Option<f64> =
+            svc.cpus.as_ref().and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())));
 
-            Some(RunServiceConfig {
-                project_id: project_id.to_string(),
-                service_name: svc_name.clone(),
-                label_group: None,
-                instance_id: instance_id.map(|s| s.to_string()),
-                image,
-                port,
-                cmd: None,
-                entrypoint: None,
-                working_dir: svc.working_dir.clone(),
-                user: svc.user.clone(),
-                env: extra_env.to_vec(),
-                memory_limit_mb,
-                cpu_limit,
-                shm_size: None,
-                tmpfs: None,
-                read_only: None,
-                extra_hosts: None,
-                networks: None,
-                host_network: svc.uses_host_network(),
-                binds,
-                is_public,
-                is_oneshot,
-                bollard_create_body: Some(bollard_config.create_body),
-                bollard_host_config: Some(bollard_config.host_config),
-                allow_raw_ports: false,
-                raw_port_host_overrides,
-                docker_observe: false,
-                is_managed_docker_proxy: false,
-            })
-        })
-        .collect()
+        // Scope named volumes to the project (e.g. "pgdata" -> "myproject_pgdata").
+        // Only prefix volumes whose source doesn't start with / or ./ (those are
+        // host bind mounts, not Docker named volumes).
+        let binds =
+            svc.volumes.as_ref().map(|vols| vols.iter().map(|v| scope_volume_name(v, project_id)).collect::<Vec<_>>());
+
+        // env_file value-interpolation pool, compose-go order: runtime env >
+        // compose `environment:` values, with env-file keys joining after both.
+        let mut env_file_interp_env: HashMap<String, String> = svc
+            .env_list()
+            .iter()
+            .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect();
+        for kv in extra_env {
+            if let Some((k, v)) = kv.split_once('=') {
+                env_file_interp_env.insert(k.to_string(), v.to_string());
+            }
+        }
+
+        // env_file values append AFTER the runtime env so they win for duplicate
+        // keys (the container create merge is last-entry-wins).
+        let env_file_env = crate::compose_env_file::resolve_service_env_files(
+            &env_file_base,
+            &svc.env_file_specs(),
+            &env_file_interp_env,
+            strict,
+        )
+        .map_err(|e| anyhow::anyhow!("service '{svc_name}': {e}"))?;
+        // Env order = ascending priority. The container create merges these
+        // last-entry-wins on top of the compose environment in the bollard
+        // body, so re-appending `environment:` yields docker precedence:
+        // environment: > env_file > project runtime env. Bare `KEY` entries
+        // (list form / null map value) inherit from the runtime env per the
+        // spec's "resolve from the environment" — dropped when unset.
+        let mut env = extra_env.to_vec();
+        env.extend(env_file_env);
+        for entry in svc.env_list() {
+            if entry.contains('=') {
+                env.push(entry);
+            } else if let Some(kv) = extra_env.iter().find(|kv| kv.split_once('=').is_some_and(|(k, _)| *k == entry)) {
+                env.push(kv.clone());
+            }
+        }
+
+        configs.push(RunServiceConfig {
+            project_id: project_id.to_string(),
+            service_name: svc_name.clone(),
+            label_group: None,
+            instance_id: instance_id.map(|s| s.to_string()),
+            image,
+            port,
+            cmd: None,
+            entrypoint: None,
+            working_dir: svc.working_dir.clone(),
+            user: svc.user.clone(),
+            env,
+            memory_limit_mb,
+            cpu_limit,
+            shm_size: None,
+            tmpfs: None,
+            read_only: None,
+            extra_hosts: None,
+            networks: None,
+            host_network: svc.uses_host_network(),
+            binds,
+            is_public,
+            is_oneshot,
+            bollard_create_body: Some(bollard_config.create_body),
+            bollard_host_config: Some(bollard_config.host_config),
+            allow_raw_ports: false,
+            raw_port_host_overrides,
+            docker_observe: false,
+            is_managed_docker_proxy: false,
+        });
+    }
+    Ok(configs)
 }
 
 fn config_requests_docker_socket(config: &RunServiceConfig) -> bool {
@@ -481,6 +526,148 @@ services:
         assert!(generated.contains("server docker /var/run/docker.sock pool-max-conn 16"));
 
         let _ = std::fs::remove_dir_all(crate::types::projects_dir().join(project_id));
+    }
+
+    #[test]
+    fn env_file_pairs_append_after_runtime_env() {
+        let project_id = format!(
+            "envfile-test-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dir = crate::types::projects_dir().join(&project_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("api.env"), "API_KEY=from-file\nSHARED=from-file\n").unwrap();
+
+        let yaml = r#"
+services:
+  web:
+    image: example/web
+    env_file: api.env
+  other:
+    image: example/other
+"#;
+        // extra_env (runtime env) also defines SHARED; env_file must win for the
+        // env_file service but leave the other service untouched.
+        let extra_env = vec!["SHARED=from-runtime".to_string()];
+        let plan = build_compose_run_plan(yaml, &project_id, &extra_env, None, false).unwrap();
+
+        let web = plan.configs.iter().find(|c| c.service_name == "web").unwrap();
+        let web_pos = |key: &str| web.env.iter().position(|v| v.starts_with(key)).unwrap();
+        assert_eq!(web.env[web_pos("API_KEY")], "API_KEY=from-file");
+        // env_file entry comes after the runtime env entry → wins at create time.
+        assert!(web_pos("SHARED=from-file") > web_pos("SHARED=from-runtime"));
+
+        let other = plan.configs.iter().find(|c| c.service_name == "other").unwrap();
+        assert_eq!(other.env, vec!["SHARED=from-runtime".to_string()]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn env_file_missing_required_fails_only_strict() {
+        let project_id = format!(
+            "envfile-missing-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let yaml = "services:\n  web:\n    image: example/web\n    env_file: nope.env\n";
+
+        let lenient = build_compose_run_plan(yaml, &project_id, &[], None, false).unwrap();
+        assert!(lenient.configs[0].env.is_empty());
+
+        let err = build_compose_run_plan(yaml, &project_id, &[], None, true).err().expect("strict start must fail");
+        assert!(err.to_string().contains("nope.env"), "err: {err}");
+
+        let _ = std::fs::remove_dir_all(crate::types::projects_dir().join(project_id));
+    }
+
+    #[test]
+    fn env_file_values_interpolate_from_runtime_env() {
+        let project_id = format!(
+            "envfile-interp-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dir = crate::types::projects_dir().join(&project_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.env"), "URL=postgres://${L8B_T_USER}@db:5432/app\n").unwrap();
+
+        let yaml = "services:\n  web:\n    image: example/web\n    env_file: a.env\n";
+        let extra_env = vec!["L8B_T_USER=app".to_string()];
+        let plan = build_compose_run_plan(yaml, &project_id, &extra_env, None, false).unwrap();
+        assert_eq!(
+            plan.configs[0].env,
+            vec!["L8B_T_USER=app".to_string(), "URL=postgres://app@db:5432/app".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn env_file_values_reference_compose_environment() {
+        let project_id = format!(
+            "envfile-seeded-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dir = crate::types::projects_dir().join(&project_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.env"), "URL=postgres://${L8B_DB_HOST}:5432/app\n").unwrap();
+
+        let yaml =
+            "services:\n  web:\n    image: example/web\n    environment:\n      L8B_DB_HOST: db\n    env_file: a.env\n";
+        let plan = build_compose_run_plan(yaml, &project_id, &[], None, false).unwrap();
+        assert!(
+            plan.configs[0].env.iter().any(|v| v == "URL=postgres://db:5432/app"),
+            "env: {:?}",
+            plan.configs[0].env
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compose_environment_null_inherits_runtime_env_instead_of_null_literal() {
+        let project_id = format!(
+            "envfile-null-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dir = crate::types::projects_dir().join(&project_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("api.env"), "INHERITED=from-env-file\n").unwrap();
+
+        // `INHERITED:` is null in the environment map — docker resolves it from
+        // the environment; it must never become the literal "null".
+        let yaml = "services:\n  web:\n    image: example/web\n    environment:\n      INHERITED:\n      EXPLICIT: set\n    env_file: api.env\n";
+        let extra_env = vec!["INHERITED=from-runtime".to_string()];
+        let plan = build_compose_run_plan(yaml, &project_id, &extra_env, None, false).unwrap();
+        let env = &plan.configs[0].env;
+        assert!(!env.iter().any(|v| v.contains("null")), "no literal null values: {env:?}");
+        assert!(env.iter().any(|v| v == "INHERITED=from-env-file"), "env_file beats inherited: {env:?}");
+        assert!(env.iter().any(|v| v == "EXPLICIT=set"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compose_environment_beats_env_file_beats_runtime_env() {
+        let project_id = format!(
+            "envfile-precedence-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let dir = crate::types::projects_dir().join(&project_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("api.env"), "BOTH=from-file\nSHARED=from-file\n").unwrap();
+
+        // Every layer defines BOTH; runtime env + env_file define SHARED.
+        let yaml = "services:\n  web:\n    image: example/web\n    environment:\n      BOTH: from-environment\n      ONLY_ENV: environ\n    env_file: api.env\n";
+        let extra_env = vec!["BOTH=from-runtime".to_string(), "SHARED=from-runtime".to_string()];
+        let plan = build_compose_run_plan(yaml, &project_id, &extra_env, None, false).unwrap();
+        let env = &plan.configs[0].env;
+        let pos = |needle: &str| env.iter().position(|v| v == needle).unwrap();
+        assert_eq!(env[pos("SHARED=from-file")], "SHARED=from-file");
+        // Docker precedence via last-entry-wins: environment > env_file > runtime env.
+        assert!(pos("BOTH=from-environment") > pos("BOTH=from-file"));
+        assert!(pos("BOTH=from-file") > pos("BOTH=from-runtime"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -607,7 +794,7 @@ services:
             assert!(compose.services["collector"].ports.is_none());
             assert_eq!(compose.detect_public_service().unwrap(), None);
 
-            let mut plan = ComposeRunPlan::from_compose(&compose, &project_id, &[], None).unwrap();
+            let mut plan = ComposeRunPlan::from_compose(&compose, &project_id, &[], None, false).unwrap();
             assert_eq!(plan.pub_service_name, None);
             let workload = &plan.configs[0];
             assert!(workload.host_network);

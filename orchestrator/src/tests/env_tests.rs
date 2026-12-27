@@ -173,3 +173,45 @@ async fn env_scopes_read_vs_manage() {
 
     cleanup(&project);
 }
+
+/// Compose env_file uploads: flat names land beside compose.yaml verbatim;
+/// path separators and traversal are rejected server-side.
+#[tokio::test]
+async fn env_files_upload_writes_flat_and_rejects_paths() {
+    let server = test_server().await;
+    login(&server, "env-files-owner").await;
+    let project = project_id("files");
+    setup(&server, &project).await;
+
+    let resp = server
+        .put(&format!("/projects/{project}/env-files"))
+        .json(&json!({"files": [{"name": "api.env", "content": "API_KEY=abc\n"}]}))
+        .await;
+    resp.assert_status(StatusCode::OK);
+    let raw = std::fs::read_to_string(std::path::Path::new("projects").join(&project).join("api.env")).unwrap();
+    assert_eq!(raw, "API_KEY=abc\n", "file content must be stored verbatim");
+
+    let url = format!("/projects/{project}/env-files");
+    server
+        .put(&url)
+        .json(&json!({"files": [{"name": "sub/evil.env", "content": "X=1"}]}))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    server
+        .put(&url)
+        .json(&json!({"files": [{"name": "../evil.env", "content": "X=1"}]}))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    server
+        .put(&url)
+        .json(&json!({"files": [{"name": ".", "content": "X=1"}]}))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    server.put(&url).json(&json!({"files": []})).await.assert_status(StatusCode::BAD_REQUEST);
+
+    // Nothing escaped the project directory.
+    assert!(!std::path::Path::new("projects").join("api.env").exists());
+    assert!(!std::path::Path::new("evil.env").exists());
+
+    cleanup(&project);
+}

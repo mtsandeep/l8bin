@@ -181,6 +181,7 @@ use utoipa::OpenApi;
         // Env
         crate::routes::env::get_project_env,
         crate::routes::env::update_project_env,
+        crate::routes::env::update_project_env_files,
         // GitHub
         crate::routes::github::connect::connection_status,
         crate::routes::github::connect::list_connections,

@@ -152,7 +152,7 @@ pub(super) async fn build_and_deploy(
     // Runtime-env checkpoint for single-image redeploys, after build-env selection
     // (same order as the first-deploy flow). Compose asks in `deploy_compose`.
     if !is_new_project {
-        super::flow::maybe_update_runtime_env(client, server, project_id).await?;
+        super::flow::maybe_update_runtime_env(client, server, project_id, None).await?;
     }
 
     if cfg!(target_os = "windows") && !has_dockerfile {
@@ -253,6 +253,7 @@ pub(super) async fn build_and_deploy(
         "Deploy successful!",
         &format!("Deploy failed for project '{}'", project_id),
         Some(image.path.as_str()),
+        None,
         &mut timer,
     )
     .await?;
@@ -278,14 +279,23 @@ pub(super) async fn finish_deploy_response(
     success_label: &str,
     fail_label: &str,
     cleanup_tar: Option<&str>,
+    compose_override: Option<&[String]>,
     timer: &mut ShipTimer,
 ) -> Result<Option<String>> {
     if status == ProjectStatus::Unconfigured {
         deploy_spinner.finish_and_clear();
         println!("  {} {}", "✔".green(), staged_label);
         let stage_node_name = resolve_node_name(nodes, stage_node);
-        let started =
-            await_runtime_config_and_start(client, server, project_id, stage_node, stage_node_name, timer).await?;
+        let started = await_runtime_config_and_start(
+            client,
+            server,
+            project_id,
+            stage_node,
+            stage_node_name,
+            compose_override,
+            timer,
+        )
+        .await?;
         if let Some(path) = cleanup_tar {
             let _ = std::fs::remove_file(path);
         }
@@ -409,7 +419,7 @@ async fn deploy_compose(
     let root_env_paths =
         super::env::resolve_env_files_with_default(project_dir, &env_source, true, false, !is_new_project)?;
     if !is_new_project {
-        super::flow::maybe_update_runtime_env(client, server, project_id).await?;
+        super::flow::maybe_update_runtime_env(client, server, project_id, Some(compose_files)).await?;
     }
 
     print_building_services(&build_infos);
@@ -497,6 +507,7 @@ async fn deploy_compose(
             "Compose deploy successful!",
             &format!("Compose deploy failed for project '{}'", project_id),
             None,
+            Some(compose_files),
             timer,
         )
         .await?

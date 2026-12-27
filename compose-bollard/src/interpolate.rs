@@ -37,7 +37,9 @@ pub fn interpolate(value: &mut serde_yaml::Value, env: &HashMap<String, String>,
 }
 
 /// Replace variable references in a single string.
-fn interpolate_string(s: &str, env: &HashMap<String, String>, strict: bool) -> Result<String> {
+/// Public so env-file loaders can interpolate individual `KEY=VALUE` values
+/// with the same rules as the rest of the compose file.
+pub fn interpolate_string(s: &str, env: &HashMap<String, String>, strict: bool) -> Result<String> {
     let mut result = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
 
@@ -50,12 +52,21 @@ fn interpolate_string(s: &str, env: &HashMap<String, String>, strict: bool) -> R
                     result.push('$');
                 }
                 Some('{') => {
-                    // ${...} form
+                    // ${...} form — braces may nest (e.g. ${A:-${B:-c}})
                     chars.next(); // consume '{'
                     let mut expr = String::new();
+                    let mut depth = 0usize;
                     loop {
                         match chars.next() {
-                            Some('}') => break,
+                            Some('}') if depth == 0 => break,
+                            Some('}') => {
+                                depth -= 1;
+                                expr.push('}');
+                            }
+                            Some('{') => {
+                                depth += 1;
+                                expr.push('{');
+                            }
                             Some(c) => expr.push(c),
                             None => {
                                 return Err(ComposeError::InterpolationError(format!(
@@ -92,8 +103,11 @@ fn interpolate_string(s: &str, env: &HashMap<String, String>, strict: bool) -> R
     Ok(result)
 }
 
-/// Resolve a `${expr}` with modifiers: `:-` (default), `:+` (alternate), `:?` (error).
-/// Bare `-`/`+` are unsupported and fall through to a plain lookup.
+/// Resolve a `${expr}` with modifiers. Colon forms test **unset or empty**:
+/// `:-` (default), `:+` (alternate), `:?` (error). Bare forms test **unset
+/// only**, per the Compose spec: `-` (default), `+` (alternate), `?` (error).
+/// Default/alternate/error texts are themselves interpolated, so nested
+/// references like `${A:-${B}}` resolve.
 fn resolve_expression(expr: &str, env: &HashMap<String, String>, strict: bool) -> Result<String> {
     let (var, rest) = match expr.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
         Some(idx) => (&expr[..idx], &expr[idx..]),
@@ -104,34 +118,62 @@ fn resolve_expression(expr: &str, env: &HashMap<String, String>, strict: bool) -
         return Ok(resolve_var(expr, env));
     }
 
-    let val = resolve_var(var, env);
+    let set = lookup(var, env);
+    let is_set = set.is_some();
+    let value = set.clone().unwrap_or_default();
+    let empty = value.is_empty();
+
+    // Operator texts may contain nested references.
+    let text = |s: &str| interpolate_string(s, env, strict);
 
     if let Some(default) = rest.strip_prefix(":-") {
-        Ok(if val.is_empty() { default.to_string() } else { val })
-    } else if let Some(alternate) = rest.strip_prefix(":+") {
-        Ok(if val.is_empty() { String::new() } else { alternate.to_string() })
-    } else if let Some(msg) = rest.strip_prefix(":?") {
-        if val.is_empty() && strict {
+        return if empty { text(default) } else { Ok(value) };
+    }
+    if let Some(default) = rest.strip_prefix('-') {
+        return if is_set { Ok(value) } else { text(default) };
+    }
+    if let Some(alternate) = rest.strip_prefix(":+") {
+        return if empty { Ok(String::new()) } else { text(alternate) };
+    }
+    if let Some(alternate) = rest.strip_prefix('+') {
+        return if is_set { text(alternate) } else { Ok(String::new()) };
+    }
+    if let Some(msg) = rest.strip_prefix(":?") {
+        if empty && strict {
             let message = if msg.is_empty() {
                 format!("required variable '{var}' is not set or is empty")
             } else {
                 msg.to_string()
             };
-            Err(ComposeError::InterpolationError(message))
-        } else {
-            Ok(val)
+            return Err(ComposeError::InterpolationError(message));
         }
-    } else if rest.is_empty() {
-        Ok(val)
+        return Ok(value);
+    }
+    if let Some(msg) = rest.strip_prefix('?') {
+        if !is_set && strict {
+            let message =
+                if msg.is_empty() { format!("required variable '{var}' is not set") } else { msg.to_string() };
+            return Err(ComposeError::InterpolationError(message));
+        }
+        return Ok(value);
+    }
+    if rest.is_empty() {
+        Ok(value)
     } else {
-        // Unknown operator suffix (e.g. bare `-`/`+`); resolve as a plain lookup.
+        // Unknown operator suffix (e.g. `${VAR/foo/bar}`, unsupported by Compose);
+        // resolve as a plain lookup of the whole expression.
         Ok(resolve_var(expr, env))
     }
 }
 
 /// Look up a plain variable name in env, falling back to system env.
+fn lookup(name: &str, env: &HashMap<String, String>) -> Option<String> {
+    env.get(name).cloned().or_else(|| std::env::var(name).ok())
+}
+
+/// Look up a plain variable name, resolving to an empty string when unset.
 fn resolve_var(name: &str, env: &HashMap<String, String>) -> String {
-    if let Some(val) = env.get(name) { val.clone() } else { std::env::var(name).unwrap_or_default() }
+    lookup(name, env).unwrap_or_default()
 }
 
 /// Build an environment map from extra_env KEY=VALUE strings and system env vars.
@@ -359,5 +401,74 @@ mod tests {
         interpolate(&mut value, &env, false).unwrap();
         let cmd = value["services"]["web"]["command"].as_str().unwrap();
         assert_eq!(cmd, "app --db postgres://x");
+    }
+
+    // ── Nested braces and recursive operator texts ────────────────────────────
+
+    #[test]
+    fn test_nested_default_resolves() {
+        let env = HashMap::new();
+        let mut val = serde_yaml::Value::String("${A:-${B:-c}}".to_string());
+        interpolate(&mut val, &env, false).unwrap();
+        assert_eq!(val.as_str().unwrap(), "c");
+    }
+
+    #[test]
+    fn test_nested_default_uses_inner_value() {
+        let mut env = HashMap::new();
+        env.insert("B".to_string(), "bee".to_string());
+        let mut val = serde_yaml::Value::String("${A:-${B:-c}}".to_string());
+        interpolate(&mut val, &env, false).unwrap();
+        assert_eq!(val.as_str().unwrap(), "bee");
+    }
+
+    #[test]
+    fn test_default_text_is_interpolated() {
+        let mut env = HashMap::new();
+        env.insert("B".to_string(), "bee".to_string());
+        let mut val = serde_yaml::Value::String("${A:-x$B}".to_string());
+        interpolate(&mut val, &env, false).unwrap();
+        assert_eq!(val.as_str().unwrap(), "xbee");
+    }
+
+    // ── Bare (unset-only) operator forms ──────────────────────────────────────
+
+    #[test]
+    fn test_bare_dash_defaults_only_when_unset() {
+        let mut env = HashMap::new();
+        env.insert("SET_EMPTY".to_string(), String::new());
+        let mut set = serde_yaml::Value::String("${SET_EMPTY-fallback}".to_string());
+        interpolate(&mut set, &env, false).unwrap();
+        assert_eq!(set.as_str().unwrap(), "", "set-but-empty keeps the empty value");
+
+        let mut unset = serde_yaml::Value::String("${UNSET-fallback}".to_string());
+        interpolate(&mut unset, &env, false).unwrap();
+        assert_eq!(unset.as_str().unwrap(), "fallback");
+    }
+
+    #[test]
+    fn test_bare_plus_alternates_only_when_unset() {
+        let mut env = HashMap::new();
+        env.insert("SET_EMPTY".to_string(), String::new());
+        let mut set = serde_yaml::Value::String("${SET_EMPTY+alt}".to_string());
+        interpolate(&mut set, &env, false).unwrap();
+        assert_eq!(set.as_str().unwrap(), "alt", "bare + fires when set, even if empty");
+
+        let mut unset = serde_yaml::Value::String("${UNSET+alt}".to_string());
+        interpolate(&mut unset, &env, false).unwrap();
+        assert_eq!(unset.as_str().unwrap(), "");
+    }
+
+    #[test]
+    fn test_bare_question_errors_only_when_unset() {
+        let mut env = HashMap::new();
+        env.insert("SET_EMPTY".to_string(), String::new());
+        let mut set = serde_yaml::Value::String("${SET_EMPTY?required}".to_string());
+        interpolate(&mut set, &env, true).unwrap();
+        assert_eq!(set.as_str().unwrap(), "", "set-but-empty passes bare ?");
+
+        let mut unset = serde_yaml::Value::String("${UNSET?required}".to_string());
+        let err = interpolate(&mut unset, &env, true).unwrap_err();
+        assert!(matches!(err, ComposeError::InterpolationError(m) if m == "required"));
     }
 }

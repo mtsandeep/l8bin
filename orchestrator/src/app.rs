@@ -62,6 +62,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
     // Routes - Manage (session OR deploy token with scope >= manage)
     let manage_routes = Router::new()
         .route("/projects/{id}/env", put(crate::routes::env::update_project_env))
+        .route("/projects/{id}/env-files", put(crate::routes::env::update_project_env_files))
         .route("/projects/{id}/stop", post(crate::routes::manage::handlers::stop_project_route))
         .route("/projects/{id}/start", post(crate::routes::manage::handlers::start_project_route))
         .route("/projects/{id}/migrate", post(crate::routes::manage::handlers::migrate_project))

@@ -20,6 +20,7 @@ use crate::nodes;
 use crate::routes::manage::helpers::{ensure_node_reachable, read_local_env_raw};
 
 const MAX_ENV_BYTES: usize = 64 * 1024;
+const MAX_ENV_FILES_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
 // ── Schemas ──────────────────────────────────────────────────────────────────
 
@@ -65,6 +66,19 @@ pub struct UpdateEnvResponse {
     pub vars: Vec<EnvVarInfo>,
     pub pending_apply: bool,
     pub message: String,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct EnvFileUpload {
+    /// Flat file name (no separators) placed beside the project's `compose.yaml`.
+    pub name: String,
+    /// Full file content.
+    pub content: String,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct UpdateEnvFilesRequest {
+    pub files: Vec<EnvFileUpload>,
 }
 
 // ── Pure helpers (unit-tested) ───────────────────────────────────────────────
@@ -228,6 +242,107 @@ async fn write_env_content(
 }
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
+
+/// Write flat env files beside the project's `compose.yaml` (local FS or node agent).
+#[utoipa::path(
+    put,
+    path = "/projects/{id}/env-files",
+    request_body = UpdateEnvFilesRequest,
+    description = "Upload flat env files referenced by compose `env_file:` entries; they land beside compose.yaml on the node with their real names.",
+    params(("id" = String, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "Files written"),
+        (status = 400, description = "Invalid file name or size"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
+        (status = 404, description = "Project not found"),
+        (status = 503, description = "Node offline"),
+    ),
+    tag = "env",
+    security(
+        ("session_auth" = []),
+        ("bearer_token" = []),
+    ),
+)]
+pub async fn update_project_env_files(
+    auth_session: AuthSession<PasswordBackend>,
+    token: Option<Extension<TokenContext>>,
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Json(payload): Json<UpdateEnvFilesRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if payload.files.is_empty() {
+        return Err(ApiError::bad_request("no files provided"));
+    }
+    for file in &payload.files {
+        if !litebin_common::compose_env_file::is_flat_env_file_name(&file.name) {
+            return Err(ApiError::bad_request(format!(
+                "invalid env file name '{}': must be a flat file name (no path separators)",
+                file.name
+            )));
+        }
+        if file.content.len() > MAX_ENV_BYTES {
+            return Err(ApiError::payload_too_large(format!("env file '{}' exceeds {MAX_ENV_BYTES} bytes", file.name)));
+        }
+    }
+    let total: usize = payload.files.iter().map(|f| f.content.len()).sum();
+    if total > MAX_ENV_FILES_TOTAL_BYTES {
+        return Err(ApiError::payload_too_large(format!(
+            "env files total {total} bytes exceeds the {MAX_ENV_FILES_TOTAL_BYTES} byte per-request limit"
+        )));
+    }
+    let project = load_project(&state, &project_id).await?;
+    let node_id = project.node_id.as_deref().unwrap_or("local");
+
+    if node_id == "local" {
+        crate::routes::manage::helpers::ensure_project_dir_and_env(&project.id);
+        let dir = std::path::PathBuf::from("projects").join(&project.id);
+        for file in &payload.files {
+            let path = dir.join(&file.name);
+            std::fs::write(&path, &file.content)
+                .map_err(|e| ApiError::internal(format!("failed to write '{}': {e}", file.name)))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    } else {
+        ensure_node_reachable(&state, node_id).await?;
+        let agent = nodes::client::AgentClient::resolve(&state, node_id)
+            .await
+            .map_err(|e| ApiError::service_unavailable(format!("node client unavailable: {e}")))?;
+        let req = litebin_common::agent_api::EnvFilesWriteRequest {
+            project_id: project.id.clone(),
+            files: payload
+                .files
+                .iter()
+                .map(|f| litebin_common::agent_api::EnvFilePayload { name: f.name.clone(), content: f.content.clone() })
+                .collect(),
+        };
+        agent
+            .write_env_files(&req)
+            .await
+            .map_err(|e| ApiError::bad_gateway(format!("failed to write env files on node: {e}")))?;
+    }
+
+    // Audit: names only, never contents.
+    let actor = if let Some(u) = auth_session.user().await.as_ref() {
+        format!("session user '{}'", u.username)
+    } else if let Some(Extension(ctx)) = &token {
+        format!("deploy-token(user {}, scope {})", ctx.user_id, ctx.scope)
+    } else {
+        "unknown".to_string()
+    };
+    tracing::info!(
+        project = %project.id,
+        actor = %actor,
+        files = ?payload.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        "compose env files uploaded"
+    );
+
+    Ok(Json(serde_json::json!({"status": "updated", "written": payload.files.len()})))
+}
 
 async fn load_project(state: &AppState, project_id: &str) -> Result<Project, ApiError> {
     sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")

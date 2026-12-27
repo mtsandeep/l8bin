@@ -282,6 +282,83 @@ services:
 }
 
 #[test]
+fn env_file_string_form_is_translated() {
+    let r = report(
+        r#"
+services:
+  web:
+    image: nginx
+    env_file: .env
+"#,
+    );
+    assert!(r.ok, "findings: {:#?}", r.findings);
+    let f = r.findings.iter().find(|f| f.path == "services.web.env_file").expect("env_file finding");
+    assert_eq!(f.disposition, FindingDisposition::Translated);
+    assert!(f.message.contains("loaded from the project directory"), "msg: {}", f.message);
+}
+
+#[test]
+fn env_file_list_of_strings_is_translated() {
+    let r = report(
+        r#"
+services:
+  web:
+    image: nginx
+    env_file:
+      - ./a.env
+      - ./b.env
+"#,
+    );
+    assert!(r.ok);
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| { f.path == "services.web.env_file" && f.disposition == FindingDisposition::Translated })
+    );
+}
+
+#[test]
+fn env_file_long_syntax_is_translated() {
+    let r = report(
+        r#"
+services:
+  web:
+    image: nginx
+    env_file:
+      - path: ./default.env
+        required: true
+      - path: ./optional.env
+        required: false
+        format: raw
+"#,
+    );
+    assert!(r.ok, "findings: {:#?}", r.findings);
+    assert!(
+        r.findings
+            .iter()
+            .any(|f| { f.path == "services.web.env_file" && f.disposition == FindingDisposition::Translated })
+    );
+}
+
+#[test]
+fn env_file_is_no_longer_reported_as_overridden() {
+    // The typed field must not also surface through the ignored-fields table.
+    let r = report(
+        r#"
+services:
+  web:
+    image: nginx
+    env_file: .env
+"#,
+    );
+    assert!(
+        !r.findings.iter().any(|f| f.path.ends_with("env_file") && f.disposition == FindingDisposition::Overridden),
+        "findings: {:#?}",
+        r.findings
+    );
+}
+
+#[test]
 fn findings_use_concrete_names_when_project_id_known() {
     let r = report_for(
         r#"

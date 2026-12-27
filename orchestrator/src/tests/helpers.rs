@@ -241,6 +241,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/projects/{id}/services/{name}/settings", patch(routes::settings::update_service_settings))
         .route("/projects/{id}/routes", post(routes::projects::create_route))
         .route("/projects/{id}/env", axum::routing::put(routes::env::update_project_env))
+        .route("/projects/{id}/env-files", axum::routing::put(routes::env::update_project_env_files))
         .route("/projects/{id}/stop", post(routes::manage::handlers::stop_project))
         .route("/projects/{id}/start", post(routes::manage::handlers::start_project))
         .route("/projects/{id}/duplicate", post(routes::manage::handlers::duplicate_project))

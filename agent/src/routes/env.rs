@@ -7,7 +7,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-use litebin_common::agent_api::{EnvFileResponse, EnvWriteRequest};
+use litebin_common::agent_api::{EnvFileResponse, EnvFilesWriteRequest, EnvWriteRequest};
+use litebin_common::compose_env_file::is_flat_env_file_name;
 use litebin_common::error::ApiError;
 
 use super::containers::env::{env_has_changed, projects_dir, read_env_raw};
@@ -54,3 +55,54 @@ pub async fn write_env(
 }
 
 const MAX_ENV_BYTES: usize = 64 * 1024;
+const MAX_ENV_FILES_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// POST /internal/env-files — write flat env files beside the project's `compose.yaml`
+/// so compose `env_file:` references resolve on this node. Names are confined to a
+/// single safe path component (subdirectory references must be placed manually).
+pub async fn write_env_files(
+    State(_state): State<AgentState>,
+    Json(req): Json<EnvFilesWriteRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if req.project_id.is_empty() || req.project_id.contains('/') || req.project_id.contains('\\') {
+        return Err(ApiError::bad_request("invalid project id"));
+    }
+    if req.files.is_empty() {
+        return Err(ApiError::bad_request("no files provided"));
+    }
+    for file in &req.files {
+        if !is_flat_env_file_name(&file.name) {
+            return Err(ApiError::bad_request(format!("invalid env file name '{}'", file.name)));
+        }
+        if file.content.len() > MAX_ENV_BYTES {
+            return Err(ApiError::payload_too_large(format!(
+                "env file '{}' exceeds {} bytes",
+                file.name, MAX_ENV_BYTES
+            )));
+        }
+    }
+    let total: usize = req.files.iter().map(|f| f.content.len()).sum();
+    if total > MAX_ENV_FILES_TOTAL_BYTES {
+        return Err(ApiError::payload_too_large(format!(
+            "env files total {total} bytes exceeds the {MAX_ENV_FILES_TOTAL_BYTES} byte per-request limit"
+        )));
+    }
+
+    let project_dir = projects_dir().join(&req.project_id);
+    std::fs::create_dir_all(&project_dir)
+        .map_err(|e| ApiError::internal(format!("failed to create project directory: {e}")))?;
+
+    for file in &req.files {
+        let path = project_dir.join(&file.name);
+        std::fs::write(&path, &file.content)
+            .map_err(|e| ApiError::internal(format!("failed to write '{}': {e}", file.name)))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    tracing::info!(project = %req.project_id, count = req.files.len(), "env files uploaded via orchestrator");
+    Ok(Json(json!({"status": "updated", "written": req.files.len()})))
+}

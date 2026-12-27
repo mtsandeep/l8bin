@@ -52,11 +52,6 @@ pub(super) const IGNORED_SERVICE_FIELDS: &[(&str, FindingDisposition, &str)] = &
         FindingDisposition::Overridden,
         "container_name is overridden; LiteBin names containers litebin-<project>.<service>",
     ),
-    (
-        "env_file",
-        FindingDisposition::Overridden,
-        "env_file is not loaded from Compose; provide runtime env via LiteBin secrets / .env.l8bin instead",
-    ),
     ("logging", FindingDisposition::Overridden, "logging is overridden by LiteBin (json-file, 10m × 3)"),
     (
         "deploy",

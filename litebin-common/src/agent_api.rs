@@ -55,6 +55,7 @@ pub const CADDY_SYNC_PATH: &str = "/caddy/sync";
 pub const PROJECT_META_PATH: &str = "/internal/project-meta";
 pub const ENV_GET_PATH: &str = "/internal/env";
 pub const ENV_WRITE_PATH: &str = "/internal/env";
+pub const ENV_FILES_WRITE_PATH: &str = "/internal/env-files";
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -398,6 +399,23 @@ pub struct EnvWriteRequest {
     pub project_id: String,
     /// Full file content (merge/replace already applied).
     pub content: String,
+}
+
+/// One compose `env_file` referenced by a project, uploaded verbatim so it
+/// lands beside `compose.yaml` with its real name.
+#[derive(Serialize, Deserialize)]
+pub struct EnvFilePayload {
+    /// Flat file name (no separators) inside `projects/<id>/`.
+    pub name: String,
+    /// Full file content.
+    pub content: String,
+}
+
+/// POST /internal/env-files — write flat env files beside the project's `compose.yaml`.
+#[derive(Serialize, Deserialize)]
+pub struct EnvFilesWriteRequest {
+    pub project_id: String,
+    pub files: Vec<EnvFilePayload>,
 }
 
 /// POST /internal/mint-backup-token — mint a short-lived agent backup token.

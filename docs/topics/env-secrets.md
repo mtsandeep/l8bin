@@ -22,8 +22,23 @@ The CLI scans the project root for files matching `.env*` (excluding `.env.examp
 - **`l8b ship`** (interactive): shows the detected files and asks **Use these files** (default), **Pick specific files...**, or **Skip build env**. Passing `--secret` or `--no-env` skips the prompt.
 - **`l8b deploy`** (non-interactive): includes all detected files automatically. Use `--no-env` to exclude them.
 
+### Split build-time env into a separate file so `.env` stays out of the image
+
+You decide which file feeds which side — the prompts above and the runtime checkpoint are the levers. The simplest split keeps two files, and the guarantee is straightforward: if the secret file is never picked into the build, it never enters the build context at all — so even a Dockerfile that does nothing special (a bare `COPY . .`) has nothing to bake. No multi-stage tricks or dockerignore hygiene required:
+
+- **`.env`** — your **runtime secrets** (DB URLs, API keys, salts). This is already the default on the runtime side everywhere: `l8b env push` reads it without a flag, the runtime checkpoint offers it first, and it's what lands in `projects/<id>/.env`. Never select it in the build prompt.
+- **`.env.build`** — variables the **image build** needs (e.g. `NEXT_PUBLIC_*`, versions, feature flags that are safe to bake in). Select only this file in the build prompt (**Pick specific files...**), or pass `--secret .env.build` in CI.
+
+`build` beats `deploy` as a name because a deploy spans both building *and* running — `.env.deploy` wouldn't say which side it feeds.
+
+Things to know:
+
+- The build prompt lists **all** `.env*` files, including `.env` — the convention works by picking correctly: choose **Pick specific files... → `.env.build`**, or `--secret .env.build` / `--no-env` in CI.
+- `.env.example` is never included in builds.
+- Compose synergy: `env_file: .env` is the natural pairing. LiteBin already injects the pushed `.env` into every container at start, so the compose line just documents the intent — and that file is never uploaded by ship, because it *is* the runtime env.
+
 ### 2. How Files Reach the Build
-- **Dockerfile builds**: the selected files are re-included in the Docker build context via a transient `<Dockerfile>.dockerignore` (removed after the build). Your files themselves are never touched. Note that a `COPY . .` in your Dockerfile **does bake them into image layers** — keep real secrets in runtime env (below).
+- **Dockerfile builds**: the selected files are re-included in the Docker build context via a transient `<Dockerfile>.dockerignore` (removed after the build). Your files themselves are never touched. Note that a `COPY . .` in your Dockerfile **does bake them into image layers** — keep real secrets in runtime env (below), or split them out with the [`.env.build` convention](#split-build-time-env-into-a-separate-file-so-env-stays-out-of-the-image).
 - **Railpack builds** (no Dockerfile): the selected files are parsed and passed to Railpack as build-time env — names on the command line, values through the CLI's environment. LiteBin itself writes none of them into the image; keep real secrets in runtime env (below).
 
 ### 3. Multi-Service (compose) Builds
@@ -118,6 +133,34 @@ After a successful start, the same path remains available for later secret updat
 
 ---
 
+## Compose `env_file` Support (Multi-Service)
+
+Docker Compose `env_file:` entries in your `compose.yaml` are honored. All three spec forms are supported:
+
+```yaml
+services:
+  web:
+    env_file: .env                      # single file
+  api:
+    env_file:
+      - ./api.env                       # list — later files win for duplicate keys
+      - path: ./optional.env
+        required: false                 # silently skipped when missing
+        format: raw                     # values used as-is, no ${VAR} expansion
+```
+
+### How it works
+- **Resolution**: relative paths resolve beside `compose.yaml`, i.e. inside `projects/<id>/` on the node. Paths must stay inside the project directory — `..` escapes and outside absolute paths are rejected.
+- **Upload**: during `l8b ship`, the CLI collects every `env_file` reference from your compose file and uploads the ones that exist locally as **flat files** (e.g. `api.env`) to the node, preserving their names. `.env` is skipped — it *is* the runtime env file. Subdirectory references (`config/api.env`) can't be auto-uploaded: create them on the node at `projects/<id>/config/api.env` (the checkpoint lists exactly what's missing).
+- **Injection**: at container start, each service's env files are read and the variables are injected with docker's precedence — compose `environment:` wins, then env_file values, then the project runtime env fills the rest.
+- **Interpolation**: unquoted and double-quoted values get `${VAR}` expansion (including `:-` / `:+` / `:?` forms and `$$`), resolved in compose's order: project runtime env first, then the service's compose `environment:` values, then keys defined earlier in the same or earlier env files (so `A=1` + `B=${A}x` works, and the runtime env wins if both define a key). Bare `VAR` lines inherit from that pool and are dropped when unset; `KEY: value` is accepted like `KEY=value`. Single-quoted values stay literal, and `format: raw` passes values as-is — quotes and `$` signs kept, no expansion (the `docker run --env-file` parser).
+- **Missing files**: a missing file with `required: true` (the default) **fails container start** with the missing path — place it and start again. Deploy validation is lenient, so you can deploy first and add files before starting. The "Awaiting runtime configuration" checkpoint is the natural place to do this.
+- **Fresh values on every (re)start**: env files are re-read whenever a service starts or is recreated — a deploy, start, or dashboard Recreate picks up edits without touching the image. (Wake only *starts* services that aren't already running; to apply env edits to a running compose project, use Recreate.)
+
+> **Precedence note:** explicit compose `environment:` values now always win over pushed runtime env for multi-service projects, matching docker compose. If you previously relied on the runtime `.env` overriding an `environment:` key, move that override into the compose file (or remove the `environment:` entry).
+
+---
+
 ## Usage Guide
 
 ### Interactive Selection
@@ -136,5 +179,6 @@ l8b deploy --no-env
 
 ### Best Practices
 - **Keep secrets local**: Always keep your active `.env` files in your `.gitignore`.
+- **Split by role**: Keep runtime secrets in `.env` and build inputs in `.env.build`; in the build prompt pick only `.env.build` — see [splitting build-time env into a separate file](#split-build-time-env-into-a-separate-file-so-env-stays-out-of-the-image).
 - **Manage sensitive keys at runtime**: Use the server-side `projects/<id>/.env` for sensitive backend credentials (like `SESSION_SECRET` or `DATABASE_URL`) to keep them out of your image builds entirely.
 - **Recreate on change**: If your container is currently running, you can trigger a recreate from the Dashboard to apply env changes immediately. Otherwise, changes are picked up automatically on the next container wake-up.

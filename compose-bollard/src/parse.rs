@@ -52,6 +52,50 @@ pub enum BuildConfig {
     None,
 }
 
+/// A single `env_file` entry: short string form (`- ./default.env`) or long
+/// object form (`- path: ./default.env, required: true`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EnvFileEntry {
+    /// Short form: `env_file: ./default.env`
+    Path(String),
+    /// Long form with per-file attributes.
+    Object {
+        path: String,
+        #[serde(default = "default_true")]
+        required: bool,
+        /// `raw` skips `${VAR}` interpolation of values (they are used as-is).
+        format: Option<String>,
+    },
+}
+
+/// `env_file` attribute: single string or a list of files.
+/// List entries are processed top-down; the last file wins for duplicate keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EnvFileConfig {
+    /// `env_file: .env`
+    Path(String),
+    /// `env_file: [./a.env, { path: ./b.env, required: false }]`
+    List(Vec<EnvFileEntry>),
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Flat description of one `env_file` entry, normalized across YAML forms.
+#[derive(Debug, Clone)]
+pub struct EnvFileSpec {
+    /// Path as written in the compose file (relative to the compose file's directory).
+    pub path: String,
+    /// Missing file is an error when `true` (the default), silently skipped when `false`.
+    pub required: bool,
+    /// `format:` as written — `None`/`"raw"` are supported, anything else is
+    /// rejected by the loader (matching Docker's format registry).
+    pub format: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ComposeService {
     pub image: Option<String>,
@@ -63,6 +107,7 @@ pub struct ComposeService {
     pub user: Option<String>,
 
     pub environment: Option<serde_yaml::Value>,
+    pub env_file: Option<EnvFileConfig>,
     pub labels: Option<serde_yaml::Value>,
 
     pub ports: Option<Vec<String>>,
@@ -118,6 +163,25 @@ impl ComposeService {
         })
     }
 
+    /// Normalized `env_file` entries in declaration order.
+    pub fn env_file_specs(&self) -> Vec<EnvFileSpec> {
+        match &self.env_file {
+            None => Vec::new(),
+            Some(EnvFileConfig::Path(p)) => {
+                vec![EnvFileSpec { path: p.clone(), required: true, format: None }]
+            }
+            Some(EnvFileConfig::List(entries)) => entries
+                .iter()
+                .map(|e| match e {
+                    EnvFileEntry::Path(p) => EnvFileSpec { path: p.clone(), required: true, format: None },
+                    EnvFileEntry::Object { path, required, format } => {
+                        EnvFileSpec { path: path.clone(), required: *required, format: format.clone() }
+                    }
+                })
+                .collect(),
+        }
+    }
+
     /// Parse `depends_on` into a Vec<String>.
     /// Compose format: either a list of strings or a map of service→condition.
     pub fn dependency_names(&self) -> Vec<String> {
@@ -156,6 +220,9 @@ impl ComposeService {
 
     /// Parse `environment` into a Vec<"KEY=VALUE">.
     /// Handles both `KEY: VALUE` (map) and `KEY=VALUE` (list) formats.
+    /// A null map value (`KEY:`) is omitted — per the Compose spec it means
+    /// "resolve from the environment, unset if unresolvable", never the
+    /// literal string "null".
     pub fn env_list(&self) -> Vec<String> {
         match &self.environment {
             None => Vec::new(),
@@ -166,6 +233,9 @@ impl ComposeService {
                 .iter()
                 .filter_map(|(k, v)| {
                     let key = k.as_str()?;
+                    if v.is_null() {
+                        return None;
+                    }
                     let val = match v.as_str() {
                         Some(s) => s.to_string(),
                         None => serde_yaml::to_string(v).ok()?.trim_end().to_string(),
@@ -350,4 +420,47 @@ fn parse_memory_size(s: &str) -> Option<u64> {
     };
     let num: f64 = num_str.trim().parse().ok()?;
     float_to_u64(num * multiplier as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_file_specs_string_form() {
+        let svc: ComposeService = serde_yaml::from_str("image: nginx\nenv_file: .env").unwrap();
+        let specs = svc.env_file_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].path, ".env");
+        assert!(specs[0].required);
+        assert_eq!(specs[0].format, None);
+    }
+
+    #[test]
+    fn env_file_specs_list_of_strings() {
+        let svc: ComposeService = serde_yaml::from_str("image: nginx\nenv_file:\n  - ./a.env\n  - ./b.env").unwrap();
+        let specs = svc.env_file_specs();
+        assert_eq!(specs.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), vec!["./a.env", "./b.env"]);
+        assert!(specs.iter().all(|s| s.required && s.format.is_none()));
+    }
+
+    #[test]
+    fn env_file_specs_long_syntax() {
+        let svc: ComposeService = serde_yaml::from_str(
+            "image: nginx\nenv_file:\n  - path: ./default.env\n    required: true\n  - path: ./optional.env\n    required: false\n    format: raw",
+        )
+        .unwrap();
+        let specs = svc.env_file_specs();
+        assert_eq!(specs.len(), 2);
+        assert!(specs[0].required && specs[0].format.is_none());
+        assert!(!specs[1].required && specs[1].format.as_deref() == Some("raw"));
+    }
+
+    #[test]
+    fn env_file_specs_absent() {
+        let svc: ComposeService = serde_yaml::from_str("image: nginx").unwrap();
+        assert!(svc.env_file_specs().is_empty());
+        // env_file must not leak into `extra`
+        assert!(!svc.extra.contains_key("env_file"));
+    }
 }

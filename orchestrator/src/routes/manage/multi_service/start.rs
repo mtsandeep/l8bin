@@ -76,7 +76,7 @@ async fn build_run_plan(
     let mut plan = if let Some(yaml) = compose_yaml {
         let compose = compose_bollard::ComposeParser::parse_with_interpolation(&yaml, &extra_env, true)
             .map_err(|e| ApiError::internal(format!("invalid compose.yaml: {e}")))?;
-        litebin_common::compose_run::ComposeRunPlan::from_compose(&compose, project_id, &extra_env, None)
+        litebin_common::compose_run::ComposeRunPlan::from_compose(&compose, project_id, &extra_env, None, true)
             .map_err(|e| ApiError::internal(format!("compose error: {e}")))?
     } else {
         // Single-service fallback: build from projects row (no compose.yaml)

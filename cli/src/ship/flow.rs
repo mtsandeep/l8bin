@@ -281,9 +281,16 @@ async fn resume_existing(client: &reqwest::Client, server: &str, project: &Proje
     };
     let node_name = resolve_node_name(&nodes, project.node_id.as_deref());
     let mut timer = ShipTimer::default();
-    let started =
-        await_runtime_config_and_start(client, server, &project.id, project.node_id.as_deref(), node_name, &mut timer)
-            .await?;
+    let started = await_runtime_config_and_start(
+        client,
+        server,
+        &project.id,
+        project.node_id.as_deref(),
+        node_name,
+        None,
+        &mut timer,
+    )
+    .await?;
     timer.finish();
     if started {
         if project.is_background {
@@ -500,7 +507,7 @@ async fn choose_action(
         }
         "Recreate" => {
             // Recreate restarts from the node's .env — offer a push first.
-            maybe_update_runtime_env(client, server, project_id).await?;
+            maybe_update_runtime_env(client, server, project_id, compose_file).await?;
             println!("  :: Recreating {}...", project_id.cyan());
             auth::api_post_json(client, server, &format!("/projects/{}/recreate", project_id), &json!({})).await?;
             println!("  {} Recreated", "✔".green());
@@ -635,6 +642,7 @@ pub(super) async fn await_runtime_config_and_start(
     project_id: &str,
     node_id: Option<&str>,
     node_name: Option<&str>,
+    compose_override: Option<&[String]>,
     timer: &mut ShipTimer,
 ) -> Result<bool> {
     // The checkpoint is configuration, not shipping.
@@ -645,6 +653,10 @@ pub(super) async fn await_runtime_config_and_start(
         "     {}",
         "Runtime variables (DB passwords, API keys, etc.) are injected when containers start.".dimmed()
     );
+
+    // Upload compose env_file references that can ship automatically; the rest
+    // must be placed on the node before containers start.
+    sync_compose_env_files(client, server, project_id, std::path::Path::new("."), compose_override).await;
 
     // Best-effort: env already on the server (e.g. a resume) skips the setup choice.
     let mut has_env = print_server_env(client, server, project_id).await;
@@ -747,7 +759,16 @@ pub(super) async fn await_runtime_config_and_start(
 
 /// Redeploy runtime-env checkpoint: keep current (default) or push from a
 /// local file. Prints nothing unless you push.
-pub(super) async fn maybe_update_runtime_env(client: &reqwest::Client, server: &str, project_id: &str) -> Result<()> {
+pub(super) async fn maybe_update_runtime_env(
+    client: &reqwest::Client,
+    server: &str,
+    project_id: &str,
+    compose_override: Option<&[String]>,
+) -> Result<()> {
+    // Re-upload compose env_file references each deploy — small files, and it
+    // confirms they're on the node.
+    sync_compose_env_files(client, server, project_id, std::path::Path::new("."), compose_override).await;
+
     let choices = vec!["Skip, no changes to env", "Push from a local .env file"];
     let selection = pausing(|| Select::new().with_prompt("  🔒 Runtime env").items(&choices).default(0).interact())?;
     if selection == 1 {
@@ -883,6 +904,82 @@ async fn push_runtime_env_file(client: &reqwest::Client, server: &str, project_i
     println!("  {} Pushed {keys} variable(s) from {file}.", "✓".green());
     println!("  {}", "They take effect when the containers start.".dimmed());
     Ok(())
+}
+
+/// Upload compose `env_file:` references that exist locally as flat files, so
+/// they land beside compose.yaml on the node with their real names. `.env` is
+/// skipped — it IS the runtime env file. References that can't ship
+/// automatically are listed for manual placement on the node.
+async fn sync_compose_env_files(
+    client: &reqwest::Client,
+    server: &str,
+    project_id: &str,
+    project_dir: &std::path::Path,
+    compose_override: Option<&[String]>,
+) {
+    let refs = match super::ui::resolve_compose_files(project_dir, compose_override) {
+        Some(names) => super::ui::parse_merged_compose_files(project_dir, &names)
+            .map(|value| super::ui::collect_env_file_refs(&value))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if refs.is_empty() {
+        return;
+    }
+
+    let mut uploads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    for r in refs {
+        if r.name == ".env" {
+            continue;
+        }
+        match std::fs::read(project_dir.join(&r.name)) {
+            Ok(content) if litebin_common::compose_env_file::is_flat_env_file_name(&r.name) => {
+                uploads.push((r.name, content));
+            }
+            // `required: false` files are silently skipped when missing —
+            // docker compose ignores them too.
+            _ if r.required => pending.push(r.name),
+            _ => {}
+        }
+    }
+
+    if !uploads.is_empty() {
+        let files: Vec<_> = uploads
+            .iter()
+            .map(|(name, content)| serde_json::json!({ "name": name, "content": String::from_utf8_lossy(content) }))
+            .collect();
+        let names: Vec<&str> = uploads.iter().map(|(n, _)| n.as_str()).collect();
+        match crate::auth::api_put_json(
+            client,
+            server,
+            &format!("/projects/{project_id}/env-files"),
+            &serde_json::json!({ "files": files }),
+        )
+        .await
+        {
+            Ok(_) => {
+                println!("  {} Uploaded env file(s): {}", "✓".green(), names.join(", ").dimmed());
+                println!("  {}", "compose env_file references resolve from these on container start.".dimmed());
+            }
+            Err(e) => {
+                println!(
+                    "  {} {}",
+                    "!".yellow(),
+                    format!("Could not upload env files ({e}); place them on the node manually.").yellow()
+                );
+                pending.extend(uploads.into_iter().map(|(n, _)| n));
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        println!("  {} {}", "!".yellow(), "compose env_file references need manual placement on the node:".yellow());
+        for name in &pending {
+            println!("     {} → projects/{project_id}/{name}", name);
+        }
+        println!("     {}", "Create them there before starting; missing required files fail the start.".dimmed());
+    }
 }
 
 // ── Server selection for `l8b ship` ──────────────────────────────────────────

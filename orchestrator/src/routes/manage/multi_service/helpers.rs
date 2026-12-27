@@ -37,7 +37,7 @@ pub(in crate::routes::manage) async fn approved_docker_observe_requesters(
     let plan = if let Some(yaml) = litebin_common::docker::DockerManager::read_compose(&project.id) {
         let compose = compose_bollard::ComposeParser::parse_with_interpolation(&yaml, &extra_env, false)
             .map_err(|e| ApiError::internal(format!("invalid stored compose.yaml: {e}")))?;
-        litebin_common::compose_run::ComposeRunPlan::from_compose(&compose, &project.id, &extra_env, None)
+        litebin_common::compose_run::ComposeRunPlan::from_compose(&compose, &project.id, &extra_env, None, false)
             .map_err(|e| ApiError::internal(format!("stored compose plan error: {e}")))?
     } else {
         litebin_common::compose_run::ComposeRunPlan::single_service(

@@ -171,6 +171,7 @@ pub fn build_router(state: AgentState) -> Router {
         )
         .route("/caddy/sync", post(routes::caddy::sync_caddy))
         .route("/internal/env", get(routes::env::get_env).post(routes::env::write_env))
+        .route("/internal/env-files", post(routes::env::write_env_files))
         .route("/update", post(routes::update::trigger_update))
         .route("/update/restart", post(routes::update::restart_agent))
         .route("/update/status", get(routes::update::update_status))

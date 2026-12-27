@@ -5,6 +5,7 @@ pub mod agent_auth;
 pub mod caddy;
 pub mod capabilities;
 pub mod cloudflare;
+pub mod compose_env_file;
 pub mod compose_run;
 pub mod dns_server;
 pub mod docker;

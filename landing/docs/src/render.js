@@ -19,6 +19,7 @@ export const DOC_MAP = {
   'env-secrets': '/docs/guides/env-secrets.md',
   'configuration': '/docs/guides/configuration.md',
   'security': '/docs/guides/security.md',
+  'installing-external-apps': '/docs/guides/installing-external-apps.md',
   'capabilities': '/docs/guides/capabilities.md',
   'faq': '/docs/guides/faq.md',
   'backup': '/docs/guides/backup.md',

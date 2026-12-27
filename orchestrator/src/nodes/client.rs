@@ -542,6 +542,14 @@ impl AgentClient {
         self.post_status(litebin_common::agent_api::ENV_WRITE_PATH, req, DEFAULT_AGENT_TIMEOUT).await
     }
 
+    /// POST /internal/env-files — write flat env files beside the project's `compose.yaml`.
+    pub async fn write_env_files(
+        &self,
+        req: &litebin_common::agent_api::EnvFilesWriteRequest,
+    ) -> Result<(), AgentClientError> {
+        self.post_status(litebin_common::agent_api::ENV_FILES_WRITE_PATH, req, DEFAULT_AGENT_TIMEOUT).await
+    }
+
     /// POST /images/load?image_id= — stream a docker-save tar to the agent.
     pub async fn load_image_stream(
         &self,
