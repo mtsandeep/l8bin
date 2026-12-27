@@ -1,0 +1,136 @@
+import { API_BASE, parseErrorMessage } from './client';
+import type { DeployType } from './types';
+
+// ── Scan & Import ─────────────────────────────────────────────────────────────
+
+export interface ScannedPort {
+  internal: number;
+  external: number | null;
+  protocol: string;
+}
+
+export interface ScannedVolume {
+  source: string;
+  destination: string;
+  volume_type: 'bind' | 'volume' | 'other';
+}
+
+export interface ScanContainer {
+  container_id: string;
+  original_name: string;
+  service_name: string;
+  image: string;
+  state: string;
+  ports: ScannedPort[];
+  volumes: ScannedVolume[];
+  suggested_public: boolean;
+  image_is_local: boolean;
+}
+
+export interface ScanGroup {
+  group_key: string;
+  suggested_project_id: string;
+  deploy_type: DeployType;
+  compose_working_dir: string | null;
+  compose_file_found: boolean;
+  env_file_found: boolean;
+  containers: ScanContainer[];
+}
+
+export interface ScanResult {
+  local: ScanGroup[];
+  nodes: Record<string, ScanGroup[]>;
+}
+
+export async function scanContainers(nodeId?: string): Promise<ScanResult> {
+  const params = nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : '';
+  const res = await fetch(`${API_BASE}/scan${params}`, { credentials: 'include' });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(parseErrorMessage(text, 'Scan failed'));
+  }
+  return res.json();
+}
+
+export interface ImportGroupPayload {
+  node_id: string;
+  project_id: string;
+  group_key: string;
+  public_service: string | null;
+  setup_routing: boolean;
+  containers: ScanContainer[];
+  deploy_type: DeployType;
+  compose_working_dir: string | null;
+  compose_file_found: boolean;
+  env_file_found: boolean;
+  name?: string;
+  description?: string;
+  /** Idle auto-stop for the imported project (default: true). */
+  auto_stop?: boolean | null;
+}
+
+export interface ImportedGroup {
+  project_id: string;
+  node_id: string;
+  containers_imported: string[];
+  warnings: string[];
+}
+
+export interface ImportResponse {
+  imported: ImportedGroup[];
+  errors: string[];
+}
+
+export interface UndoImportSummary {
+  project_id: string;
+  renamed: string[];
+  warnings: string[];
+}
+
+export async function undoImport(projectId: string): Promise<UndoImportSummary> {
+  const res = await fetch(`${API_BASE}/projects/${projectId}/undo-import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(parseErrorMessage(text, 'Undo import failed'));
+  }
+  return res.json();
+}
+
+export interface ImportHistoryEntry {
+  project_id: string;
+  node_id: string;
+  name: string | null;
+  imported_at: number;
+  undone_at: number | null;
+  /** Project still exists (not undone, not deleted). */
+  live: boolean;
+  /** Adopted containers are still the live ones — undo is possible. */
+  undoable: boolean;
+}
+
+export async function fetchImportHistory(): Promise<ImportHistoryEntry[]> {
+  const res = await fetch(`${API_BASE}/scan/imports`, { credentials: 'include' });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(parseErrorMessage(text, 'Failed to load import history'));
+  }
+  return res.json();
+}
+
+export async function importContainers(groups: ImportGroupPayload[]): Promise<ImportResponse> {
+  const res = await fetch(`${API_BASE}/scan/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ groups }),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(parseErrorMessage(text, 'Import failed'));
+  }
+  return res.json();
+}
