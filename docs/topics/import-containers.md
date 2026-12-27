@@ -37,16 +37,38 @@ The review step in the dashboard lets you set the project id, name/description, 
 
 Two consequences worth knowing: the old `docker compose` project can no longer manage the containers by name (they're renamed out of its convention), and container env vars are **not** extracted — only a `.env` file found next to the original compose travels over, so check env in the dashboard after importing.
 
+## Rollback: undo an import
+
+Imports are reversible because the import itself is additive: rename containers, attach a network, copy files, write rows. **Undo import** reverses exactly that — containers are **renamed back to their pre-import names (never stopped)**, the managed network and the copied `projects/{id}/` directory are removed, and the project rows are deleted. Volumes, host port bindings, other networks, and the original compose directory were never touched and stay as they are.
+
+- `POST /projects/{id}/undo-import` (admin scope). In the dashboard: the **Undo import** button on the import results step, and the undo icon on a project card while it is available.
+- Undo is offered only **before the first redeploy**: the rows record the adopted container id at import time, and a redeploy recreates containers (new ids) — at that point deleting the project is the only removal. A 409 explains this if it's attempted anyway.
+- Changes made in LiteBin after the import (edited compose/env, settings) are discarded with the rows; the containers keep running with their current runtime state under their original names.
+- **Hard failures during import roll back automatically**: if no container of a group could be adopted (agent unreachable, network creation failed, every rename failed), the partial state is undone and the group is reported as failed — no half-imported project is left behind. Partial success (some containers adopted, warnings for the rest) keeps the project and offers undo.
+
+## Idle sleep after import
+
+Imported projects follow the platform default: **auto-stop after 15 idle minutes, wake on the next request**. The idle clock starts at import (a fresh `last_active_at` is recorded), so nothing stops immediately — but a project nobody visits will sleep after the timeout, which surprises ex-Compose users whose services ran 24/7. The import review form has a **Sleep when idle** toggle per project (default on) for exactly that case; it can also be changed later from the project's settings.
+
 ## Failures & limits
 
 - **Id collisions** are rejected up front (existing project, or duplicates within one batch).
-- **Docker-side failures never fail an import** — they surface as per-project warnings (e.g. one container that couldn't be renamed is skipped and stays foreign; it remains visible on the next scan).
-- **No rollback**: DB rows are written before the Docker work; a failure mid-way leaves a partial project behind. Recovery is manual — delete the half-imported project and re-import what's left.
+- **Docker-side failures never fail an import by themselves** — they surface as per-project warnings (e.g. one container that couldn't be renamed is skipped and stays foreign; it remains visible on the next scan). Only a total failure of a group's Docker work triggers the automatic rollback above.
 - Stopped containers import fine (nothing is restarted); they show their real state once the periodic Docker reconcile runs (local node).
+
+## Import history
+
+Every adoption is recorded (`import_history` table, one row per project id, surviving undo and project deletion). The import screen shows a **Previous imports** list — project, node, date, and state:
+
+- **Undo available** — the adopted containers are still the live ones; one click reverts (see below).
+- **Redeployed — undo unavailable** — a redeploy recreated the containers, so renaming back is no longer possible (the button disappears; deleting the project is the removal path).
+- **Undone / Project deleted** — terminal states, kept for the record.
+
+`GET /scan/imports` (admin scope) returns the same list for API consumers.
 
 ## Dashboard flow
 
-**Scan & Import** lives at `/manage/import`, reachable from the home page's empty state, the Nodes page header, and a per-node button that pre-filters the scan to that node. Four steps: scan → select groups (socket-exposing groups are blocked from selection) → review ids and options → results with per-project warnings. Groups whose compose file or `.env` was found on disk are marked, so you know whether the stored compose is the original or a reconstruction.
+**Scan & Import** lives at `/manage/import`, reachable from the home page's empty state, the Nodes page header, and a per-node button that pre-filters the scan to that node. Four steps: scan → select groups (socket-exposing groups are blocked from selection) → review ids and options behind an explicit **"What this import will do"** panel and confirmation (renames, network attach, what stays, the idle-sleep default, and the per-project **Sleep when idle** toggle) → results with per-project warnings and an **Undo import** button. Groups whose compose file or `.env` was found on disk are marked, so you know whether the stored compose is the original or a reconstruction.
 
 ## API (admin scope)
 
@@ -57,7 +79,13 @@ POST /scan/import                     -- adopt groups; each echoes its scan entr
                                       -- { groups: [{ node_id, project_id, group_key,
                                       --  containers[], deploy_type, compose_file_found,
                                       --  env_file_found, compose_working_dir?,
-                                      --  public_service?, setup_routing, name?, description? }] }
+                                      --  public_service?, setup_routing, name?, description?,
+                                      --  auto_stop? (default true) }] }
+
+POST /projects/{id}/undo-import      -- rename containers back (never stopped),
+                                      -- drop the managed network + project dir + rows
+
+GET  /scan/imports                    -- import history with undo availability
 ```
 
 Related: [multi-server.md](multi-server.md) (agents carry scan/import for their node), [multi-service.md](multi-service.md) (the stored compose drives later deploys).

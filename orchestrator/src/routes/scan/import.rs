@@ -87,8 +87,8 @@ pub(super) async fn import_single_group(
     sqlx::query(
         "INSERT INTO projects (id, user_id, image, internal_port, status, node_id, \
          service_count, service_summary, deploy_type, name, description, allow_docker_access, \
-         created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         last_active_at, auto_stop_enabled, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(project_id)
     .bind(user_id)
@@ -102,6 +102,10 @@ pub(super) async fn import_single_group(
     .bind(&group.name)
     .bind(&group.description)
     .bind(0_i64)
+    // Anchor the idle clock at import: without this the janitor saw NULL
+    // last_active_at and stopped freshly imported containers on the next sweep.
+    .bind(now)
+    .bind(group.auto_stop.unwrap_or(true) as i64)
     .bind(now)
     .bind(now)
     .execute(&state.db)
@@ -115,8 +119,9 @@ pub(super) async fn import_single_group(
 
         sqlx::query(
             "INSERT INTO project_services \
-             (project_id, service_name, image, port, is_public, status, container_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (project_id, service_name, image, port, is_public, status, container_id, \
+              imported_original_name, imported_container_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(project_id)
         .bind(&container.service_name)
@@ -124,6 +129,10 @@ pub(super) async fn import_single_group(
         .bind(port)
         .bind(is_public as i64)
         .bind(ProjectStatus::Running.to_string())
+        .bind(&container.container_id)
+        // Recorded so the import can be undone by renaming back; undo is
+        // valid only while container_id still matches the adopted container.
+        .bind(&container.original_name)
         .bind(&container.container_id)
         .execute(&state.db)
         .await
@@ -200,9 +209,65 @@ pub(super) async fn import_single_group(
         }
     }
 
+    // ── 5. Hard-failure rollback ─────────────────────────────────────────
+    // Zero containers adopted means the import failed outright (agent request
+    // failed, network creation failed, or every rename failed). Undo the
+    // partial state and report the group as failed instead of leaving a
+    // half-imported project behind.
+    if migrated_ids.is_empty() {
+        let specs: Vec<_> = group
+            .containers
+            .iter()
+            .map(|c| litebin_common::agent_api::ContainerUndoSpec {
+                container_id: c.container_id.clone(),
+                original_name: c.original_name.clone(),
+                managed_name: container_name(project_id, &c.service_name, None),
+            })
+            .collect();
+        match super::undo::perform_import_undo(state, project_id, node_id_for_db.as_deref(), specs).await {
+            Ok((_, undo_warnings)) => {
+                warnings.extend(undo_warnings);
+                sqlx::query("DELETE FROM projects WHERE id = ?")
+                    .bind(project_id)
+                    .execute(&state.db)
+                    .await
+                    .map_err(|e| format!("rollback db delete: {e}"))?;
+                let detail = warnings.join("; ");
+                return Err(format!("import failed and was rolled back ({detail})"));
+            }
+            // The node couldn't be reached for the rename-back. Keep the rows:
+            // renamed containers must stay owned by a project or the janitor's
+            // orphan reaper would sweep them. Undo or delete once the node is back.
+            Err(e) => {
+                return Err(format!(
+                    "import failed and the rollback could not reach the node ({e}); \
+                     the partial project was left in place so its containers stay managed — \
+                     undo the import or delete the project once the node is reachable"
+                ));
+            }
+        }
+    }
+
     // Transition project status from Importing → derived status (typically Running)
     // since all services were inserted as Running above.
     status::derive_and_set_project_status(&state.db, project_id).await;
+
+    // Record the adoption in the import history (survives undo + deletion so
+    // the import screen can show what happened). Best-effort — history must
+    // never fail an import. Re-importing the same id clears the undone mark.
+    if let Err(e) = sqlx::query(
+        "INSERT INTO import_history (project_id, node_id, imported_at) VALUES (?, ?, ?) \
+         ON CONFLICT(project_id) DO UPDATE SET \
+           node_id = excluded.node_id, imported_at = excluded.imported_at, undone_at = NULL",
+    )
+    .bind(project_id)
+    .bind(&group.node_id)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!(project_id, error = %e, "import: failed to record history");
+    }
 
     Ok((
         ImportedGroup {

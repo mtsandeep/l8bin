@@ -1,5 +1,7 @@
 use axum::{Json, extract::State};
-use litebin_common::agent_api::{ComposeFileResponse, ContainerImportResult, ImportRequest, ImportResponse};
+use litebin_common::agent_api::{
+    ComposeFileResponse, ContainerImportResult, ImportRequest, ImportResponse, UndoImportRequest, UndoImportResponse,
+};
 use litebin_common::error::ApiError;
 use litebin_common::scan::ScanGroup;
 use litebin_common::types::find_compose_file;
@@ -114,6 +116,69 @@ pub async fn import_containers(
     }
 
     Ok(Json(ImportResponse { results, errors }))
+}
+
+/// POST /containers/undo-import
+/// Reverses a structural import: renames containers back to their pre-import
+/// names, tears down the per-project network, and removes the copied project
+/// directory. Containers are never stopped. Idempotent per piece — a missing
+/// container or network degrades to a warning.
+pub async fn undo_import(
+    State(state): State<AgentState>,
+    Json(req): Json<UndoImportRequest>,
+) -> Result<Json<UndoImportResponse>, ApiError> {
+    let mut renamed = Vec::new();
+    let mut warnings = Vec::new();
+
+    for spec in &req.containers {
+        // Only rename back containers that still carry the managed name — the
+        // undo must be idempotent and must never touch a foreign name.
+        let current = state
+            .docker
+            .inspect_container(&spec.container_id)
+            .await
+            .ok()
+            .and_then(|info| info.name)
+            .map(|name| name.trim_start_matches('/').to_string());
+        match current.as_deref() {
+            Some(name) if name == spec.managed_name => {
+                match state.docker.rename_container(&spec.container_id, &spec.original_name).await {
+                    Ok(()) => renamed.push(spec.original_name.clone()),
+                    Err(e) => {
+                        warnings.push(format!("rename {} back to {}: {}", spec.container_id, spec.original_name, e))
+                    }
+                }
+            }
+            Some(name) if name == spec.original_name => {
+                tracing::debug!(container = %name, "undo-import: already back at its original name");
+            }
+            Some(name) => {
+                warnings.push(format!(
+                    "container {} is named '{name}', not the imported '{}'; left as-is",
+                    spec.container_id, spec.managed_name
+                ));
+            }
+            None => {
+                warnings.push(format!("container {} no longer exists; nothing to rename", spec.container_id));
+            }
+        }
+    }
+
+    // Disconnects every remaining endpoint (incl. this agent), then removes.
+    if let Err(e) = state.docker.remove_named_network(&req.network_name).await {
+        warnings.push(format!("remove network {}: {}", req.network_name, e));
+    }
+
+    // The import only ever wrote copies here; the original compose directory
+    // of the adopted project was never touched.
+    let project_dir = projects_dir().join(&req.project_id);
+    if project_dir.exists()
+        && let Err(e) = std::fs::remove_dir_all(&project_dir)
+    {
+        warnings.push(format!("remove project dir {}: {e}", project_dir.display()));
+    }
+
+    Ok(Json(UndoImportResponse { renamed, warnings }))
 }
 
 /// GET /containers/compose-file?dir=<path>

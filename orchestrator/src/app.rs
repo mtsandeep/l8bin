@@ -125,6 +125,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
     // Destructive and platform-level operations.
     let admin_routes = Router::new()
         .route("/projects/{id}", delete(crate::routes::manage::handlers::delete_project))
+        .route("/projects/{id}/undo-import", post(crate::routes::scan::undo_import))
         .route("/projects/{id}/volumes/{name}", delete(crate::routes::volumes::delete_volume))
         .route("/projects/{id}/volumes", delete(crate::routes::volumes::delete_all_volumes))
         .route("/nodes", post(crate::routes::nodes::create_node))
@@ -170,6 +171,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/system/stats", get(crate::routes::health::system_stats))
         .route("/scan", get(crate::routes::scan::scan_containers))
         .route("/scan/import", post(crate::routes::scan::import_containers))
+        .route("/scan/imports", get(crate::routes::scan::import_history))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::guard::require_admin));
 
     let backup_routes = Router::new()

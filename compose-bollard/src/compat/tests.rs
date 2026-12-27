@@ -235,17 +235,75 @@ services:
 }
 
 #[test]
-fn unknown_service_field_is_unsupported() {
+fn unknown_fields_warn_but_deploy() {
     let r = report(
         r#"
 services:
   web:
     image: nginx
+    pull_policy: always
     foo_bar: true
 "#,
     );
+    // Unknown/standard-but-unimplemented fields no longer block the deploy —
+    // they deploy without the field and surface as `ignored` findings.
+    assert!(r.ok, "findings: {:#?}", r.findings);
+    assert!(r.ignored().any(|f| f.path.ends_with("pull_policy")));
+    assert!(r.ignored().any(|f| f.path.ends_with("foo_bar")));
+    assert!(!r.unsupported().any(|f| f.path.ends_with("foo_bar")));
+}
+
+#[test]
+fn unknown_top_level_key_warns_but_deploys() {
+    let r = report(
+        r#"
+include:
+  - other.yaml
+services:
+  web:
+    image: nginx
+"#,
+    );
+    assert!(r.ok, "findings: {:#?}", r.findings);
+    assert!(r.ignored().any(|f| f.path == "include"));
+}
+
+#[test]
+fn curated_security_fields_still_block() {
+    let r = report(
+        r#"
+services:
+  web:
+    image: nginx
+    privileged: true
+"#,
+    );
     assert!(!r.ok);
-    assert!(r.unsupported().any(|f| f.path.ends_with("foo_bar")));
+    assert!(r.unsupported().any(|f| f.path.ends_with("privileged")));
+}
+
+#[test]
+fn invalid_restart_policy_blocks() {
+    let r = report(
+        r#"
+services:
+  web:
+    image: nginx
+    restart: unles-stopped
+"#,
+    );
+    assert!(!r.ok);
+    assert!(r.unsupported().any(|f| f.path.ends_with("restart")));
+
+    let ok = report(
+        r#"
+services:
+  web:
+    image: nginx
+    restart: on-failure:3
+"#,
+    );
+    assert!(ok.ok, "findings: {:#?}", ok.findings);
 }
 
 #[test]

@@ -71,6 +71,26 @@ pub(super) async fn validate_compose_for_deploy(
         }
     }
 
+    // Fields LiteBin has no mapping for deploy without them — say so, so the
+    // dropped behavior is never a surprise.
+    let ignored: Vec<_> = findings.iter().filter(|f| f["disposition"] == "ignored").collect();
+    if !ignored.is_empty() {
+        let print_ignored = || {
+            println!("  {} Ignored compose fields (deployed without them)", "::".dimmed());
+            for f in &ignored {
+                let path = f["path"].as_str().unwrap_or("?");
+                match f["service"].as_str() {
+                    Some(svc) => println!("     {} — {}", svc.dimmed(), path.dimmed()),
+                    None => println!("     {}", path.dimmed()),
+                }
+            }
+        };
+        match spinner {
+            Some(sp) => sp.suspend(print_ignored),
+            None => print_ignored(),
+        }
+    }
+
     let mut grants: Vec<String> = pregranted.to_vec();
     let mut deferred: Vec<String> = predeferred.to_vec();
     let mut strip = strip_host_ports;

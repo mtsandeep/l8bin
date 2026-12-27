@@ -331,15 +331,14 @@ impl DockerManager {
             }
 
             // Add LiteBin and standard Compose labels to workload containers.
+            // User compose labels ride in body.labels (reserved prefixes already
+            // filtered at parse); insert LiteBin's own last so they always win.
             if !config.is_managed_docker_proxy {
-                let mut labels = HashMap::new();
+                let mut labels = body.labels.clone().unwrap_or_default();
                 labels.insert("litebin.project_id".to_string(), config.project_id.clone());
                 labels.insert("com.docker.compose.service".to_string(), config.service_name.clone());
                 let group = config.label_group.clone().unwrap_or_else(|| config.project_id.clone());
                 labels.insert("com.docker.compose.project".to_string(), group);
-                if let Some(ref existing_labels) = body.labels {
-                    labels.extend(existing_labels.clone());
-                }
                 body.labels = Some(labels);
             }
 

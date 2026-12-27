@@ -73,8 +73,8 @@ pub(super) fn analyze_top_level(
             other if !KNOWN_TOP_LEVEL.contains(&other) => findings.push(finding(
                 other,
                 None,
-                FindingDisposition::Unsupported,
-                format!("unknown top-level key '{other}' is not supported"),
+                FindingDisposition::Ignored,
+                format!("unknown top-level key '{other}' is not implemented; it is ignored and the deploy proceeds"),
                 None,
             )),
             _ => {}

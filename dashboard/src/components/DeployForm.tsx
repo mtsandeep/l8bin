@@ -51,6 +51,7 @@ function groupFindings(findings: CompatibilityFinding[]) {
     translated: findings.filter((f) => f.disposition === 'translated'),
     overridden: findings.filter((f) => f.disposition === 'overridden'),
     permissionRequired: findings.filter((f) => f.disposition === 'permission_required'),
+    ignored: findings.filter((f) => f.disposition === 'ignored'),
     unsupported: findings.filter((f) => f.disposition === 'unsupported'),
   };
 }
@@ -60,6 +61,7 @@ type FindingSections = {
   supported: string[];
   translated: string[];
   overridden: string[];
+  ignored: string[];
 };
 
 type ServiceFindings = {
@@ -68,7 +70,7 @@ type ServiceFindings = {
 };
 
 function emptyFindingSections(): FindingSections {
-  return { unsupported: [], supported: [], translated: [], overridden: [] };
+  return { unsupported: [], supported: [], translated: [], overridden: [], ignored: [] };
 }
 
 /** Group disposition sections under project/service cards. */
@@ -147,6 +149,11 @@ const sectionStyles = {
   unsupported: { label: 'Unsupported', color: 'text-red-400', line: 'border-red-500/25 text-red-300/90' },
   supported: { label: 'Supported', color: 'text-emerald-400', line: 'border-emerald-500/25 text-emerald-300/80' },
   translated: { label: 'Adapted by LiteBin', color: 'text-sky-400', line: 'border-sky-500/25 text-sky-300/80' },
+  ignored: {
+    label: 'Ignored (deploys without it)',
+    color: 'text-amber-400',
+    line: 'border-amber-500/25 text-amber-300/80',
+  },
   overridden: { label: 'Overridden by LiteBin', color: 'text-slate-400', line: 'border-slate-600/40 text-slate-400' },
 } as const;
 

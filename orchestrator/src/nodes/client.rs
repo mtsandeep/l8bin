@@ -502,6 +502,14 @@ impl AgentClient {
         self.post_json(litebin_common::agent_api::CONTAINER_IMPORT_PATH, req, LIFECYCLE_TIMEOUT).await
     }
 
+    /// POST /containers/undo-import — revert an import (rename back, drop network + project dir).
+    pub async fn undo_import(
+        &self,
+        req: &litebin_common::agent_api::UndoImportRequest,
+    ) -> Result<litebin_common::agent_api::UndoImportResponse, AgentClientError> {
+        self.post_json(litebin_common::agent_api::CONTAINER_UNDO_IMPORT_PATH, req, LIFECYCLE_TIMEOUT).await
+    }
+
     /// GET /containers/compose-file?dir= — read a compose file + .env from a project dir.
     pub async fn compose_file(
         &self,

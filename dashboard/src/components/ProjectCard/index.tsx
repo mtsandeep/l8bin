@@ -18,6 +18,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Undo2,
   Users,
   WifiOff,
 } from 'lucide-react';
@@ -39,6 +40,7 @@ import {
   startProject,
   stopProject,
   timeAgo,
+  undoImport,
 } from '../../api';
 import GitHubRepoBrowser from '../GitHubRepoBrowser';
 import LogViewer from '../LogViewer';
@@ -223,6 +225,24 @@ export default function ProjectCard({
       setLoading(null);
       setShowDeleteConfirm(false);
     }
+  };
+
+  // Undo a container import: rename back, drop managed network + rows. Only
+  // offered while the adopted containers are still the live ones (pre-redeploy).
+  const handleUndoImport = () => {
+    if (
+      !confirm(
+        `Undo the import of "${project.name || project.id}"?
+
+Containers are renamed back to their original names (they keep running), the managed network and the LiteBin project rows are removed. Changes made in LiteBin after the import are discarded.`,
+      )
+    )
+      return;
+    handleAction('delete', async () => {
+      const summary = await undoImport(project.id);
+      if (summary.warnings.length > 0) return summary.warnings;
+      return undefined;
+    });
   };
 
   const handleActionsRedeploy = (forcePull: boolean) => {
@@ -817,6 +837,17 @@ export default function ProjectCard({
             </span>
           )}
 
+          {project.imported && (
+            <button
+              type="button"
+              onClick={handleUndoImport}
+              disabled={loading !== null}
+              className="inline-flex items-center gap-1 p-1.5 rounded-md text-slate-500 hover:text-amber-400 hover:bg-amber-500/10 transition-colors disabled:opacity-50 cursor-pointer"
+              title="Undo import — rename containers back and remove the LiteBin project"
+            >
+              <Undo2 size={13} />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowDeleteConfirm(true)}

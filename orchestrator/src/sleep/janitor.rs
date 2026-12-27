@@ -61,7 +61,11 @@ async fn sweep(state: &AppState, router: &dyn litebin_common::routing::RoutingPr
         .into_iter()
         .filter(|p| {
             let timeout_secs = p.auto_stop_timeout_mins * 60;
-            p.last_active_at.map(|t| now - t >= timeout_secs).unwrap_or(true)
+            // Anchor idleness at creation when no activity was ever recorded
+            // (e.g. projects imported before imports set last_active_at) —
+            // a missing timestamp must not count as instantly idle.
+            let anchor = p.last_active_at.or(Some(p.created_at));
+            anchor.map(|t| now - t >= timeout_secs).unwrap_or(true)
         })
         .collect();
 

@@ -170,6 +170,8 @@ use utoipa::OpenApi;
         // Scan
         crate::routes::scan::scan_containers,
         crate::routes::scan::import_containers,
+        crate::routes::scan::import_history,
+        crate::routes::scan::undo_import,
         // Health
         crate::routes::health::health_check,
         crate::routes::health::system_stats,
@@ -361,6 +363,8 @@ use utoipa::OpenApi;
             crate::routes::scan::ImportRequest,
             crate::routes::scan::ImportResponse,
             crate::routes::scan::ImportedGroup,
+            crate::routes::scan::ImportHistoryEntry,
+            crate::routes::scan::UndoImportSummary,
             // Health
             crate::routes::health::HealthResponse,
             crate::routes::health::ServiceStats,

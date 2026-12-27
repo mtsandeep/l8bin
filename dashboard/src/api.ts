@@ -104,6 +104,8 @@ export interface Project {
   updated_at: number;
   public_stats: ServiceInfo | null;
   port_mismatch?: PortMismatch | null;
+  /** Adopted from existing containers via scan/import; undo-import available. */
+  imported?: boolean;
 }
 
 export interface ProjectStats {
@@ -1383,7 +1385,13 @@ export async function fetchAgentUpdateLogs(nodeId: string): Promise<MasterUpdate
 
 // --- Compose compatibility & capabilities ---
 
-export type FindingDisposition = 'supported' | 'translated' | 'overridden' | 'permission_required' | 'unsupported';
+export type FindingDisposition =
+  | 'supported'
+  | 'translated'
+  | 'overridden'
+  | 'permission_required'
+  | 'ignored'
+  | 'unsupported';
 
 export interface CompatibilityFinding {
   path: string;
@@ -1954,6 +1962,8 @@ export interface ImportGroupPayload {
   env_file_found: boolean;
   name?: string;
   description?: string;
+  /** Idle auto-stop for the imported project (default: true). */
+  auto_stop?: boolean | null;
 }
 
 export interface ImportedGroup {
@@ -1966,6 +1976,46 @@ export interface ImportedGroup {
 export interface ImportResponse {
   imported: ImportedGroup[];
   errors: string[];
+}
+
+export interface UndoImportSummary {
+  project_id: string;
+  renamed: string[];
+  warnings: string[];
+}
+
+export async function undoImport(projectId: string): Promise<UndoImportSummary> {
+  const res = await fetch(`${API_BASE}/projects/${projectId}/undo-import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(parseErrorMessage(text, 'Undo import failed'));
+  }
+  return res.json();
+}
+
+export interface ImportHistoryEntry {
+  project_id: string;
+  node_id: string;
+  name: string | null;
+  imported_at: number;
+  undone_at: number | null;
+  /** Project still exists (not undone, not deleted). */
+  live: boolean;
+  /** Adopted containers are still the live ones — undo is possible. */
+  undoable: boolean;
+}
+
+export async function fetchImportHistory(): Promise<ImportHistoryEntry[]> {
+  const res = await fetch(`${API_BASE}/scan/imports`, { credentials: 'include' });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(parseErrorMessage(text, 'Failed to load import history'));
+  }
+  return res.json();
 }
 
 export async function importContainers(groups: ImportGroupPayload[]): Promise<ImportResponse> {

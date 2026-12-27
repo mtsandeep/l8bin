@@ -84,6 +84,110 @@ fn default_true() -> bool {
     true
 }
 
+/// Upper bound for expanded port ranges ("3000-3005"); guards runaway specs.
+const PORT_RANGE_MAX: usize = 128;
+
+/// Deserialize `ports:` accepting both the short string syntax and the long
+/// mapping syntax, normalizing everything to short-syntax strings so the rest
+/// of the pipeline (port_specs, strip, compat analysis) sees one form.
+/// Numeric ranges are expanded per side.
+fn deserialize_ports<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: Option<Vec<serde_yaml::Value>> = Option::deserialize(deserializer)?;
+    let Some(entries) = entries else { return Ok(None) };
+
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let spec = match entry {
+            serde_yaml::Value::String(spec) => spec,
+            serde_yaml::Value::Mapping(map) => long_syntax_port_spec(&map).map_err(serde::de::Error::custom)?,
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "ports entries must be strings or long-syntax mappings, got {other:?}"
+                )));
+            }
+        };
+        match expand_port_spec(&spec) {
+            Some(specs) => out.extend(specs),
+            None => return Err(serde::de::Error::custom(format!("invalid ports entry '{spec}'"))),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Build the short-syntax equivalent of one long-syntax (`target:`/`published:`)
+/// port entry. `host_ip`, `mode`, and `app_protocol` are ignored — the host
+/// side only matters when `published` is present, matching short-syntax
+/// handling downstream.
+fn long_syntax_port_spec(map: &serde_yaml::Mapping) -> Result<String, String> {
+    let key = |name: &str| map.get(serde_yaml::Value::String(name.to_string()));
+    let num_or_str = |v: &serde_yaml::Value| -> Option<String> {
+        match v {
+            serde_yaml::Value::String(s) => Some(s.clone()),
+            serde_yaml::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    };
+    let target =
+        key("target").and_then(num_or_str).ok_or_else(|| "ports: long syntax requires 'target'".to_string())?;
+    let protocol = key("protocol").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "tcp".into());
+    match key("published").and_then(num_or_str) {
+        Some(published) => Ok(format!("{}:{}/{}", published, target, protocol)),
+        None => Ok(format!("{}/{}", target, protocol)),
+    }
+}
+
+/// Expand a short-syntax port spec, expanding `a-b` ranges on either side.
+/// Specs without ranges pass through verbatim. Returns `None` for malformed
+/// specs or mismatched ranges (the host side must be a single port or an
+/// equal-length range, like Docker).
+fn expand_port_spec(spec: &str) -> Option<Vec<String>> {
+    if !spec.contains('-') {
+        return Some(vec![spec.to_string()]);
+    }
+    let (core, proto) = match spec.rsplit_once('/') {
+        Some((c, pr @ ("tcp" | "udp"))) => (c, pr),
+        _ => (spec, "tcp"),
+    };
+    let parts: Vec<&str> = core.split(':').collect();
+    let (host, container) = match parts.len() {
+        1 => (None, parts[0]),
+        2 => (Some(parts[0]), parts[1]),
+        // IP:HOST:CONTAINER — the host IP is dropped, matching port_specs.
+        3 => (Some(parts[1]), parts[2]),
+        _ => return None,
+    };
+    let container_ports = expand_port_number(container)?;
+    match host {
+        None => Some(container_ports.iter().map(|p| format!("{p}/{proto}")).collect()),
+        Some(host) => {
+            let host_ports = expand_port_number(host)?;
+            if host_ports.len() != container_ports.len() {
+                return None;
+            }
+            Some(host_ports.iter().zip(container_ports.iter()).map(|(h, c)| format!("{h}:{c}/{proto}")).collect())
+        }
+    }
+}
+
+/// Expand "3000" / "3000-3005" into the listed ports.
+fn expand_port_number(s: &str) -> Option<Vec<u16>> {
+    let s = s.trim();
+    if let Some((start, end)) = s.split_once('-') {
+        let start: u16 = start.trim().parse().ok()?;
+        let end: u16 = end.trim().parse().ok()?;
+        if end < start || (end - start) as usize >= PORT_RANGE_MAX {
+            return None;
+        }
+        Some((start..=end).collect())
+    } else {
+        let port: u16 = s.parse().ok()?;
+        Some(vec![port])
+    }
+}
+
 /// Flat description of one `env_file` entry, normalized across YAML forms.
 #[derive(Debug, Clone)]
 pub struct EnvFileSpec {
@@ -110,6 +214,7 @@ pub struct ComposeService {
     pub env_file: Option<EnvFileConfig>,
     pub labels: Option<serde_yaml::Value>,
 
+    #[serde(default, deserialize_with = "deserialize_ports")]
     pub ports: Option<Vec<String>>,
     pub depends_on: Option<serde_yaml::Value>,
     pub volumes: Option<Vec<String>>,
@@ -357,6 +462,46 @@ impl ComposeService {
         })
     }
 
+    /// User-declared labels as a map, accepting both the map form and the
+    /// `KEY=VALUE` list form. LiteBin-reserved prefixes (`litebin.*`,
+    /// `com.docker.compose.*`) are filtered out — those belong to the platform
+    /// (`litebin.public` / `litebin.oneshot` are behavior keys read at parse
+    /// time, not container labels).
+    pub fn labels_map(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let Some(labels) = &self.labels else { return out };
+        let reserved = |key: &str| key.starts_with("litebin.") || key.starts_with("com.docker.compose.");
+        match labels {
+            serde_yaml::Value::Mapping(map) => {
+                for (k, v) in map {
+                    let Some(key) = k.as_str() else { continue };
+                    if reserved(key) {
+                        continue;
+                    }
+                    let value = match v {
+                        serde_yaml::Value::String(s) => s.clone(),
+                        serde_yaml::Value::Bool(b) => b.to_string(),
+                        serde_yaml::Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    out.insert(key.to_string(), value);
+                }
+            }
+            serde_yaml::Value::Sequence(list) => {
+                for v in list {
+                    if let Some(entry) = v.as_str()
+                        && let Some((key, value)) = entry.split_once('=')
+                        && !reserved(key)
+                    {
+                        out.insert(key.to_string(), value.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
     /// Check if this service has the label `litebin.public=true`.
     pub fn is_public_by_label(&self) -> bool {
         match &self.labels {
@@ -425,6 +570,58 @@ fn parse_memory_size(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ports_long_syntax_with_published_and_protocol() {
+        let svc: ComposeService =
+            serde_yaml::from_str("image: nginx\nports:\n  - target: 3000\n    published: 8080\n    protocol: udp")
+                .unwrap();
+        assert_eq!(svc.ports.unwrap(), vec!["8080:3000/udp".to_string()]);
+    }
+
+    #[test]
+    fn ports_long_syntax_without_published_is_container_only() {
+        // The form `strip_host_port_bindings` produces for long syntax.
+        let svc: ComposeService =
+            serde_yaml::from_str("image: nginx\nports:\n  - target: 8080\n    protocol: tcp").unwrap();
+        assert_eq!(svc.ports.unwrap(), vec!["8080/tcp".to_string()]);
+    }
+
+    #[test]
+    fn ports_long_syntax_ignores_host_ip_mode_app_protocol() {
+        let svc: ComposeService = serde_yaml::from_str(
+            "image: nginx\nports:\n  - target: 80\n    published: 8080\n    host_ip: 127.0.0.1\n    mode: host\n    app_protocol: http",
+        )
+        .unwrap();
+        assert_eq!(svc.ports.unwrap(), vec!["8080:80/tcp".to_string()]);
+    }
+
+    #[test]
+    fn ports_long_syntax_requires_target() {
+        let err = serde_yaml::from_str::<ComposeService>("image: nginx\nports:\n  - published: 8080").unwrap_err();
+        assert!(err.to_string().contains("target"));
+    }
+
+    #[test]
+    fn ports_short_syntax_ranges_expand() {
+        let svc: ComposeService =
+            serde_yaml::from_str("image: nginx\nports:\n  - \"3000-3002\"\n  - \"8000-8001:9000-9001/udp\"").unwrap();
+        assert_eq!(svc.ports.unwrap(), vec!["3000/tcp", "3001/tcp", "3002/tcp", "8000:9000/udp", "8001:9001/udp"]);
+    }
+
+    #[test]
+    fn ports_range_length_mismatch_errors() {
+        assert!(serde_yaml::from_str::<ComposeService>("image: nginx\nports:\n  - \"8000-8002:9000-9001\"").is_err());
+        // A single host port cannot map a container range.
+        assert!(serde_yaml::from_str::<ComposeService>("image: nginx\nports:\n  - \"80:3000-3002\"").is_err());
+    }
+
+    #[test]
+    fn ports_plain_short_syntax_passes_through_untouched() {
+        let svc: ComposeService =
+            serde_yaml::from_str("image: nginx\nports:\n  - \"127.0.0.1:8081:8081\"\n  - \"9090/udp\"").unwrap();
+        assert_eq!(svc.ports.unwrap(), vec!["127.0.0.1:8081:8081".to_string(), "9090/udp".to_string()]);
+    }
 
     #[test]
     fn env_file_specs_string_form() {

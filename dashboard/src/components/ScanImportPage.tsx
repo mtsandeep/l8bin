@@ -16,19 +16,23 @@ import {
   Search,
   Server,
   Square,
+  Undo2,
   X,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   DeployType,
+  fetchImportHistory,
   type ImportedGroup,
   type ImportGroupPayload,
+  type ImportHistoryEntry,
   importContainers,
   type ScanContainer,
   type ScanGroup,
   scanContainers,
+  undoImport,
   updateProjectSettings,
 } from '../api';
 import { useNodes } from '../hooks/useNodes';
@@ -52,6 +56,7 @@ interface EditableGroup {
   name: string;
   description: string;
   allowRawPorts: boolean;
+  autoStop: boolean;
   hasDockerSocket: boolean;
   selected: boolean;
 }
@@ -105,6 +110,23 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
   const [importResult, setImportResult] = useState<{ imported: ImportedGroup[]; errors: string[] } | null>(null);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [editDraft, setEditDraft] = useState<Partial<EditableGroup>>({});
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [undoOutcomes, setUndoOutcomes] = useState<Record<string, { renamed: number; warnings: string[] } | string>>(
+    {},
+  );
+  const [history, setHistory] = useState<ImportHistoryEntry[]>([]);
+  const [historyBusy, setHistoryBusy] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState('');
+
+  const loadHistory = useCallback(() => {
+    fetchImportHistory()
+      .then(setHistory)
+      .catch((e: unknown) => setHistoryError(e instanceof Error ? e.message : 'Failed to load history'));
+  }, []);
+
+  useEffect(() => {
+    loadHistory();
+  }, [loadHistory]);
 
   // ── Step 1: Scan ───────────────────────────────────────────────────────────
   const runScan = useCallback(async () => {
@@ -128,6 +150,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
           name: '',
           description: '',
           allowRawPorts: false,
+          autoStop: true,
           hasDockerSocket: hasDockerSock(g.containers),
           selected: !hasDockerSock(g.containers),
         });
@@ -148,6 +171,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
             name: '',
             description: '',
             allowRawPorts: false,
+            autoStop: true,
             hasDockerSocket: hasDockerSock(g.containers),
             selected: !hasDockerSock(g.containers),
           });
@@ -216,6 +240,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
         env_file_found: g.originalGroup.env_file_found,
         name: g.name || undefined,
         description: g.description || undefined,
+        auto_stop: g.autoStop,
       }));
       const result = await importContainers(payload);
 
@@ -230,12 +255,36 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
       await Promise.all(settingsPromises);
 
       setImportResult(result);
+      loadHistory(); // the new imports appear in the history immediately
       setStep('result');
     } catch (e: unknown) {
       setImportResult({ imported: [], errors: [e instanceof Error ? e.message : 'Import failed'] });
       setStep('result');
     } finally {
       setImporting(false);
+    }
+  };
+
+  const undoOne = async (projectId: string) => {
+    setUndoOutcomes((o) => ({ ...o, [projectId]: 'undoing' }));
+    try {
+      const summary = await undoImport(projectId);
+      setUndoOutcomes((o) => ({ ...o, [projectId]: { renamed: summary.renamed.length, warnings: summary.warnings } }));
+    } catch (e: unknown) {
+      setUndoOutcomes((o) => ({ ...o, [projectId]: e instanceof Error ? e.message : 'Undo failed' }));
+    }
+  };
+
+  const undoFromHistory = async (projectId: string) => {
+    setHistoryBusy(`${projectId}:undoing`);
+    setHistoryError('');
+    try {
+      await undoImport(projectId);
+    } catch (e: unknown) {
+      setHistoryError(e instanceof Error ? e.message : 'Undo failed');
+    } finally {
+      setHistoryBusy(null);
+      loadHistory(); // state flips to "undone" (or stays with the error shown)
     }
   };
 
@@ -316,6 +365,61 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                   ? `Inspecting containers on ${filterNodeName}…`
                   : 'Inspecting containers across all online nodes…'}
               </p>
+            )}
+
+            {history.length > 0 && (
+              <div className="w-full max-w-2xl rounded-xl border border-slate-700/60 bg-slate-900/50 text-left">
+                <div className="px-4 py-3 border-b border-slate-700/60">
+                  <h3 className="text-xs font-semibold text-slate-200">Previous imports</h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Adopted projects and their undo status — undo is available until the first redeploy
+                  </p>
+                </div>
+                <div className="divide-y divide-slate-800/60">
+                  {history.map((h) => {
+                    const busy = historyBusy === `${h.project_id}:undoing`;
+                    const state = !h.live
+                      ? h.undone_at
+                        ? {
+                            label: `Undone ${new Date(h.undone_at * 1000).toLocaleString()}`,
+                            cls: 'text-slate-500 bg-slate-500/10',
+                          }
+                        : { label: 'Project deleted', cls: 'text-slate-500 bg-slate-500/10' }
+                      : h.undoable
+                        ? { label: 'Undo available', cls: 'text-emerald-400 bg-emerald-400/10' }
+                        : { label: 'Redeployed — undo unavailable', cls: 'text-slate-400 bg-slate-400/10' };
+                    return (
+                      <div key={`${h.project_id}-${h.imported_at}`} className="px-4 py-2.5 flex items-center gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-mono text-slate-200 truncate">{h.project_id}</span>
+                            {h.name && <span className="text-[11px] text-slate-500 truncate">{h.name}</span>}
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            {h.node_id === 'local' ? 'local' : h.node_id} · imported{' '}
+                            {new Date(h.imported_at * 1000).toLocaleDateString()}
+                          </div>
+                        </div>
+                        <span className={`text-[10px] px-2 py-0.5 rounded ${state.cls}`}>{state.label}</span>
+                        {h.live && h.undoable && (
+                          <button
+                            type="button"
+                            onClick={() => undoFromHistory(h.project_id)}
+                            disabled={busy}
+                            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border border-slate-600/60 text-slate-300 hover:border-amber-400/50 hover:text-amber-300 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            {busy ? <Loader2 size={11} className="animate-spin" /> : <Undo2 size={11} />}
+                            {busy ? 'Undoing…' : 'Undo'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                {historyError && (
+                  <div className="px-4 py-2 text-[11px] text-red-400 border-t border-slate-800/60">{historyError}</div>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -411,6 +515,62 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
               </button>
             </div>
 
+            {/* What the import will do — surfaced before committing so the
+                behavior changes are never a surprise. */}
+            <details open className="rounded-xl border border-amber-500/25 bg-amber-500/5">
+              <summary className="px-4 py-3 text-xs font-medium text-amber-300 cursor-pointer select-none flex items-center gap-1.5">
+                <AlertTriangle size={13} /> What this import will do
+              </summary>
+              <div className="px-4 pb-4 grid gap-3 sm:grid-cols-2 text-[11px] leading-relaxed">
+                <div>
+                  <p className="text-slate-300 font-medium mb-1">Changes</p>
+                  <ul className="space-y-1 text-slate-400">
+                    <li>
+                      • Containers are renamed in place (never stopped): the public service becomes{' '}
+                      <code className="text-slate-300">litebin-{'{project}'}</code>, others{' '}
+                      <code className="text-slate-300">
+                        litebin-{'{project}'}.{'{service}'}
+                      </code>
+                    </li>
+                    <li>
+                      • An extra Docker network <code className="text-slate-300">litebin-{'{project}'}</code> is
+                      attached (existing networks stay)
+                    </li>
+                    <li>
+                      • The project gets a{' '}
+                      <code className="text-slate-300">
+                        {'{project}'}.{'{domain}'}
+                      </code>{' '}
+                      URL with HTTPS and can sleep when idle (toggle per project)
+                    </li>
+                    <li>
+                      • compose.yaml / .env are <span className="text-slate-300">copied</span> into LiteBin&apos;s
+                      project directory — your original files stay untouched
+                    </li>
+                  </ul>
+                </div>
+                <div>
+                  <p className="text-slate-300 font-medium mb-1">Stays the same</p>
+                  <ul className="space-y-1 text-slate-400">
+                    <li>• Image, env vars inside the containers, volumes &amp; bind paths, host port bindings</li>
+                    <li>• Other networks and Compose labels</li>
+                  </ul>
+                  <p className="text-slate-300 font-medium mt-2 mb-1">Consequences</p>
+                  <ul className="space-y-1 text-slate-400">
+                    <li>
+                      • The original <code className="text-slate-300">docker compose</code> project can no longer manage
+                      these containers by name
+                    </li>
+                    <li>
+                      • Container env vars are <span className="text-slate-300">not extracted</span> — only a{' '}
+                      <code className="text-slate-300">.env</code> next to the compose file carries over
+                    </li>
+                    <li>• Locally-built images import fine but can&apos;t be re-pulled on redeploy</li>
+                  </ul>
+                </div>
+              </div>
+            </details>
+
             <div className="space-y-3">
               {groups
                 .filter((g) => g.selected)
@@ -498,23 +658,42 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                 })}
             </div>
 
-            <div className="flex items-center justify-end gap-3 pt-2">
-              {groups.filter((g) => g.selected && g.projectIdError).length > 0 && (
-                <span className="text-xs text-amber-400 flex items-center gap-1">
-                  <AlertTriangle size={12} /> Fix errors before importing
+            <div className="flex items-center justify-between gap-3 pt-2">
+              <label className="flex items-start gap-2 text-xs text-slate-300 cursor-pointer select-none max-w-md">
+                <input
+                  type="checkbox"
+                  checked={acknowledged}
+                  onChange={(e) => setAcknowledged(e.target.checked)}
+                  className="mt-0.5 accent-violet-500 cursor-pointer"
+                />
+                <span>
+                  I understand the running containers will be renamed in place and managed by LiteBin from here on
+                  <span className="block text-[10px] text-slate-500 mt-0.5">
+                    An &quot;Undo import&quot; (rename back, drop the managed network and rows) stays available until
+                    the first redeploy
+                  </span>
                 </span>
-              )}
-              <button
-                type="button"
-                onClick={runImport}
-                disabled={importing || groups.filter((g) => g.selected && g.projectIdError).length > 0}
-                className="inline-flex items-center gap-2 px-6 py-2 rounded-lg text-sm font-medium bg-violet-600 text-white hover:bg-violet-500 transition-colors disabled:opacity-40 cursor-pointer"
-              >
-                {importing ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
-                {importing
-                  ? 'Importing…'
-                  : `Import ${groups.filter((g) => g.selected).length} project${groups.filter((g) => g.selected).length !== 1 ? 's' : ''}`}
-              </button>
+              </label>
+              <div className="flex items-center gap-3">
+                {groups.filter((g) => g.selected && g.projectIdError).length > 0 && (
+                  <span className="text-xs text-amber-400 flex items-center gap-1">
+                    <AlertTriangle size={12} /> Fix errors before importing
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={runImport}
+                  disabled={
+                    !acknowledged || importing || groups.filter((g) => g.selected && g.projectIdError).length > 0
+                  }
+                  className="inline-flex items-center gap-2 px-6 py-2 rounded-lg text-sm font-medium bg-violet-600 text-white hover:bg-violet-500 transition-colors disabled:opacity-40 cursor-pointer"
+                >
+                  {importing ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
+                  {importing
+                    ? 'Importing…'
+                    : `Import ${groups.filter((g) => g.selected).length} project${groups.filter((g) => g.selected).length !== 1 ? 's' : ''}`}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -553,6 +732,55 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                 <p className="text-xs text-slate-400">
                   {imp.containers_imported.length} container{imp.containers_imported.length !== 1 ? 's' : ''} imported
                 </p>
+                {(() => {
+                  const outcome = undoOutcomes[imp.project_id];
+                  if (outcome === 'undoing') {
+                    return (
+                      <div className="mt-3 flex items-center gap-1.5 text-xs text-slate-400">
+                        <Loader2 size={12} className="animate-spin" /> Undoing import…
+                      </div>
+                    );
+                  }
+                  if (outcome && typeof outcome !== 'string') {
+                    return (
+                      <div className="mt-3 rounded-lg border border-slate-600/40 bg-slate-900/60 p-2 text-xs text-slate-300">
+                        Import undone — {outcome.renamed} container{outcome.renamed !== 1 ? 's' : ''} renamed back to
+                        their original names
+                        {outcome.warnings.length > 0 && (
+                          <span className="block text-[10px] text-amber-400 mt-1">{outcome.warnings.join('; ')}</span>
+                        )}
+                      </div>
+                    );
+                  }
+                  if (typeof outcome === 'string') {
+                    return (
+                      <div className="mt-3 flex items-center gap-3">
+                        <span className="text-xs text-red-400">{outcome}</span>
+                        <button
+                          type="button"
+                          onClick={() => undoOne(imp.project_id)}
+                          className="text-xs text-slate-400 hover:text-slate-200 underline cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="mt-3 flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => undoOne(imp.project_id)}
+                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border border-slate-600/60 text-slate-300 hover:border-red-400/50 hover:text-red-300 transition-colors cursor-pointer"
+                      >
+                        <Undo2 size={12} /> Undo import
+                      </button>
+                      <span className="text-[10px] text-slate-500">
+                        Renames containers back, removes the managed network and project rows
+                      </span>
+                    </div>
+                  );
+                })()}
                 {imp.warnings.length > 0 && (
                   <div className="mt-2 space-y-1">
                     {imp.warnings.map((w) => (
@@ -852,6 +1080,25 @@ function EditForm({
           >
             <span
               className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${(draft.allowRawPorts ?? false) ? 'translate-x-3.5' : 'translate-x-0.5'}`}
+            />
+          </button>
+        </label>
+        <label className="flex items-center justify-between gap-2 cursor-pointer">
+          <div>
+            <span className="text-xs text-slate-300">Sleep when idle</span>
+            <p className="text-[10px] text-slate-500 mt-0.5">
+              Stop the project after 15 idle minutes and wake it on the next visit (turn off for always-on services)
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.autoStop ?? true}
+            onClick={() => onChange({ autoStop: !(draft.autoStop ?? true) })}
+            className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors cursor-pointer ${(draft.autoStop ?? true) ? 'bg-violet-500' : 'bg-slate-600'}`}
+          >
+            <span
+              className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${(draft.autoStop ?? true) ? 'translate-x-3.5' : 'translate-x-0.5'}`}
             />
           </button>
         </label>

@@ -153,6 +153,7 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/containers/cleanup", post(routes::containers::cleanup_project))
         .route("/containers/scan", get(routes::containers::scan_containers))
         .route("/containers/import", post(routes::containers::import_containers))
+        .route("/containers/undo-import", post(routes::containers::undo_import))
         .route("/containers/compose-file", get(routes::containers::get_compose_file))
         .route("/images/load", post(routes::images::load_image))
         .route("/images/inspect", get(routes::images::inspect_image))

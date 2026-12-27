@@ -29,6 +29,10 @@ pub enum FindingDisposition {
     Overridden,
     /// Requires an explicit project capability grant before deploy.
     PermissionRequired,
+    /// Not implemented — present in Compose but dropped; deploy proceeds.
+    /// Used for unknown/standard fields LiteBin has no mapping for (the curated
+    /// security and networking fields stay `Unsupported` and block deploy).
+    Ignored,
     /// Not implemented — deploy must fail until the file is changed.
     Unsupported,
 }
@@ -59,6 +63,10 @@ pub struct CompatibilityReport {
 impl CompatibilityReport {
     pub fn unsupported(&self) -> impl Iterator<Item = &CompatibilityFinding> {
         self.findings.iter().filter(|f| f.disposition == FindingDisposition::Unsupported)
+    }
+
+    pub fn ignored(&self) -> impl Iterator<Item = &CompatibilityFinding> {
+        self.findings.iter().filter(|f| f.disposition == FindingDisposition::Ignored)
     }
 
     pub fn permission_required(&self) -> impl Iterator<Item = &CompatibilityFinding> {

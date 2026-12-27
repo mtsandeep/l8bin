@@ -14,5 +14,5 @@ pub use lifecycle::{
     stop_project, stop_service,
 };
 pub use metadata::read_project_metadata;
-pub use scan::{get_compose_file, import_containers, scan_containers};
+pub use scan::{get_compose_file, import_containers, scan_containers, undo_import};
 pub use stats::{batch_container_stats, container_disk_usage, container_logs, container_status};

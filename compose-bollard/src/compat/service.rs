@@ -88,11 +88,30 @@ pub(super) fn analyze_service(
             "ports" if !host_network => analyze_ports(svc_name, svc, is_public, findings),
             "ports" => {}
             "volumes" => analyze_volumes(svc_name, svc, findings),
+            "restart" if crate::mapping::parse_restart_policy(svc.restart.as_deref()).is_some() => {
+                findings.push(finding(
+                    format!("{prefix}.restart"),
+                    Some(svc_name.into()),
+                    FindingDisposition::Translated,
+                    "restart is applied as written (no, always, unless-stopped, on-failure[:N]); when unset LiteBin defaults to restart: no so sleep stays sticky",
+                    None,
+                ))
+            }
             "restart" => findings.push(finding(
                 format!("{prefix}.restart"),
                 Some(svc_name.into()),
-                FindingDisposition::Translated,
-                "restart is accepted when set; otherwise LiteBin manages lifecycle (default restart: no)",
+                FindingDisposition::Unsupported,
+                format!(
+                    "restart policy '{}' is not recognized (expected no, always, on-failure[:N], or unless-stopped)",
+                    svc.restart.as_deref().unwrap_or_default()
+                ),
+                None,
+            )),
+            "labels" => findings.push(finding(
+                format!("{prefix}.{field}"),
+                Some(svc_name.into()),
+                FindingDisposition::Supported,
+                "labels are applied to the container (litebin.* and com.docker.compose.* prefixes are reserved; litebin.public / litebin.oneshot steer LiteBin behavior)",
                 None,
             )),
             "cap_add" | "cap_drop" => findings.push(finding(
@@ -221,8 +240,8 @@ pub(super) fn analyze_service(
             findings.push(finding(
                 format!("{prefix}.{key}"),
                 Some(svc_name.into()),
-                FindingDisposition::Unsupported,
-                format!("unknown service field '{key}' is not supported"),
+                FindingDisposition::Ignored,
+                format!("service field '{key}' is not implemented; it is ignored and the service deploys without it"),
                 None,
             ));
         }

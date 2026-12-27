@@ -1,5 +1,6 @@
 mod compose_transform;
 mod import;
+mod undo;
 
 use std::collections::HashMap;
 
@@ -18,6 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AppState, auth::backend::PasswordBackend, nodes, routes::manage::get_node_from_db};
 use import::import_single_group;
+pub use undo::{UndoImportSummary, undo_import};
+// Re-exported for utoipa's `paths!` registration, which references the
+// `__path_*` struct generated next to the handler.
+pub use undo::__path_undo_import;
 
 // ── Scan ──────────────────────────────────────────────────────────────────────
 
@@ -123,6 +128,10 @@ pub struct ImportGroupRequest {
     pub env_file_found: bool,
     pub name: Option<String>,
     pub description: Option<String>,
+    /// Whether idle auto-stop applies to the imported project (default: true,
+    /// the platform default). Imported services often ran 24/7 under plain
+    /// Compose, so the import review lets users opt out up front.
+    pub auto_stop: Option<bool>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -197,4 +206,75 @@ pub async fn import_containers(
     }
 
     Ok((StatusCode::OK, Json(ImportResponse { imported, errors: global_errors })))
+}
+
+// ── Import history ────────────────────────────────────────────────────────────
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct ImportHistoryEntry {
+    pub project_id: String,
+    pub node_id: String,
+    /// Display name of the project while it exists.
+    pub name: Option<String>,
+    pub imported_at: i64,
+    /// Set when the import was undone.
+    pub undone_at: Option<i64>,
+    /// The project still exists (not undone, not deleted).
+    pub live: bool,
+    /// Undo is currently possible — the adopted containers are still the
+    /// live ones (before the first redeploy).
+    pub undoable: bool,
+}
+
+/// Past container imports, newest first — what was adopted, when, on which
+/// node, and whether an undo is still available.
+#[utoipa::path(
+    get,
+    path = "/scan/imports",
+    description = "Import history: every project adopted from existing containers, with undo availability.",
+    responses(
+        (status = 200, body = Vec<ImportHistoryEntry>),
+        (status = 401, description = "Unauthorized"),
+    ),
+    tag = "scan",
+    security(("session_auth" = []))
+)]
+pub async fn import_history(
+    State(state): State<AppState>,
+    auth_session: AuthSession<PasswordBackend>,
+) -> Result<Json<Vec<ImportHistoryEntry>>, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("not authenticated"));
+    }
+
+    // `undoable` recomputes the same condition the undo endpoint guards on:
+    // service rows still carry the adopted container as their live container.
+    /// (project_id, node_id, imported_at, undone_at, name, live, undoable)
+    type HistoryRow = (String, String, i64, Option<i64>, Option<String>, bool, bool);
+    let rows: Vec<HistoryRow> = sqlx::query_as(
+        "SELECT h.project_id, h.node_id, h.imported_at, h.undone_at, p.name, \
+                (p.id IS NOT NULL AND h.undone_at IS NULL) AS live, \
+                EXISTS(SELECT 1 FROM project_services s \
+                       WHERE s.project_id = h.project_id \
+                         AND s.imported_original_name IS NOT NULL \
+                         AND s.container_id = s.imported_container_id) AS undoable \
+         FROM import_history h LEFT JOIN projects p ON p.id = h.project_id \
+         ORDER BY h.imported_at DESC LIMIT 200",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|(project_id, node_id, imported_at, undone_at, name, live, undoable)| ImportHistoryEntry {
+                project_id,
+                node_id,
+                name,
+                imported_at,
+                undone_at,
+                live,
+                undoable,
+            })
+            .collect(),
+    ))
 }

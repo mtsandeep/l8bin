@@ -50,6 +50,8 @@ Top-level keys recognized by LiteBin: `version`, `name`, `services`, `volumes`, 
 
 #### Unsupported (blocks deploy)
 
+These are deliberate, loud blocks — dropping them silently would change the app's security posture or break it at runtime in confusing ways. (Everything else unrecognized is a soft `ignored` — see [Compose Parsing](#compose-parsing) below.)
+
 | Field | Why it's blocked | Future / alternative |
 |---|---|---|
 | `devices` | Device mounts (e.g. `/dev/fuse`, `/dev/kvm`) are not mapped to Docker `HostConfig.devices` | Remove if optional (e.g. non-FUSE backups); future support requires capability gating |
@@ -66,7 +68,8 @@ Top-level keys recognized by LiteBin: `version`, `name`, `services`, `volumes`, 
 | Field | Behavior |
 |---|---|
 | `container_name` | Overridden to `litebin-<project>.<service>` |
-| `env_file` | Not loaded from Compose; provide runtime env via LiteBin secrets or `.env.l8bin` |
+| `env_file` | Loaded from the project directory on the node when containers start (all three spec forms; paths confined to `projects/<id>/`); `l8b ship` uploads referenced flat env files. Precedence matches docker: `environment:` > env_file > project runtime env — see [env-secrets.md](env-secrets.md) |
+| `restart` | `no`, `always`, `unless-stopped`, and `on-failure[:N]` are applied as written; an unrecognized value blocks the deploy (docker parity). When unset, LiteBin defaults to `restart: no` so sleep stays sticky |
 | `logging` | Overridden to `json-file` (`10m × 3`) |
 | `deploy` | Swarm `deploy.*` is ignored; use top-level `memory` / `cpus` |
 | `profiles` | Ignored; all services in the file are deployed |
@@ -296,17 +299,17 @@ Denormalized fields on `projects` for the fast health-check path (no JOINs neede
 |---|---|
 | `image` / `build` | String or object form |
 | `command` / `entrypoint` | String or list form |
-| `environment` | Map or list form (compose env takes precedence over LiteBin env overrides) |
-| `ports` | List of strings (`"8080"`, `"80:3000"`, `"9090/udp"`). Container-only entries are never published on the host — services reach each other over the managed network. An explicit `HOST:CONTAINER` mapping publishes that host port (requires the `raw-ports` capability; reserved ports are refused) — the deploy prompt can rewrite such mappings to container-only for you. See the [capability reference](capabilities.md). See [FAQ: LiteBin-reserved ports](faq.md#litebin-reserved-ports-even-with-allow-raw-ports). |
+| `environment` | Map or list form (compose env takes precedence over LiteBin env overrides). Note: unlike single-image deploys, compose services do **not** get a `PORT` env injected — the file itself is the port contract; set `PORT` in `environment`/`env_file` if the app reads it |
+| `ports` | Short syntax strings (`"8080"`, `"80:3000"`, `"9090/udp"`), long syntax (`target:`/`published:`/`protocol:`/`host_ip:` — normalized to short form; `mode`/`app_protocol` ignored), and ranges (`"3000-3005"`, expanded). Container-only entries are never published on the host — services reach each other over the managed network. An explicit `HOST:CONTAINER` mapping publishes that host port (requires the `raw-ports` capability; reserved ports are refused) — the deploy prompt can rewrite such mappings to container-only for you. See the [capability reference](capabilities.md). See [FAQ: LiteBin-reserved ports](faq.md#litebin-reserved-ports-even-with-allow-raw-ports). |
 | `depends_on` | List form or map form with conditions |
 | `volumes` | Supported |
 | `healthcheck` | List form and string form (`CMD`/`CMD-SHELL`) |
-| `labels` | Supported (including `litebin.public=true`) |
+| `labels` | Applied to the container (map and `KEY=VALUE` list forms); `litebin.*` and `com.docker.compose.*` prefixes are reserved — `litebin.public=true` / `litebin.oneshot=true` steer LiteBin behavior |
 | `memory` / `cpus` | Supported (`"512m"`, `"1g"`, `"1.5"`) |
 | `cap_add` / `cap_drop` | Supported |
 | `read_only` / `tmpfs` / `extra_hosts` | Supported |
 
-Unknown fields are captured by the parser (`#[serde(flatten)]`) and then reported as `unsupported` by validation, which blocks the deploy.
+Unknown or not-yet-mapped fields (e.g. `pull_policy`, `secrets`, `extends`, `links`) are captured by the parser (`#[serde(flatten)]`) and reported as `ignored` findings: the deploy proceeds **without** them, so files from the wild (and re-imported projects) still run — the structured report lists exactly what was dropped. The curated security/networking fields in the table above stay `unsupported` and block the deploy with a fix suggestion.
 
 ### Variable interpolation
 

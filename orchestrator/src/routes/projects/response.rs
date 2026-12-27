@@ -41,6 +41,10 @@ pub struct ProjectResponse {
     pub port_mismatch: Option<PortMismatch>,
     /// True when demo mode is enabled on this project.
     pub demo_mode: bool,
+    /// True when the project was created by adopting existing containers
+    /// (scan/import) and they have not been recreated since — an
+    /// "undo import" (rename back, drop managed network + rows) is available.
+    pub imported: bool,
 }
 
 /// The port the proxy dials vs the ports the container declares.
@@ -136,6 +140,14 @@ pub(super) async fn to_project_response(project: &Project, state: &crate::AppSta
         .fetch_one(db)
         .await
         .unwrap_or(false);
+    let imported: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_services \
+         WHERE project_id = ? AND imported_original_name IS NOT NULL AND container_id = imported_container_id)",
+    )
+    .bind(&project.id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(false);
     let public_stats = if project.deploy_type == Some(DeployType::Compose) {
         // Multi-service: look up the public service from project_services
         let row: Option<PublicServiceRow> = sqlx::query_as(
@@ -235,5 +247,6 @@ pub(super) async fn to_project_response(project: &Project, state: &crate::AppSta
             .get(&project.id)
             .map(|entry| PortMismatch { routed_port: entry.0, container_ports: entry.1.clone() }),
         demo_mode,
+        imported,
     }
 }

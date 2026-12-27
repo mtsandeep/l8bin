@@ -37,6 +37,7 @@ pub const BATCH_RUN_PATH: &str = "/containers/batch-run";
 pub const CONTAINER_STATS_PATH: &str = "/containers/stats";
 pub const CONTAINER_SCAN_PATH: &str = "/containers/scan";
 pub const CONTAINER_IMPORT_PATH: &str = "/containers/import";
+pub const CONTAINER_UNDO_IMPORT_PATH: &str = "/containers/undo-import";
 pub const CONTAINER_COMPOSE_FILE_PATH: &str = "/containers/compose-file";
 pub const IMAGES_LOAD_PATH: &str = "/images/load";
 pub const IMAGES_INSPECT_PATH: &str = "/images/inspect";
@@ -317,6 +318,34 @@ pub struct ImportResponse {
 pub struct ComposeFileResponse {
     pub compose_yaml: Option<String>,
     pub env_content: Option<String>,
+}
+
+// ── Undo import ───────────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize)]
+pub struct ContainerUndoSpec {
+    pub container_id: String,
+    /// Pre-import container name to restore.
+    pub original_name: String,
+    /// The LiteBin-managed name the import assigned. The rename-back only
+    /// happens when the container still carries it (idempotent undo, and safe
+    /// rollback of a half-finished import).
+    pub managed_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UndoImportRequest {
+    pub project_id: String,
+    pub network_name: String,
+    pub containers: Vec<ContainerUndoSpec>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct UndoImportResponse {
+    /// Original names successfully restored.
+    pub renamed: Vec<String>,
+    /// Non-fatal issues (e.g. a container already gone).
+    pub warnings: Vec<String>,
 }
 
 // ── Images (/images/*) ────────────────────────────────────────────────────────

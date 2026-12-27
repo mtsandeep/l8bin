@@ -79,15 +79,8 @@ impl ComposeService {
 
         // Restart policy. `unless-stopped` keeps a manual stop (LiteBin sleep)
         // sticky across daemon restarts, unlike `always`.
-        if let Some(ref policy) = self.restart {
-            host_config.restart_policy = match policy.as_str() {
-                "no" => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..Default::default() }),
-                "always" => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ALWAYS), ..Default::default() }),
-                "unless-stopped" => {
-                    Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..Default::default() })
-                }
-                _ => None,
-            };
+        if let Some(policy) = parse_restart_policy(self.restart.as_deref()) {
+            host_config.restart_policy = Some(policy);
         }
 
         // Build env list: compose env first, then overrides (compose takes precedence on conflict)
@@ -113,6 +106,11 @@ impl ComposeService {
         // Healthcheck
         let healthcheck = self.healthcheck.as_ref().and_then(parse_healthcheck);
 
+        // User compose labels (reserved litebin.*/com.docker.compose.* prefixes
+        // are filtered by labels_map; LiteBin's own labels merge on top at
+        // container create).
+        let labels = self.labels_map();
+
         let create_body = ContainerCreateBody {
             image: self.image.clone(),
             cmd: if has_command { cmd } else { None },
@@ -125,10 +123,38 @@ impl ComposeService {
             tty: self.tty,
             host_config: Some(host_config.clone()),
             healthcheck,
+            labels: if labels.is_empty() { None } else { Some(labels) },
             ..Default::default()
         };
 
         ComposeBollardConfig { create_body, host_config }
+    }
+}
+
+/// Map a Compose `restart:` value to a Docker restart policy.
+/// Supports `no`, `always`, `unless-stopped`, and `on-failure[:N]`
+/// (maximum retry count). Returns `None` for absent or unrecognized
+/// values — validation reports the latter as a blocking finding.
+pub(crate) fn parse_restart_policy(value: Option<&str>) -> Option<RestartPolicy> {
+    let value = value?;
+    match value.trim() {
+        "no" => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..Default::default() }),
+        "always" => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ALWAYS), ..Default::default() }),
+        "unless-stopped" => {
+            Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..Default::default() })
+        }
+        policy if policy.starts_with("on-failure") => {
+            let retries = policy.strip_prefix("on-failure").and_then(|rest| rest.strip_prefix(':'));
+            match retries {
+                // Bare `on-failure` retries indefinitely, like Docker.
+                None => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), ..Default::default() }),
+                Some(n) => n.trim().parse::<i64>().ok().filter(|&n| n > 0).map(|n| RestartPolicy {
+                    name: Some(RestartPolicyNameEnum::ON_FAILURE),
+                    maximum_retry_count: Some(n),
+                }),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -266,18 +292,70 @@ mod tests {
                 restart: Some(value.to_string()),
                 ..Default::default()
             };
-            svc.to_bollard_config(&BollardMappingOptions::default())
-                .host_config
-                .restart_policy
-                .and_then(|policy| policy.name)
+            svc.to_bollard_config(&BollardMappingOptions::default()).host_config.restart_policy
         };
 
-        assert_eq!(policy("no"), Some(RestartPolicyNameEnum::NO));
-        assert_eq!(policy("always"), Some(RestartPolicyNameEnum::ALWAYS));
-        assert_eq!(policy("unless-stopped"), Some(RestartPolicyNameEnum::UNLESS_STOPPED));
+        assert_eq!(policy("no").and_then(|p| p.name), Some(RestartPolicyNameEnum::NO));
+        assert_eq!(policy("always").and_then(|p| p.name), Some(RestartPolicyNameEnum::ALWAYS));
+        assert_eq!(policy("unless-stopped").and_then(|p| p.name), Some(RestartPolicyNameEnum::UNLESS_STOPPED));
+        assert_eq!(policy("on-failure").and_then(|p| p.name), Some(RestartPolicyNameEnum::ON_FAILURE));
+        assert_eq!(policy("on-failure").and_then(|p| p.maximum_retry_count), None);
+        assert_eq!(policy("on-failure:5").and_then(|p| p.name), Some(RestartPolicyNameEnum::ON_FAILURE));
+        assert_eq!(policy("on-failure:5").and_then(|p| p.maximum_retry_count), Some(5));
+        // Unrecognized values map to no policy (validation reports them).
+        assert!(policy("unles-stopped").is_none());
+        assert!(policy("on-failure:0").is_none());
+        assert!(policy("on-failure:-3").is_none());
 
         let absent = ComposeService { image: Some("app".to_string()), ..Default::default() };
         assert!(absent.to_bollard_config(&BollardMappingOptions::default()).host_config.restart_policy.is_none());
+    }
+
+    #[test]
+    fn user_labels_reach_the_container_with_reserved_filtered() {
+        let svc = ComposeService {
+            image: Some("app".to_string()),
+            labels: Some(serde_yaml::Value::Mapping(
+                vec![
+                    (serde_yaml::Value::String("team".to_string()), serde_yaml::Value::String("platform".to_string())),
+                    (serde_yaml::Value::String("version".to_string()), serde_yaml::Value::Number(2.into())),
+                    (
+                        serde_yaml::Value::String("litebin.project_id".to_string()),
+                        serde_yaml::Value::String("spoofed".to_string()),
+                    ),
+                    (
+                        serde_yaml::Value::String("com.docker.compose.project".to_string()),
+                        serde_yaml::Value::String("spoofed".to_string()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            )),
+            ..Default::default()
+        };
+
+        let labels = svc.to_bollard_config(&BollardMappingOptions::default()).create_body.labels.unwrap();
+        assert_eq!(labels.get("team").map(String::as_str), Some("platform"));
+        assert_eq!(labels.get("version").map(String::as_str), Some("2"));
+        assert!(!labels.contains_key("litebin.project_id"));
+        assert!(!labels.contains_key("com.docker.compose.project"));
+    }
+
+    #[test]
+    fn user_labels_list_form_parses() {
+        let svc = ComposeService {
+            image: Some("app".to_string()),
+            labels: Some(serde_yaml::Value::Sequence(vec![
+                serde_yaml::Value::String("a=1".to_string()),
+                serde_yaml::Value::String("litebin.public=true".to_string()),
+                serde_yaml::Value::String("novalue".to_string()),
+            ])),
+            ..Default::default()
+        };
+
+        let labels = svc.to_bollard_config(&BollardMappingOptions::default()).create_body.labels.unwrap();
+        assert_eq!(labels.get("a").map(String::as_str), Some("1"));
+        assert_eq!(labels.len(), 1);
     }
 
     #[test]
