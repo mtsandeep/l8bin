@@ -392,9 +392,14 @@ pub(super) async fn import_single_group(
             // renamed containers must stay owned by a project or the janitor's
             // orphan reaper would sweep them. Undo or delete once the node is back.
             Err(e) => {
+                // `importing` blocks both undo and start — move the row to a
+                // state the recovery paths accept.
+                if let Err(status_err) = status::set_project_degraded_only(&state.db, project_id).await {
+                    tracing::warn!(project_id, error = %status_err, "import: could not mark stuck project degraded");
+                }
                 return Err(format!(
                     "import failed and the rollback could not reach the node ({e}); \
-                     the partial project was left in place so its containers stay managed — \
+                     the partial project was left in place (marked degraded) so its containers stay managed — \
                      undo the import or delete the project once the node is reachable"
                 ));
             }

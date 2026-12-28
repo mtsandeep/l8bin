@@ -29,6 +29,25 @@ pub(super) fn resolve_compose_yaml(
         .map(|(svc, dest, src)| ((svc, dest), src))
         .collect();
 
+    // Map: (service_name, container_destination) → the running container's
+    // actual Docker volume name. Compose scopes the spec source at creation
+    // (`pgdata` in the file is the volume `demo-multi_pgdata` on the node),
+    // so the stored file must reference the real name for the
+    // `x-litebin.adopted-volumes` match to work.
+    let volume_name_map: std::collections::HashMap<(&str, &str), &str> = containers
+        .iter()
+        .flat_map(|c| {
+            c.volumes.iter().filter_map(move |v| {
+                if v.volume_type == "volume" {
+                    Some((c.service_name.as_str(), v.destination.as_str(), v.source.as_str()))
+                } else {
+                    None
+                }
+            })
+        })
+        .map(|(svc, dest, name)| ((svc, dest), name))
+        .collect();
+
     let mut compose: serde_yaml::Value = match serde_yaml::from_str(&raw) {
         Ok(v) => v,
         Err(e) => {
@@ -93,19 +112,36 @@ pub(super) fn resolve_compose_yaml(
             for vol_entry in vols.iter_mut() {
                 // Handle both string form ("src:dst") and mapping form
                 let source_key = serde_yaml::Value::String("source".into());
-                let is_bind = vol_entry
-                    .as_mapping()
-                    .map(|m| m.get(serde_yaml::Value::String("type".into())).and_then(|t| t.as_str()) == Some("bind"))
-                    .unwrap_or(false);
+                let type_key = serde_yaml::Value::String("type".into());
+                let target_key = serde_yaml::Value::String("target".into());
+                let entry_type =
+                    vol_entry.as_mapping().and_then(|m| m.get(&type_key)).and_then(|t| t.as_str()).map(str::to_string);
 
-                if is_bind {
+                if entry_type.as_deref() == Some("volume") {
+                    // Long-form: { type: volume, source: "pgdata", target: "/data" }
+                    // → the running container's actual volume name.
+                    if let Some(m) = vol_entry.as_mapping_mut() {
+                        let src = m.get(&source_key).and_then(|v| v.as_str()).map(|s| s.to_string());
+                        let target = m.get(&target_key).and_then(|t| t.as_str()).map(|s| s.to_string());
+                        if let (Some(ref src_str), Some(ref dest_str)) = (src, target)
+                            && !src_str.starts_with('/')
+                            && let Some(&real_name) = volume_name_map.get(&(svc_name, dest_str.as_str()))
+                            && real_name != src_str
+                        {
+                            m.insert(source_key.clone(), serde_yaml::Value::String(real_name.to_string()));
+                            tracing::debug!(
+                                service = svc_name,
+                                old = src_str,
+                                new = real_name,
+                                "resolve: rewrote named volume to the running container's volume name"
+                            );
+                        }
+                    }
+                } else if entry_type.as_deref() == Some("bind") {
                     // Long-form: { type: bind, source: "./data", target: "/var/lib/data" }
                     if let Some(m) = vol_entry.as_mapping_mut() {
                         let src = m.get(&source_key).and_then(|v| v.as_str()).map(|s| s.to_string());
-                        let target = m
-                            .get(serde_yaml::Value::String("target".into()))
-                            .and_then(|t| t.as_str())
-                            .map(|s| s.to_string());
+                        let target = m.get(&target_key).and_then(|t| t.as_str()).map(|s| s.to_string());
                         if let Some(ref src_str) = src
                             && (src_str.starts_with('.') || src_str.starts_with(".."))
                             && let Some(ref dest_str) = target
@@ -122,15 +158,16 @@ pub(super) fn resolve_compose_yaml(
                         }
                     }
                 } else {
-                    // Short-form: "./data:/var/lib/data" or "./data:/var/lib/data:rw"
+                    // Short-form: "./data:/var/lib/data", "./data:/var/lib/data:rw",
+                    // or a named volume ref "pgdata:/var/lib/postgresql/data".
                     let vol_str = vol_entry.as_str().map(|s| s.to_string());
                     if let Some(ref vol_s) = vol_str {
                         let parts: Vec<&str> = vol_s.splitn(2, ':').collect();
                         if parts.len() == 2 {
                             let src = parts[0];
+                            let dest_parts: Vec<&str> = parts[1].split(':').collect();
+                            let dest = dest_parts[0];
                             if src.starts_with('.') || src.starts_with("..") {
-                                let dest_parts: Vec<&str> = parts[1].split(':').collect();
-                                let dest = dest_parts[0];
                                 if let Some(&abs_source) = bind_mount_map.get(&(svc_name, dest)) {
                                     let normalized = abs_source.replace('\\', "/");
                                     let new_vol = format!("{}:{}", normalized, parts[1]);
@@ -142,6 +179,18 @@ pub(super) fn resolve_compose_yaml(
                                         "resolve: rewrote relative bind mount to absolute"
                                     );
                                 }
+                            } else if is_named_volume_ref(src)
+                                && let Some(&real_name) = volume_name_map.get(&(svc_name, dest))
+                                && real_name != src
+                            {
+                                let new_vol = format!("{}:{}", real_name, parts[1]);
+                                *vol_entry = serde_yaml::Value::String(new_vol);
+                                tracing::debug!(
+                                    service = svc_name,
+                                    old = src,
+                                    new = real_name,
+                                    "resolve: rewrote named volume to the running container's volume name"
+                                );
                             }
                         }
                     }
@@ -282,14 +331,17 @@ pub(super) fn reconstruct_compose_yaml(
             }
         }
 
-        // Ports (include all ports, not just externally published ones)
+        // Ports (include all ports, not just externally published ones), with
+        // the protocol — the scanner always fills it (default "tcp"), and a
+        // dropped `/udp` silently binds TCP on recreate.
         if !c.ports.is_empty() {
             yaml.push_str("    ports:\n");
             for p in &c.ports {
+                let proto = if p.protocol.is_empty() { String::new() } else { format!("/{}", p.protocol) };
                 if let Some(ext) = p.external {
-                    yaml.push_str(&format!("      - \"{}:{}\"\n", ext, p.internal));
+                    yaml.push_str(&format!("      - \"{}:{}{proto}\"\n", ext, p.internal));
                 } else {
-                    yaml.push_str(&format!("      - \"{}\"\n", p.internal));
+                    yaml.push_str(&format!("      - \"{}{proto}\"\n", p.internal));
                 }
             }
         }
@@ -326,6 +378,16 @@ fn quote_yaml(s: &str) -> String {
     let escaped =
         s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
     format!("\"{escaped}\"")
+}
+
+/// A short-form volume source that references a named Docker volume rather
+/// than a host path ("pgdata" yes; "/data", "./data", "D:/data" no).
+fn is_named_volume_ref(src: &str) -> bool {
+    if src.is_empty() || src.starts_with('/') || src.starts_with('.') {
+        return false;
+    }
+    // Windows drive path ("D:/data", "D:\data") — a bind, not a volume name.
+    !(src.len() >= 2 && src.as_bytes()[1] == b':')
 }
 
 #[cfg(test)]
@@ -384,5 +446,69 @@ mod tests {
         let parsed = compose_bollard::ComposeParser::parse(&yaml).expect("multiline env parses");
         let svc = parsed.services.get("docker-watch").expect("service present");
         assert!(svc.env_list().iter().any(|e| e == "CERT=line1\nline2"), "env: {:?}", svc.env_list());
+    }
+
+    /// The published protocol must survive the reconstruction — a dropped
+    /// `/udp` binds TCP on the first recreate, with no finding to warn.
+    #[test]
+    fn reconstruct_carries_port_protocol() {
+        let mut c = watch_container();
+        c.cmd = vec![];
+        c.entrypoint = vec![];
+        c.ports = vec![
+            litebin_common::scan::ScannedPort { internal: 53, external: Some(53), protocol: "udp".into() },
+            litebin_common::scan::ScannedPort { internal: 80, external: Some(8080), protocol: "tcp".into() },
+            // Unpublished (expose-only) port, udp.
+            litebin_common::scan::ScannedPort { internal: 51820, external: None, protocol: "udp".into() },
+        ];
+
+        let yaml = reconstruct_compose_yaml(&[c], &Default::default());
+        let parsed = compose_bollard::ComposeParser::parse(&yaml).expect("udp ports parse");
+        let svc = parsed.services.get("docker-watch").expect("service present");
+        let ports = svc.ports.as_deref().expect("ports survived");
+        assert!(ports.contains(&"53:53/udp".to_string()), "ports: {ports:?}");
+        assert!(ports.contains(&"8080:80/tcp".to_string()), "ports: {ports:?}");
+        assert!(ports.contains(&"51820/udp".to_string()), "ports: {ports:?}");
+    }
+
+    /// The stored compose must reference the volume's real Docker name, or
+    /// the adopted-volume metadata can never match the spec source.
+    #[test]
+    fn resolve_rewrites_named_volumes_to_running_container_names() {
+        let mut c = watch_container();
+        // The resolve maps are keyed by service name — match the compose below.
+        c.service_name = "web".into();
+        c.volumes = vec![
+            litebin_common::scan::ScannedVolume {
+                source: "demo-multi_pgdata".into(),
+                destination: "/var/lib/postgresql/data".into(),
+                volume_type: "volume".into(),
+            },
+            litebin_common::scan::ScannedVolume {
+                source: "/srv/site".into(),
+                destination: "/usr/share/nginx/html".into(),
+                volume_type: "bind".into(),
+            },
+        ];
+        let raw = r#"
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - /srv/site:/usr/share/nginx/html
+volumes:
+  pgdata:
+"#;
+        let yaml = resolve_compose_yaml(raw.to_string(), &[c], &Default::default());
+        let parsed = compose_bollard::ComposeParser::parse(&yaml).expect("resolved yaml parses");
+        let svc = parsed.services.get("web").expect("service present");
+        let vols = svc.volumes.as_deref().expect("volumes survived");
+        assert!(vols.iter().any(|v| v == "demo-multi_pgdata:/var/lib/postgresql/data"), "volumes: {vols:?}");
+        // Host binds are untouched by the volume-name rewrite.
+        assert!(vols.iter().any(|v| v == "/srv/site:/usr/share/nginx/html"), "volumes: {vols:?}");
+        // The adopted-volume block records the real names — and now the spec
+        // source matches one of them.
+        assert!(parsed.adopted_volume_names().contains("demo-multi_pgdata"));
     }
 }

@@ -91,11 +91,11 @@ pub(super) async fn persist_compose_deploy(
     }
 
     let compose_path = std::path::PathBuf::from("projects").join(project_id).join("compose.yaml");
+    let existing_yaml = std::fs::read_to_string(&compose_path).ok();
     // On partial redeploy, keep existing images for untouched services so compose.yaml
     // and future starts/wakes never lose them.
     if let Some(ref targets) = v.target_services {
         let target_set: std::collections::HashSet<&str> = targets.iter().map(String::as_str).collect();
-        let existing_yaml = std::fs::read_to_string(&compose_path).ok();
         let db_images: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
             "SELECT service_name, image FROM project_services WHERE project_id = ? AND image != ''",
         )
@@ -115,6 +115,14 @@ pub(super) async fn persist_compose_deploy(
                 }
             }
         }
+    }
+    // Adoption metadata only ever exists in the stored compose (written at
+    // import) — redeploys submit the user's own YAML. Carry it forward so
+    // adopted volumes are never re-scoped; both the volume rows below and
+    // the run-time verbatim-mount decision read the block back from this file.
+    if let Some((patched, added)) = carry_forward_adopted_volumes(&v.compose_yaml, existing_yaml.as_deref()) {
+        v.compose_yaml = patched;
+        v.compose.x_litebin.adopted_volumes.extend(added);
     }
     let compose = &v.compose;
     std::fs::write(&compose_path, &v.compose_yaml)
@@ -521,9 +529,66 @@ fn carry_forward_images(
     }
 }
 
+/// Merge `x-litebin.adopted-volumes` from the previously stored compose into
+/// an incoming redeploy. Returns the patched YAML plus the names that were
+/// missing from the incoming doc; an empty/absent stored block is a no-op
+/// (`None`).
+///
+/// Union, not intersection: a volume temporarily removed from the compose
+/// must stay adopted when it is re-added — never silently re-scoped. Stale
+/// names are harmless: they only exempt matching volume sources from scoping,
+/// and project delete never removes them either way.
+fn carry_forward_adopted_volumes(incoming_yaml: &str, existing_yaml: Option<&str>) -> Option<(String, Vec<String>)> {
+    let existing_doc = existing_yaml.and_then(|y| serde_yaml::from_str::<serde_yaml::Value>(y).ok());
+    let stored: Vec<String> = existing_doc
+        .as_ref()
+        .and_then(|d| d.get("x-litebin"))
+        .and_then(|x| x.get("adopted-volumes"))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| seq.iter().filter_map(|n| n.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    if stored.is_empty() {
+        return None;
+    }
+
+    let mut doc = serde_yaml::from_str::<serde_yaml::Value>(incoming_yaml).ok()?;
+    let present: std::collections::HashSet<&str> = doc
+        .get("x-litebin")
+        .and_then(|x| x.get("adopted-volumes"))
+        .and_then(|v| v.as_sequence())
+        .map(|seq| seq.iter().filter_map(|n| n.as_str()).collect())
+        .unwrap_or_default();
+    let missing: Vec<String> = stored.iter().filter(|name| !present.contains(name.as_str())).cloned().collect();
+    if missing.is_empty() {
+        return None;
+    }
+
+    // Merge into the incoming doc's `x-litebin` mapping (created if absent) —
+    // same merge-not-replace semantics as the import writer.
+    let root = doc.as_mapping_mut()?;
+    let x_key = serde_yaml::Value::String("x-litebin".into());
+    if !root.contains_key(&x_key) {
+        root.insert(x_key.clone(), serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    }
+    let x_map = root.get_mut(&x_key).and_then(|x| x.as_mapping_mut())?;
+    let vols_key = serde_yaml::Value::String("adopted-volumes".into());
+    if !x_map.contains_key(&vols_key) {
+        x_map.insert(vols_key.clone(), serde_yaml::Value::Sequence(Vec::new()));
+    }
+    let vols = x_map.get_mut(&vols_key).and_then(|v| v.as_sequence_mut())?;
+    for name in &missing {
+        vols.push(serde_yaml::Value::String(name.clone()));
+    }
+
+    serde_yaml::to_string(&doc).ok().map(|patched| (patched, missing))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, ProjectStatus, carry_forward_images, remove_stale_services, upsert_project_service};
+    use super::{
+        HashMap, ProjectStatus, carry_forward_adopted_volumes, carry_forward_images, remove_stale_services,
+        upsert_project_service,
+    };
 
     #[test]
     fn partial_redeploy_carries_forward_missing_images() {
@@ -557,6 +622,81 @@ services:
         assert!(parsed["services"]["backend"].get("build").is_none());
         assert_eq!(parsed["services"]["worker"]["image"].as_str(), Some("sha256:db-worker"));
         assert_eq!(parsed["services"]["frontend"]["image"].as_str(), Some("sha256:new-frontend"));
+    }
+
+    #[test]
+    fn full_redeploy_carries_forward_adopted_volumes() {
+        // What the user submits from their repo / the dashboard paste box:
+        // adoption metadata is never present.
+        let incoming = r#"
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+"#;
+        // What the import previously stored.
+        let existing = r#"
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+x-litebin:
+  adopted-volumes:
+    - demo-multi_pgdata
+"#;
+
+        let (patched, added) = carry_forward_adopted_volumes(incoming, Some(existing)).expect("block merged");
+        assert_eq!(added, vec!["demo-multi_pgdata".to_string()]);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&patched).unwrap();
+        let names: Vec<&str> =
+            parsed["x-litebin"]["adopted-volumes"].as_sequence().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        assert_eq!(names, vec!["demo-multi_pgdata"]);
+        // The submitted services round-trip untouched.
+        assert_eq!(parsed["services"]["web"]["image"].as_str(), Some("nginx:alpine"));
+    }
+
+    #[test]
+    fn adopted_volumes_merge_into_an_existing_x_litebin_block() {
+        let incoming = r#"
+services:
+  web:
+    image: nginx:alpine
+x-litebin:
+  adopted-volumes:
+    - kept-from-incoming
+"#;
+        let existing = r#"
+services:
+  web:
+    image: nginx:alpine
+x-litebin:
+  adopted-volumes:
+    - kept-from-incoming
+    - carried-from-stored
+"#;
+
+        let (patched, added) = carry_forward_adopted_volumes(incoming, Some(existing)).expect("merged");
+        assert_eq!(added, vec!["carried-from-stored".to_string()]);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&patched).unwrap();
+        let names: Vec<&str> =
+            parsed["x-litebin"]["adopted-volumes"].as_sequence().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        assert!(names.contains(&"kept-from-incoming"));
+        assert!(names.contains(&"carried-from-stored"));
+    }
+
+    #[test]
+    fn adopted_volumes_carry_is_a_noop_without_a_stored_block() {
+        let incoming = "services:\n  web:\n    image: nginx:alpine\n";
+        // No stored compose at all (first deploy).
+        assert!(carry_forward_adopted_volumes(incoming, None).is_none());
+        // Stored compose without the block.
+        let existing = "services:\n  web:\n    image: nginx:alpine\n";
+        assert!(carry_forward_adopted_volumes(incoming, Some(existing)).is_none());
+        // Incoming already carries every stored name.
+        let with_block = "services:\n  web:\n    image: nginx:alpine\nx-litebin:\n  adopted-volumes:\n    - v\n";
+        assert!(carry_forward_adopted_volumes(with_block, Some(with_block)).is_none());
     }
 
     #[tokio::test]

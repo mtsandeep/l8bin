@@ -1,5 +1,6 @@
 pub(crate) mod helpers;
 
+mod adopted_volume_tests;
 mod auth_tests;
 mod backup_tests;
 mod cli_tests;

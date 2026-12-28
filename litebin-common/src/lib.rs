@@ -25,6 +25,7 @@ pub mod timeouts;
 pub mod tls;
 pub mod types;
 pub mod upload;
+pub mod validation;
 pub mod version;
 pub mod wake_wait;
 pub mod waker;

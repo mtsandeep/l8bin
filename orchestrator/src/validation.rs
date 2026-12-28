@@ -2,14 +2,11 @@
 /// - Lowercase alphanumeric and hyphens only
 /// - 1-63 characters
 /// - No leading or trailing hyphens
+///
+/// Delegates to the shared rule in `litebin-common` so the agent (which joins
+/// project ids into filesystem paths) enforces the exact same contract.
 pub fn is_valid_project_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > 63 {
-        return false;
-    }
-    if id.starts_with('-') || id.ends_with('-') {
-        return false;
-    }
-    id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    litebin_common::validation::is_valid_project_id(id)
 }
 
 /// Check if a sqlx error is a SQLite UNIQUE constraint violation (error code 2067).

@@ -20,10 +20,18 @@ pub struct EnvQuery {
 }
 
 /// GET /internal/env?project_id=… — raw `.env` content + pending-changes flag.
-pub async fn get_env(State(_state): State<AgentState>, Query(q): Query<EnvQuery>) -> Json<EnvFileResponse> {
+pub async fn get_env(
+    State(_state): State<AgentState>,
+    Query(q): Query<EnvQuery>,
+) -> Result<Json<EnvFileResponse>, ApiError> {
+    // `read_env_raw` creates the project dir (and a placeholder .env) on
+    // demand — same filesystem trust boundary as the writers below.
+    if !litebin_common::validation::is_valid_project_id(&q.project_id) {
+        return Err(ApiError::bad_request("invalid project id"));
+    }
     let content = read_env_raw(&q.project_id);
     let has_pending_changes = env_has_changed(&q.project_id);
-    Json(EnvFileResponse { content, has_pending_changes })
+    Ok(Json(EnvFileResponse { content, has_pending_changes }))
 }
 
 /// POST /internal/env — replace the project's `.env` (0600).
@@ -31,7 +39,7 @@ pub async fn write_env(
     State(_state): State<AgentState>,
     Json(req): Json<EnvWriteRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if req.project_id.is_empty() || req.project_id.contains('/') || req.project_id.contains('\\') {
+    if !litebin_common::validation::is_valid_project_id(&req.project_id) {
         return Err(ApiError::bad_request("invalid project id"));
     }
     if req.content.len() > MAX_ENV_BYTES {
@@ -64,7 +72,7 @@ pub async fn write_env_files(
     State(_state): State<AgentState>,
     Json(req): Json<EnvFilesWriteRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if req.project_id.is_empty() || req.project_id.contains('/') || req.project_id.contains('\\') {
+    if !litebin_common::validation::is_valid_project_id(&req.project_id) {
         return Err(ApiError::bad_request("invalid project id"));
     }
     if req.files.is_empty() {

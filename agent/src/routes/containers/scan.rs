@@ -28,6 +28,16 @@ pub async fn import_containers(
     State(state): State<AgentState>,
     Json(req): Json<ImportRequest>,
 ) -> Result<Json<ImportResponse>, ApiError> {
+    // The project id becomes a directory under projects_dir() — reject
+    // anything that could escape it before any Docker or filesystem work.
+    // The orchestrator validates too; the agent must not trust its caller.
+    if !litebin_common::validation::is_valid_project_id(&req.project_id) {
+        return Err(ApiError::bad_request(format!(
+            "invalid project id '{}': lowercase letters, digits and hyphens only (max 63 chars)",
+            req.project_id
+        )));
+    }
+
     let mut results = Vec::new();
     let mut errors = Vec::new();
 
@@ -153,12 +163,26 @@ pub async fn import_containers(
 /// POST /containers/undo-import
 /// Reverses a structural import: renames containers back to their pre-import
 /// names, tears down the per-project network, and removes the copied project
-/// directory. Containers are never stopped. Idempotent per piece — a missing
-/// container or network degrades to a warning.
+/// directory. Adopted containers are never stopped — the only removals are
+/// the sanitized replacements a failed recreate step created (`remove_names`).
+/// Idempotent per piece — a missing container or network degrades to a warning.
 pub async fn undo_import(
     State(state): State<AgentState>,
     Json(req): Json<UndoImportRequest>,
 ) -> Result<Json<UndoImportResponse>, ApiError> {
+    // The undo deletes projects_dir().join(project_id) recursively — the id
+    // must be a plain DNS label (rejects `..`, separators, …) and the
+    // network removed must be the project's own managed one.
+    if !litebin_common::validation::is_valid_project_id(&req.project_id) {
+        return Err(ApiError::bad_request(format!(
+            "invalid project id '{}': lowercase letters, digits and hyphens only (max 63 chars)",
+            req.project_id
+        )));
+    }
+    if req.network_name != litebin_common::types::project_network_name(&req.project_id, None) {
+        return Err(ApiError::bad_request("network_name must be the project's managed network (litebin-{project_id})"));
+    }
+
     let mut renamed = Vec::new();
     let mut warnings = Vec::new();
 

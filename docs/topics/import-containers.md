@@ -63,7 +63,7 @@ Adopted containers keep running exactly as they were — LiteBin's create-time p
 
 - All policies take effect, and **undo ends** (the adopted containers no longer exist to rename back).
 - The import review's **"What changes on the first redeploy"** card (`POST /scan/preview`) shows the full compatibility findings beforehand — same report a compose deploy produces.
-- **Adopted volumes keep their original names and data**: the stored compose carries `x-litebin: { adopted-volumes: [...] }`, so named volumes mount verbatim across recreates instead of being re-scoped to empty `litebin_{project}_*` volumes.
+- **Adopted volumes keep their original names and data**: the stored compose references each volume by its real Docker name (compose scopes spec sources — `pgdata` in the original file is the volume `demo-multi_pgdata` on the node) and carries `x-litebin: { adopted-volumes: [...] }`, so named volumes mount verbatim across recreates and redeploys instead of being re-scoped to empty `litebin_{project}_*` volumes. Redeploys submitted without the block (from the CLI repo or a dashboard paste) inherit it from the previously stored compose — renaming a volume to a brand-new name in a redeploy intentionally starts a fresh scoped volume (the original data stays in the untouched adopted volume).
 - Deleting an imported project removes only LiteBin-scoped volumes — adopted volumes (original names) and absolute binds are left in place, so `docker compose up` on the original directory reattaches them.
 
 ## Idle sleep after import

@@ -260,6 +260,15 @@ pub async fn set_project_stopped_only(db: &SqlitePool, project_id: &str) -> anyh
     set_project_status_only(db, project_id, ProjectStatus::Stopped).await
 }
 
+/// Mark only the project row as degraded — a partially-completed import
+/// (adopted containers running under managed names, import never finished).
+/// `Degraded` passes the undo and start guards, is not cascaded by the
+/// status trigger (per-service rows keep their accurate statuses), and the
+/// remote stats sync re-derives the truth once the node answers.
+pub async fn set_project_degraded_only(db: &SqlitePool, project_id: &str) -> anyhow::Result<()> {
+    set_project_status_only(db, project_id, ProjectStatus::Degraded).await
+}
+
 /// Persist a successful identity-safe full stop without changing completed
 /// one-shot rows or clearing cached container IDs.
 pub async fn set_non_oneshot_services_stopped(db: &SqlitePool, project_id: &str) -> anyhow::Result<()> {
