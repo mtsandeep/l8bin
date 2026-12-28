@@ -282,6 +282,38 @@ if [ "$USE_KEY_ONLY" = true ]; then
   fi
 fi
 
+# Detect other sshd_config.d files that set directives we manage (first-match-wins)
+SSH_PRIORITY="99"
+SSH_CONFLICTS=""
+if [ -d /etc/ssh/sshd_config.d ]; then
+  for f in /etc/ssh/sshd_config.d/*.conf; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in
+      *-l8bin.conf) continue ;;
+    esac
+    if grep -qE '^[[:space:]]*(Port|PermitRootLogin|PasswordAuthentication|KbdInteractiveAuthentication|X11Forwarding|AllowAgentForwarding|MaxAuthTries|LoginGraceTime)[[:space:]]' "$f"; then
+      SSH_CONFLICTS="${SSH_CONFLICTS:+$SSH_CONFLICTS }$(basename "$f")"
+    fi
+  done
+fi
+
+if [ -n "$SSH_CONFLICTS" ]; then
+  echo ""
+  echo "NOTE: Existing sshd_config.d files also set SSH options: $SSH_CONFLICTS"
+  echo "OpenSSH uses the FIRST matching value (lower prefix = higher priority)."
+  echo "Use 00 to put l8bin settings first, or leave at 99 to keep existing files winning."
+  SSH_PRIORITY_INPUT="$(trim "$(ask "SSH drop-in priority [00-99] (default 99):")")"
+  if [ -n "$SSH_PRIORITY_INPUT" ]; then
+    if [[ "$SSH_PRIORITY_INPUT" =~ ^[0-9]{1,2}$ ]]; then
+      printf -v SSH_PRIORITY "%02d" "$((10#$SSH_PRIORITY_INPUT))"
+    else
+      echo "Invalid priority '$SSH_PRIORITY_INPUT' — using default 99."
+      SSH_PRIORITY="99"
+    fi
+  fi
+fi
+SSH_DROPIN="/etc/ssh/sshd_config.d/${SSH_PRIORITY}-l8bin.conf"
+
 # -----------------------------
 # 4. FIREWALL
 # -----------------------------
@@ -421,6 +453,7 @@ fi
 echo ""
 echo "----------- SUMMARY -----------"
 echo "SSH Port: $SSH_PORT"
+echo "SSH drop-in: $SSH_DROPIN"
 echo "Root Login: $ALLOW_ROOT"
 echo "Password Auth Disabled: $USE_KEY_ONLY"
 echo "Create sudo admin: $CREATE_USER ${USERNAME:+($USERNAME)}"
@@ -451,11 +484,24 @@ fi
 echo ""
 echo "Applying configuration..."
 
-# Use a drop-in so settings win over cloud image defaults in sshd_config.d/
-SSH_DROPIN="/etc/ssh/sshd_config.d/99-l8bin.conf"
+# Use the drop-in path selected during SSH hardening (default: 99-l8bin.conf).
 SSH_PORT_APPLIED=""
 SSH_ROOT_APPLIED=""
 SSH_PASS_APPLIED=""
+PREV_DROPIN_EXISTS=false
+PREV_DROPIN_CONTENT=""
+
+if [ -f "$SSH_DROPIN" ]; then
+  PREV_DROPIN_EXISTS=true
+  PREV_DROPIN_CONTENT="$(cat "$SSH_DROPIN")"
+fi
+
+# Capture current effective SSH settings so we don't accidentally widen access
+# before verification or when verification fails.
+CUR_PERMIT_ROOT="$(sshd -T 2>/dev/null | awk '/^permitrootlogin /{print $2; exit}')"
+CUR_PASS_AUTH="$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2; exit}')"
+CUR_PERMIT_ROOT="${CUR_PERMIT_ROOT:-yes}"
+CUR_PASS_AUTH="${CUR_PASS_AUTH:-yes}"
 
 write_ssh_dropin() {
   local port="$1"
@@ -468,10 +514,23 @@ Port ${port}
 PermitRootLogin ${permit_root}
 PasswordAuthentication ${password_auth}
 PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+X11Forwarding no
+AllowAgentForwarding no
+LoginGraceTime 30
+MaxAuthTries 6
 EOF
   SSH_PORT_APPLIED="$port"
   SSH_ROOT_APPLIED="$permit_root"
   SSH_PASS_APPLIED="$password_auth"
+}
+
+restore_ssh_dropin() {
+  if [ "$PREV_DROPIN_EXISTS" = true ]; then
+    printf '%s\n' "$PREV_DROPIN_CONTENT" > "$SSH_DROPIN"
+  else
+    rm -f "$SSH_DROPIN"
+  fi
 }
 
 restart_ssh() {
@@ -553,13 +612,13 @@ if $ENABLE_UFW; then
   fi
 fi
 
-# 3) Apply SSH port now; leave root/password usable until after verify
-write_ssh_dropin "$SSH_PORT" "yes" "yes"
+# 3) Apply SSH port now; preserve existing root/password settings until after verify
+write_ssh_dropin "$SSH_PORT" "$CUR_PERMIT_ROOT" "$CUR_PASS_AUTH"
 restart_ssh || true
 
 # 4) Verify only when we created a login or changed the SSH port
 NEED_VERIFY=false
-VERIFY_USER="${INVOKER:-ubuntu}"
+VERIFY_USER="${INVOKER:-root}"
 VERIFY_HOW="your usual login method"
 
 if $CREATE_USER; then
@@ -581,6 +640,7 @@ if [ "$SSH_PORT" != "22" ]; then
   NEED_VERIFY=true
 fi
 
+VERIFY_OK=true
 if $NEED_VERIFY && { [ "$USE_KEY_ONLY" = true ] || [ "$ALLOW_ROOT" = false ] || [ "$SSH_PORT" != "22" ]; }; then
   echo ""
   echo "---- Verify SSH access ----"
@@ -595,22 +655,31 @@ if $NEED_VERIFY && { [ "$USE_KEY_ONLY" = true ] || [ "$ALLOW_ROOT" = false ] || 
   echo "Log in with ${VERIFY_HOW}."
   echo "Keep THIS session open until that works."
   if ! confirm_yes "Did that login work?" "no"; then
-    echo "Skipping SSH lockdown (keeping root/password settings unchanged)."
-    ALLOW_ROOT=true
-    USE_KEY_ONLY=false
+    VERIFY_OK=false
+    echo "Restoring previous SSH configuration (skipping SSH lockdown)."
+    restore_ssh_dropin
+    restart_ssh || true
   fi
 fi
 
 # 5) Apply chosen root / password lockdown
-FINAL_ROOT="yes"
-FINAL_PASS="yes"
-[ "$ALLOW_ROOT" = true ] || FINAL_ROOT="no"
-if [ "$USE_KEY_ONLY" = true ]; then
-  FINAL_PASS="no"
+if [ "$VERIFY_OK" = true ]; then
+  FINAL_ROOT="yes"
+  FINAL_PASS="yes"
+  [ "$ALLOW_ROOT" = true ] || FINAL_ROOT="no"
+  if [ "$USE_KEY_ONLY" = true ]; then
+    FINAL_PASS="no"
+  fi
+  write_ssh_dropin "$SSH_PORT" "$FINAL_ROOT" "$FINAL_PASS"
+  restart_ssh || true
+  echo "SSH drop-in written: Port=${SSH_PORT_APPLIED}, PermitRootLogin=${SSH_ROOT_APPLIED}, PasswordAuthentication=${SSH_PASS_APPLIED}"
 fi
-write_ssh_dropin "$SSH_PORT" "$FINAL_ROOT" "$FINAL_PASS"
-restart_ssh || true
-echo "SSH applied: Port=${SSH_PORT_APPLIED}, PermitRootLogin=${SSH_ROOT_APPLIED}, PasswordAuthentication=${SSH_PASS_APPLIED}"
+
+# Show effective SSH settings (accounts for any earlier sshd_config.d/ overrides)
+if command -v sshd >/dev/null 2>&1; then
+  EFF_SSH="$(sshd -T 2>/dev/null | grep -E '^(port|permitrootlogin|passwordauthentication) ' | tr '\n' ' ')"
+  [ -n "$EFF_SSH" ] && echo "Effective sshd settings: $EFF_SSH"
+fi
 
 # 6) Rest of system setup
 
@@ -634,13 +703,22 @@ fi
 # FAIL2BAN
 if $ENABLE_F2B; then
   apt install -y fail2ban
+  F2B_BACKEND=""
+  if command -v journalctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    F2B_BACKEND="backend = systemd"
+  fi
   cat > /etc/fail2ban/jail.local <<EOF
 [sshd]
 enabled = true
 port = $SSH_PORT
+${F2B_BACKEND}
+maxretry = 5
+findtime = 10m
+bantime = 1h
+bantime.increment = true
 EOF
-  systemctl enable fail2ban
-  systemctl restart fail2ban
+  systemctl enable fail2ban || echo "Warning: could not enable fail2ban."
+  systemctl restart fail2ban || echo "Warning: could not restart fail2ban — check 'systemctl status fail2ban'."
 fi
 
 # AUTO UPDATES
@@ -708,8 +786,81 @@ if $ENABLE_CLEANUP; then
   echo "0 3 * * 0 root apt autoremove -y && apt autoclean -y" > /etc/cron.d/l8bin-cleanup
 fi
 
+# =============================
+# POST-SETUP VERIFICATION
+# =============================
+echo ""
+echo "=== Post-Setup Verification ==="
+
+echo ""
+echo "--- Users ---"
+VERIFY_USER_LIST=""
+if [ -n "$INVOKER" ]; then
+  VERIFY_USER_LIST="$INVOKER"
+fi
+if $CREATE_USER && [ -n "$USERNAME" ] && [ "$USERNAME" != "$INVOKER" ]; then
+  VERIFY_USER_LIST="${VERIFY_USER_LIST:+$VERIFY_USER_LIST }$USERNAME"
+fi
+if [ -n "$VERIFY_USER_LIST" ]; then
+  for u in $VERIFY_USER_LIST; do
+    id "$u" 2>/dev/null || echo "$u: not found"
+    if [ -f "/etc/sudoers.d/${u}" ]; then
+      echo "sudoers: /etc/sudoers.d/${u} ($(cat "/etc/sudoers.d/${u}" 2>/dev/null))"
+    fi
+  done
+else
+  id root 2>/dev/null || true
+fi
+
+echo ""
+echo "--- SSH Effective ---"
+echo "drop-in: ${SSH_DROPIN}"
+if command -v sshd >/dev/null 2>&1; then
+  sshd -T 2>/dev/null | grep -E '^(port|permitrootlogin|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|x11forwarding|allowagentforwarding|logingracetime|maxauthtries|kexalgorithms) ' || \
+    echo "Could not read effective sshd config."
+else
+  echo "sshd not found."
+fi
+
+if $ENABLE_UFW || command -v ufw >/dev/null 2>&1; then
+  echo ""
+  echo "--- Firewall (UFW) ---"
+  ufw status 2>/dev/null || echo "Could not read UFW status."
+fi
+
+if $ENABLE_F2B || command -v fail2ban-client >/dev/null 2>&1; then
+  echo ""
+  echo "--- Fail2Ban ---"
+  fail2ban-client status sshd 2>/dev/null || echo "fail2ban sshd jail not active."
+fi
+
+if $INSTALL_DOCKER || command -v docker >/dev/null 2>&1; then
+  echo ""
+  echo "--- Docker ---"
+  docker --version 2>/dev/null || echo "docker binary not found."
+  docker compose version 2>/dev/null || true
+  echo "Service: $(systemctl is-active docker 2>/dev/null || echo unknown)"
+fi
+
+if $ENABLE_AUTO_UPDATES; then
+  echo ""
+  echo "--- Upgrade Timers ---"
+  systemctl list-timers apt-daily.timer apt-daily-upgrade.timer --no-pager 2>/dev/null || \
+    echo "Could not list apt upgrade timers."
+fi
+
+if [ -f /etc/cron.d/l8bin-cleanup ]; then
+  echo ""
+  echo "--- Cleanup Cron ---"
+  cat /etc/cron.d/l8bin-cleanup
+fi
+
 echo ""
 echo "======================================"
-echo "   Setup Complete"
+echo "   [OK] L8BIN VPS Bootstrap Complete"
 echo "======================================"
+echo ""
+echo "Next steps: Deploy Docker apps using L8BIN"
+echo "Visit https://l8bin.com for more details, or run:"
+echo "  curl -fsSL https://l8b.in | sudo bash"
 echo ""
