@@ -17,8 +17,8 @@ use litebin_common::error::ApiError;
 
 pub use compose_view::*;
 pub use custom_routes::*;
-use response::to_project_response;
 pub use response::*;
+use response::{to_project_response, to_project_responses};
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct CreateProjectRequest {
@@ -172,11 +172,5 @@ pub async fn list_projects(State(state): State<AppState>) -> Result<Json<Vec<Pro
             .fetch_all(&state.db)
             .await?;
 
-    let mut responses = Vec::with_capacity(projects.len());
-    for project in &projects {
-        let response = to_project_response(project, &state).await;
-        responses.push(response);
-    }
-
-    Ok(Json(responses))
+    Ok(Json(to_project_responses(&projects, &state).await))
 }

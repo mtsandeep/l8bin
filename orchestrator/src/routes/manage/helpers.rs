@@ -83,9 +83,8 @@ pub fn ensure_project_dir_and_env(project_id: &str) {
 
 /// Whether a project has enough staged deployment data to start containers.
 pub fn project_is_staged(project: &crate::db::models::Project) -> bool {
-    let has_compose = std::path::PathBuf::from("projects").join(&project.id).join("compose.yaml").exists();
-    let has_image = project.image.as_ref().map(|img| !img.is_empty()).unwrap_or(false);
-    has_compose || has_image
+    let has_image = project.image.as_ref().is_some_and(|img| !img.is_empty());
+    has_image || std::path::PathBuf::from("projects").join(&project.id).join("compose.yaml").exists()
 }
 
 /// Raw local `.env` content; creates the placeholder if missing, empty on

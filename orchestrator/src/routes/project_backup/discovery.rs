@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -61,6 +61,22 @@ pub async fn list_backup_projects(
     let node_rows: Vec<(String, i64)> =
         sqlx::query_as("SELECT id, backup_capable FROM nodes").fetch_all(&state.db).await?;
     let capable: HashSet<String> = node_rows.into_iter().filter(|(_, ok)| *ok != 0).map(|(id, _)| id).collect();
+
+    // One bulk volumes query instead of one per project.
+    let mut volumes_by_project: HashMap<String, Vec<String>> = HashMap::new();
+    if !projects.is_empty() {
+        let ph = vec!["?"; projects.len()].join(",");
+        let mut q = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+            "SELECT project_id, volume_name FROM project_volumes WHERE project_id IN ({ph}) ORDER BY rowid"
+        )));
+        for project in &projects {
+            q = q.bind(&project.id);
+        }
+        for (project_id, volume_name) in q.fetch_all(&state.db).await? {
+            volumes_by_project.entry(project_id).or_default().push(volume_name);
+        }
+    }
+
     let mut out = Vec::with_capacity(projects.len());
     for project in projects {
         let node_id = project.node_id.clone().unwrap_or_else(|| "local".into());
@@ -71,11 +87,7 @@ pub async fn list_backup_projects(
         } else {
             "legacy"
         };
-        let volumes: Vec<String> =
-            sqlx::query_scalar("SELECT volume_name FROM project_volumes WHERE project_id = ? ORDER BY rowid")
-                .bind(&project.id)
-                .fetch_all(&state.db)
-                .await?;
+        let volumes = volumes_by_project.remove(&project.id).unwrap_or_default();
         out.push(BackupProject {
             id: project.id,
             name: project.name,
