@@ -49,10 +49,30 @@ pub struct ScanContainer {
     /// Container `Entrypoint` — carried into the reconstructed compose `entrypoint:`.
     #[serde(default)]
     pub entrypoint: Vec<String>,
+    /// Restart policy in compose form (`always`, `unless-stopped`,
+    /// `on-failure[:N]`); docker's default ("no") is omitted.
+    #[serde(default)]
+    pub restart: Option<String>,
+    /// `--network` mode; only `host` is meaningful downstream (other modes
+    /// recreate on the managed bridge). Docker's default ("bridge") is omitted.
+    #[serde(default)]
+    pub network_mode: Option<String>,
+    /// Container labels — carried into the reconstructed compose `labels:`
+    /// (reserved prefixes filtered at emission).
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
     /// Conditions that prevent adopting this container in place; importing it
     /// requires consent to stop + recreate it (sanitized). Empty = adoptable.
     #[serde(default)]
     pub recreate_reasons: Vec<String>,
+    /// `docker run` settings the import does not carry — short flag notes
+    /// ("--privileged", "--sysctls (2)"). They recreate with LiteBin defaults;
+    /// the import review lists them per service. Empty = the carry set
+    /// covers everything the container uses. Display-only data: the notes
+    /// apply to the reconstructed compose (single containers, or a compose
+    /// group whose file is unreachable), not to adopt-in-place.
+    #[serde(default)]
+    pub best_effort: Vec<String>,
 }
 
 /// A port binding on a scanned container.

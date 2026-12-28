@@ -102,11 +102,18 @@ pub async fn preview_import(
         })
         .unwrap_or_default();
 
+    // Analyze with the project type the import would create (mirrors import's
+    // derivation): a background project gets no ingress route and its
+    // host-network finding classifies as a capability requirement, not a
+    // blocking finding.
+    let is_background = !req.containers.iter().any(|c| !c.ports.is_empty())
+        || req.containers.iter().any(|c| c.network_mode.as_deref() == Some("host"));
+
     let (_compose, report) = compose_bollard::analyze_compose_yaml_for_workload_with_env(
         &yaml,
         req.public_service.as_deref(),
         Some(&req.project_id),
-        false,
+        is_background,
         &extra_env,
     )
     .map_err(|e| ApiError::bad_request(format!("compose compatibility error: {e}")))?;

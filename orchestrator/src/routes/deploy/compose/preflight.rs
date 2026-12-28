@@ -27,7 +27,7 @@ where
     Ok(target_node_id)
 }
 
-pub(super) async fn require_live_host_network_target(state: &AppState, target_node_id: &str) -> anyhow::Result<()> {
+pub(crate) async fn require_live_host_network_target(state: &AppState, target_node_id: &str) -> anyhow::Result<()> {
     if target_node_id == "local" {
         let host = state.docker.host_info().await.ok();
         return litebin_common::docker::require_host_network_eligible(

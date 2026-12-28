@@ -16,6 +16,7 @@ mod env_tests;
 mod export_duplicate_tests;
 mod health_tests;
 mod image_cleanup_tests;
+mod import_preview_tests;
 mod janitor_tests;
 mod layer_upload_tests;
 mod layers_tests;

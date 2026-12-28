@@ -306,6 +306,34 @@ pub(super) fn reconstruct_compose_yaml(
         yaml.push_str(&format!("  {name}:\n"));
         yaml.push_str(&format!("    image: {}\n", c.image));
 
+        // Host networking — the only `--network` mode the engine supports;
+        // other modes recreate on the managed bridge (not representable here).
+        let is_host = c.network_mode.as_deref() == Some("host");
+        if is_host {
+            yaml.push_str("    network_mode: host\n");
+        }
+
+        // A missing `restart:` silently becomes `restart: no` at recreate —
+        // carry the container's policy so `--restart` survives.
+        if let Some(restart) = &c.restart {
+            yaml.push_str(&format!("    restart: {}\n", quote_yaml(restart)));
+        }
+
+        // Labels, minus the reserved prefixes (the engine's own rule — a
+        // stray `litebin.*` from `docker run --label` must not steer deploy
+        // behavior). BTreeMap iteration is already sorted.
+        let labels: Vec<(&String, &String)> = c
+            .labels
+            .iter()
+            .filter(|(k, _)| !(k.starts_with("litebin.") || k.starts_with("com.docker.compose.")))
+            .collect();
+        if !labels.is_empty() {
+            yaml.push_str("    labels:\n");
+            for (k, v) in labels {
+                yaml.push_str(&format!("      {}: {}\n", quote_yaml(k), quote_yaml(v)));
+            }
+        }
+
         // The container's command must survive the reconstruction — without
         // it, a recreated/redeployed service falls back to the image default
         // (e.g. a bare `sh` that exits immediately).
@@ -333,8 +361,10 @@ pub(super) fn reconstruct_compose_yaml(
 
         // Ports (include all ports, not just externally published ones), with
         // the protocol — the scanner always fills it (default "tcp"), and a
-        // dropped `/udp` silently binds TCP on recreate.
-        if !c.ports.is_empty() {
+        // dropped `/udp` silently binds TCP on recreate. Skipped for host
+        // services: docker ignores `-p` under host networking and the create
+        // path rejects ports there.
+        if !is_host && !c.ports.is_empty() {
             yaml.push_str("    ports:\n");
             for p in &c.ports {
                 let proto = if p.protocol.is_empty() { String::new() } else { format!("/{}", p.protocol) };
@@ -411,7 +441,11 @@ mod tests {
                 "while true; do echo \"[$(date +%T)] containers: $(docker ps -q | wc -l)\"; sleep 10; done".into(),
             ],
             entrypoint: vec!["docker-entrypoint.sh".into()],
+            restart: None,
+            network_mode: None,
+            labels: std::collections::BTreeMap::new(),
             recreate_reasons: vec![],
+            best_effort: vec![],
         }
     }
 
@@ -469,6 +503,37 @@ mod tests {
         assert!(ports.contains(&"53:53/udp".to_string()), "ports: {ports:?}");
         assert!(ports.contains(&"8080:80/tcp".to_string()), "ports: {ports:?}");
         assert!(ports.contains(&"51820/udp".to_string()), "ports: {ports:?}");
+    }
+
+    /// `--restart`, `--network host`, and `--label` must survive the
+    /// reconstruction — each is silently lost otherwise, and the preview
+    /// analyzes this very file, so no finding would ever warn.
+    #[test]
+    fn reconstruct_carries_restart_host_network_and_labels() {
+        let mut c = watch_container();
+        c.cmd = vec![];
+        c.entrypoint = vec![];
+        c.restart = Some("always".into());
+        c.network_mode = Some("host".into());
+        c.ports = vec![litebin_common::scan::ScannedPort { internal: 80, external: None, protocol: "tcp".into() }];
+        c.labels = std::collections::BTreeMap::from([
+            ("foo".into(), "bar".into()),
+            // Reserved prefixes are filtered — they belong to the engine.
+            ("litebin.public".into(), "true".into()),
+            ("com.docker.compose.service".into(), "web".into()),
+        ]);
+
+        let yaml = reconstruct_compose_yaml(&[c], &Default::default());
+        let parsed = compose_bollard::ComposeParser::parse(&yaml).expect("reconstructed yaml parses");
+        let svc = parsed.services.get("docker-watch").expect("service present");
+        assert_eq!(svc.restart.as_deref(), Some("always"));
+        assert!(svc.uses_host_network(), "network_mode: host must survive");
+        let labels = svc.labels_map();
+        assert_eq!(labels.get("foo").map(String::as_str), Some("bar"));
+        assert!(!labels.contains_key("litebin.public"), "reserved prefixes filtered");
+        assert!(!labels.contains_key("com.docker.compose.service"), "reserved prefixes filtered");
+        // Host services must not carry ports — the create path rejects them.
+        assert!(svc.ports.is_none(), "ports must be omitted for host services");
     }
 
     /// The stored compose must reference the volume's real Docker name, or

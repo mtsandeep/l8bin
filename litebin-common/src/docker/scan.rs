@@ -1,11 +1,167 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use bollard::models::MountPointTypeEnum;
+use bollard::models::{ContainerInspectResponse, MountPointTypeEnum, RestartPolicyNameEnum};
 use bollard::query_parameters::{ListContainersOptions, RenameContainerOptions};
 
 use crate::types::COMPOSE_FILE_NAMES;
 
 use super::DockerManager;
+
+/// The container's restart policy in compose form — carried into the
+/// reconstructed compose so a recreate keeps it. Docker's default ("no") is
+/// omitted: the engine already forces `restart: no` when compose is silent.
+fn restart_policy_from_inspect(inspect: &ContainerInspectResponse) -> Option<String> {
+    let policy = inspect.host_config.as_ref()?.restart_policy.as_ref()?;
+    match policy.name.as_ref()? {
+        RestartPolicyNameEnum::ALWAYS => Some("always".to_string()),
+        RestartPolicyNameEnum::UNLESS_STOPPED => Some("unless-stopped".to_string()),
+        RestartPolicyNameEnum::ON_FAILURE => {
+            // An absent/zero count means unlimited retries — plain `on-failure`.
+            match policy.maximum_retry_count.unwrap_or(0) {
+                n if n > 0 => Some(format!("on-failure:{n}")),
+                _ => Some("on-failure".to_string()),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The container's `--network` mode. Only `host` matters downstream: other
+/// modes (custom networks, `container:…`) are not representable in the
+/// reconstruction — those containers recreate on the managed bridge.
+fn network_mode_from_inspect(inspect: &ContainerInspectResponse) -> Option<String> {
+    match inspect.host_config.as_ref()?.network_mode.as_deref()? {
+        "host" => Some("host".to_string()),
+        _ => None,
+    }
+}
+
+/// `docker run` settings the reconstructed compose does not carry — the
+/// import review lists them so the user knows they recreate with LiteBin's
+/// defaults. Deliberately excludes what LiteBin overrides for every service
+/// anyway (pids limit, log rotation, capability policy): the preview's
+/// project-level Overridden finding already declares those.
+fn uncaptured_settings_from_inspect(inspect: &ContainerInspectResponse) -> Vec<String> {
+    let mut notes = Vec::new();
+    let host = inspect.host_config.as_ref();
+    let config = inspect.config.as_ref();
+
+    if host.is_some_and(|h| h.privileged.unwrap_or(false)) {
+        notes.push("--privileged".to_string());
+    }
+    if let Some(list) = host.and_then(|h| h.cap_add.as_ref())
+        && !list.is_empty()
+    {
+        notes.push(format!("--cap-add ({})", list.len()));
+    }
+    if let Some(list) = host.and_then(|h| h.cap_drop.as_ref())
+        && !list.is_empty()
+    {
+        notes.push(format!("--cap-drop ({})", list.len()));
+    }
+    if let Some(map) = host.and_then(|h| h.sysctls.as_ref())
+        && !map.is_empty()
+    {
+        notes.push(format!("--sysctls ({})", map.len()));
+    }
+    if let Some(list) = host.and_then(|h| h.devices.as_ref())
+        && !list.is_empty()
+    {
+        notes.push(format!("--device ({})", list.len()));
+    }
+    if let Some(map) = host.and_then(|h| h.tmpfs.as_ref())
+        && !map.is_empty()
+    {
+        notes.push("--tmpfs".to_string());
+    }
+    let has_dns = host.is_some_and(|h| {
+        h.dns.as_ref().is_some_and(|d| !d.is_empty())
+            || h.dns_options.as_ref().is_some_and(|d| !d.is_empty())
+            || h.dns_search.as_ref().is_some_and(|d| !d.is_empty())
+    });
+    if has_dns {
+        notes.push("--dns".to_string());
+    }
+    if let Some(mode) = host.and_then(|h| h.pid_mode.as_deref())
+        && !mode.is_empty()
+    {
+        notes.push("--pid".to_string());
+    }
+    if let Some(mode) = host.and_then(|h| h.ipc_mode.as_deref())
+        && !mode.is_empty()
+    {
+        notes.push("--ipc".to_string());
+    }
+    if let Some(list) = host.and_then(|h| h.security_opt.as_ref())
+        && !list.is_empty()
+    {
+        notes.push(format!("--security-opt ({})", list.len()));
+    }
+    if let Some(list) = host.and_then(|h| h.ulimits.as_ref())
+        && !list.is_empty()
+    {
+        notes.push(format!("--ulimit ({})", list.len()));
+    }
+    if host.and_then(|h| h.shm_size).is_some() {
+        notes.push("--shm-size".to_string());
+    }
+    if host.is_some_and(|h| h.auto_remove.unwrap_or(false)) {
+        notes.push("--rm".to_string());
+    }
+    if let Some(list) = host.and_then(|h| h.group_add.as_ref())
+        && !list.is_empty()
+    {
+        notes.push("--group-add".to_string());
+    }
+    if let Some(list) = host.and_then(|h| h.extra_hosts.as_ref())
+        && !list.is_empty()
+    {
+        notes.push("--add-host".to_string());
+    }
+    if host.is_some_and(|h| h.readonly_rootfs.unwrap_or(false)) {
+        notes.push("--read-only".to_string());
+    }
+    if host.and_then(|h| h.memory).is_some() {
+        notes.push("--memory".to_string());
+    }
+    if host.and_then(|h| h.nano_cpus).is_some() {
+        notes.push("--cpus".to_string());
+    }
+    // Custom network modes (host is carried; bridge/default are no-ops).
+    match host.and_then(|h| h.network_mode.as_deref()) {
+        Some(mode) if !mode.is_empty() && !matches!(mode, "bridge" | "default" | "host") => {
+            notes.push(format!("--network {mode}"));
+        }
+        _ => {}
+    }
+
+    if let Some(user) = config.and_then(|c| c.user.as_deref())
+        && !user.is_empty()
+    {
+        notes.push(format!("--user {user}"));
+    }
+    if let Some(dir) = config.and_then(|c| c.working_dir.as_deref())
+        && !dir.is_empty()
+    {
+        notes.push("-w".to_string());
+    }
+    // A declared healthcheck (["NONE"] means the image's is disabled) is not
+    // carried into the stored compose.
+    if let Some(health) = config.and_then(|c| c.healthcheck.as_ref())
+        && health.test.as_ref().is_some_and(|t| t.first().is_none_or(|first| first != "NONE"))
+    {
+        notes.push("--healthcheck".to_string());
+    }
+    if let Some(signal) = config.and_then(|c| c.stop_signal.as_deref())
+        && !signal.is_empty()
+    {
+        notes.push("--stop-signal".to_string());
+    }
+    if config.and_then(|c| c.stop_timeout).is_some() {
+        notes.push("--stop-timeout".to_string());
+    }
+    notes
+}
 
 /// True when a container is managed by LiteBin (project workload, stack container,
 /// `l8b-*` helper/updater/probe/transfer container, or `litebin.sidecar`).
@@ -177,6 +333,10 @@ impl DockerManager {
                 Vec::new()
             };
 
+            // Labels are carried verbatim; the compose emission filters the
+            // reserved prefixes. `labels` stays borrowed below for group_meta.
+            let scan_labels: BTreeMap<String, String> = labels.clone().into_iter().collect();
+
             groups.entry(group_key.clone()).or_default().push(ScanContainer {
                 container_id: id.clone(),
                 original_name: raw_name,
@@ -189,7 +349,11 @@ impl DockerManager {
                 image_is_local,
                 cmd,
                 entrypoint,
+                restart: restart_policy_from_inspect(&inspect),
+                network_mode: network_mode_from_inspect(&inspect),
+                labels: scan_labels,
                 recreate_reasons,
+                best_effort: uncaptured_settings_from_inspect(&inspect),
             });
 
             // Track group metadata (only needs to be set once per group)
@@ -261,7 +425,109 @@ impl DockerManager {
 mod tests {
     use std::collections::HashMap;
 
-    use super::is_litebin_managed_container;
+    use super::{
+        is_litebin_managed_container, network_mode_from_inspect, restart_policy_from_inspect,
+        uncaptured_settings_from_inspect,
+    };
+
+    fn inspect_with(
+        restart_name: Option<&str>,
+        max_retries: Option<i64>,
+        network_mode: &str,
+    ) -> bollard::models::ContainerInspectResponse {
+        let restart = restart_name
+            .map(|n| serde_json::json!({"Name": n, "MaximumRetryCount": max_retries}))
+            .unwrap_or(serde_json::Value::Null);
+        let raw = serde_json::json!({"HostConfig": {"RestartPolicy": restart, "NetworkMode": network_mode}});
+        serde_json::from_value(raw).unwrap()
+    }
+
+    #[test]
+    fn restart_policy_maps_to_compose_form() {
+        use bollard::models::ContainerInspectResponse;
+
+        let inspect =
+            |name: Option<&str>, n: Option<i64>| -> ContainerInspectResponse { inspect_with(name, n, "bridge") };
+        assert_eq!(restart_policy_from_inspect(&inspect(Some("always"), None)).as_deref(), Some("always"));
+        assert_eq!(
+            restart_policy_from_inspect(&inspect(Some("unless-stopped"), None)).as_deref(),
+            Some("unless-stopped")
+        );
+        assert_eq!(restart_policy_from_inspect(&inspect(Some("on-failure"), Some(3))).as_deref(), Some("on-failure:3"));
+        // Absent/zero count = unlimited retries — plain `on-failure`.
+        assert_eq!(restart_policy_from_inspect(&inspect(Some("on-failure"), None)).as_deref(), Some("on-failure"));
+        assert_eq!(restart_policy_from_inspect(&inspect(Some("on-failure"), Some(0))).as_deref(), Some("on-failure"));
+        // Docker's default — the engine forces `no` when compose is silent.
+        assert_eq!(restart_policy_from_inspect(&inspect(Some("no"), None)), None);
+        // No HostConfig at all.
+        let bare: ContainerInspectResponse = serde_json::from_str("{}").unwrap();
+        assert_eq!(restart_policy_from_inspect(&bare), None);
+    }
+
+    #[test]
+    fn network_mode_captures_host_only() {
+        assert_eq!(network_mode_from_inspect(&inspect_with(None, None, "host")).as_deref(), Some("host"));
+        assert_eq!(network_mode_from_inspect(&inspect_with(None, None, "bridge")), None);
+        assert_eq!(network_mode_from_inspect(&inspect_with(None, None, "container:abc")), None);
+        let bare: bollard::models::ContainerInspectResponse = serde_json::from_str("{}").unwrap();
+        assert_eq!(network_mode_from_inspect(&bare), None);
+    }
+
+    #[test]
+    fn uncaptured_settings_list_what_the_reconstruction_drops() {
+        let raw = serde_json::json!({
+            "HostConfig": {
+                "Privileged": true,
+                "CapAdd": ["NET_ADMIN", "SYS_TIME"],
+                "Sysctls": {"net.core.somaxconn": "1024"},
+                "Devices": [{"PathOnHost": "/dev/tty", "PathInContainer": "/dev/tty", "CgroupPermissions": "rwm"}],
+                "NetworkMode": "mynet",
+                "AutoRemove": false
+            },
+            "Config": {
+                "User": "1000:1000",
+                "Healthcheck": {"Test": ["CMD-SHELL", "curl -f http://localhost/ || exit 1"]}
+            }
+        });
+        let inspect: bollard::models::ContainerInspectResponse = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            uncaptured_settings_from_inspect(&inspect),
+            vec![
+                "--privileged".to_string(),
+                "--cap-add (2)".to_string(),
+                "--sysctls (1)".to_string(),
+                "--device (1)".to_string(),
+                "--network mynet".to_string(),
+                "--user 1000:1000".to_string(),
+                "--healthcheck".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn uncaptured_settings_skip_defaults_and_overridden_policy() {
+        // Default bridge networking, no healthcheck, an image-disabled
+        // healthcheck ("NONE"), and an unset AutoRemove produce no notes —
+        // pids/log/capability policy is the preview's Overridden finding.
+        let raw = serde_json::json!({
+            "HostConfig": {"NetworkMode": "bridge"},
+            "Config": {"Healthcheck": {"Test": ["NONE"]}}
+        });
+        let inspect: bollard::models::ContainerInspectResponse = serde_json::from_value(raw).unwrap();
+        assert!(uncaptured_settings_from_inspect(&inspect).is_empty());
+
+        let bare: bollard::models::ContainerInspectResponse = serde_json::from_str("{}").unwrap();
+        assert!(uncaptured_settings_from_inspect(&bare).is_empty());
+    }
+
+    #[test]
+    fn uncaptured_settings_note_container_network_mode() {
+        let inspect = inspect_with(None, None, "container:abc");
+        assert_eq!(uncaptured_settings_from_inspect(&inspect), vec!["--network container:abc".to_string()]);
+        // host is carried — no note for it.
+        let host = inspect_with(None, None, "host");
+        assert!(uncaptured_settings_from_inspect(&host).is_empty());
+    }
 
     #[test]
     fn excludes_litebin_and_l8b_helpers_and_sidecar_labels() {

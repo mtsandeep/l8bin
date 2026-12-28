@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Import review shows what you're getting into** — a kept / best-effort / consent split: the scan lists per-container `docker run` settings LiteBin cannot carry (`--privileged`, `--sysctls`, `--user`, custom networks…), the confirm step shows them before import, and the docs promise only the verified carry set.
 - **Faster project lists** — `GET /projects` and `GET /project-backup/projects` load the per-project lookups in one batch of queries per request instead of per project.
 - **Cached `/system/stats`** — serves a stale-while-revalidate cache with 10-minute disk sampling; the dashboard polls it every 12 s.
 - **Single-container imports become Compose projects** — LiteBin imports containers as Compose projects only, so a standalone `docker run` container gets a reconstructed `compose.yaml` (image, command, entrypoint, runtime env, ports, volumes with `x-litebin.adopted-volumes`) and is stored — and shown in the review — as a Compose project; recreates/redeploys keep its command, env and volumes, and socket-mounting single containers are importable with recreate consent. Undo is unchanged.
@@ -44,6 +45,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Docker-run imports keep `--restart`, `--network host`, and `--label` values** — captured from docker inspect into the reconstructed compose; host-network groups import as background projects with the host-network capability required up front.
 - **Adopted volumes mount verbatim across recreates and redeploys** — the stored import compose now references each volume by its real Docker name (compose scopes spec sources: `pgdata` in the file is the volume `demo-multi_pgdata` on the node), and redeploys carry the `x-litebin.adopted-volumes` block forward from the previous stored compose, so imported volumes are never re-scoped to fresh empty `litebin_{project}_*` ones.
 - **Reconstructed import compose keeps the port protocol** — a `-p 53:53/udp` publish was stored as plain TCP and broke on the first recreate; the generated `ports:` now carry the protocol.
 - **A failed remote import is no longer unrecoverable** — a rollback that couldn't reach the node left the row stuck at `Importing`, which undo and start both refuse; it now transitions to `Degraded` (both guards accept it), with a startup migration healing rows already stuck.

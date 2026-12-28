@@ -28,6 +28,11 @@ export interface ScanContainer {
   image_is_local: boolean;
   /** Conditions that require stop + recreate (with consent) instead of live adoption. */
   recreate_reasons?: string[];
+  /** docker run settings the reconstruction does not carry — they recreate
+   * with LiteBin defaults (shown on the import review). Applies to
+   * reconstructed groups only (docker run containers, or a compose group
+   * whose file is unreachable). */
+  best_effort?: string[];
 }
 
 export interface ScanGroup {

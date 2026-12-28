@@ -20,7 +20,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   DeployType,
@@ -51,6 +51,25 @@ function recreateServicesOf(g: ScanGroup): { service: string; reasons: string[] 
 /** No container exposes a port → the backend imports the group as a background project. */
 function isBackgroundGroup(g: ScanGroup): boolean {
   return g.containers.every((c) => c.ports.length === 0);
+}
+
+/** The import stores a reconstructed compose (docker run container, or a
+ * compose group whose file is unreachable) — best-effort notes apply only
+ * there; file-backed compose groups keep their own compose.yaml as-is. */
+function isReconstructedGroup(g: ScanGroup): boolean {
+  return g.deploy_type === DeployType.Image || !g.compose_file_found;
+}
+
+/** Per-container docker run settings the reconstruction does not carry. */
+function bestEffortOf(g: ScanGroup): { service: string; notes: string[] }[] {
+  return g.containers
+    .filter((c) => (c.best_effort?.length ?? 0) > 0)
+    .map((c) => ({ service: c.service_name, notes: c.best_effort ?? [] }));
+}
+
+/** Preview cache key per group. */
+function previewKey(g: EditableGroup): string {
+  return `${g.nodeId}:${g.originalGroup.group_key}`;
 }
 
 interface EditableGroup {
@@ -126,6 +145,9 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
   );
   const [history, setHistory] = useState<ImportHistoryEntry[]>([]);
   const [previews, setPreviews] = useState<Record<string, ImportPreview | 'loading' | string>>({});
+  // Bumped on every rescan so a response from a previous scan can never
+  // repopulate a cleared preview (stale-write guard).
+  const previewGenRef = useRef(0);
   const [historyBusy, setHistoryBusy] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState('');
 
@@ -140,10 +162,9 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
   }, [loadHistory]);
 
   // Compatibility preview per group — what the first redeploy changes.
-  const previewKey = (g: EditableGroup) => `${g.nodeId}:${g.originalGroup.group_key}`;
-
   const fetchPreview = useCallback((g: EditableGroup) => {
     const key = previewKey(g);
+    const gen = previewGenRef.current;
     setPreviews((p) => ({ ...p, [key]: 'loading' }));
     previewImport({
       node_id: g.nodeId,
@@ -155,20 +176,22 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
       public_service: isBackgroundGroup(g.originalGroup) ? null : g.publicService || null,
       allow_recreate: g.recreateConsent,
     })
-      .then((preview) => setPreviews((p) => ({ ...p, [key]: preview })))
-      .catch((e: unknown) => setPreviews((p) => ({ ...p, [key]: e instanceof Error ? e.message : 'Preview failed' })));
+      .then((preview) => setPreviews((p) => (previewGenRef.current === gen ? { ...p, [key]: preview } : p)))
+      .catch((e: unknown) =>
+        setPreviews((p) =>
+          previewGenRef.current === gen ? { ...p, [key]: e instanceof Error ? e.message : 'Preview failed' } : p,
+        ),
+      );
   }, []);
 
   // Entering the review step previews every selected group once (idempotent —
   // existing entries stay until explicitly refreshed).
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (step !== 'review') return;
     for (const g of groups.filter((x) => x.selected)) {
       if (previews[previewKey(g)] === undefined) fetchPreview(g);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step]);
+  }, [step, groups, previews, fetchPreview]);
 
   // ── Step 1: Scan ───────────────────────────────────────────────────────────
   const runScan = useCallback(async () => {
@@ -231,7 +254,9 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
       }
 
       setGroups(built);
-      // Compat findings are per-scan — stale previews must not survive a rescan.
+      // Compat findings are per-scan — stale previews must not survive a
+      // rescan: bump the generation so in-flight responses are discarded.
+      previewGenRef.current += 1;
       setPreviews({});
       setStep(built.length > 0 ? 'select' : 'scan');
       if (built.length === 0)
@@ -616,13 +641,15 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                         <span className="text-slate-300">Compose projects only</span> — a{' '}
                         <code className="text-slate-300">docker run</code> container is converted into a proper{' '}
                         <code className="text-slate-300">compose.yaml</code> built from its existing flags (image,
-                        command, entrypoint, env, ports, volumes), and LiteBin manages it as Compose from then on
+                        command, entrypoint, env, ports, volumes, restart, host network, labels). Anything else it uses
+                        (--privileged, --sysctls, --user, custom networks…) recreates with LiteBin&apos;s defaults —
+                        listed per service below
                       </li>
                     )}
                   </ul>
                 </div>
                 <div>
-                  <p className="text-slate-300 font-medium mb-1">Stays the same</p>
+                  <p className="text-slate-300 font-medium mb-1">Kept exactly</p>
                   <ul className="space-y-1 text-slate-400">
                     <li>• Image, env vars inside the containers, volumes &amp; bind paths, host port bindings</li>
                     <li>• Other networks and Compose labels</li>
@@ -727,6 +754,23 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                                   )}
                                 </div>
                               )}
+                              {isReconstructedGroup(g.originalGroup) && bestEffortOf(g.originalGroup).length > 0 && (
+                                <div className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5">
+                                  <p className="text-xs font-medium text-amber-400 mb-1">
+                                    Best effort — recreates with LiteBin defaults
+                                  </p>
+                                  <ul className="space-y-0.5">
+                                    {bestEffortOf(g.originalGroup).map(({ service, notes }) => (
+                                      <li
+                                        key={service}
+                                        className="text-xs leading-relaxed pl-2 border-l border-amber-500/25 text-amber-300/90"
+                                      >
+                                        {service}: {notes.join(', ')}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
                             </div>
                             <button
                               type="button"
@@ -741,7 +785,10 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                               <AlertTriangle size={12} /> {g.projectIdError}
                             </div>
                           )}
-                          <ContainerTable containers={g.originalGroup.containers} />
+                          <ContainerTable
+                            containers={g.originalGroup.containers}
+                            bestEffort={isReconstructedGroup(g.originalGroup)}
+                          />
                           {(() => {
                             const preview = previews[previewKey(g)];
                             if (preview === undefined) return null;
@@ -815,7 +862,8 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                   <span className="block text-xs text-slate-500 mt-0.5">
                     An &quot;Undo import&quot; (rename back, drop the managed network and rows) stays available until
                     the first redeploy — from then on LiteBin policies (capabilities, networking, logging) apply;
-                    adopted volumes keep their original names and data
+                    adopted volumes keep their original names and data, and anything not listed as kept recreates with
+                    LiteBin&apos;s defaults
                   </span>
                 </span>
               </label>
@@ -988,7 +1036,7 @@ function TypeChip({ type }: { type: string }) {
   );
 }
 
-function ContainerTable({ containers }: { containers: ScanContainer[] }) {
+function ContainerTable({ containers, bestEffort = false }: { containers: ScanContainer[]; bestEffort?: boolean }) {
   return (
     <div className="border-t border-slate-700/40 px-4 py-2">
       <div className="grid grid-cols-[minmax(100px,0.15fr)_minmax(140px,1fr)_minmax(60px,0.1fr)_minmax(100px,0.2fr)_minmax(60px,0.1fr)] gap-2 px-2 pb-1.5 text-xs text-slate-600 font-medium uppercase tracking-wider">
@@ -1020,6 +1068,14 @@ function ContainerTable({ containers }: { containers: ScanContainer[] }) {
               {c.image_is_local && (
                 <span className="shrink-0 text-xs px-1 py-0.5 rounded bg-amber-400/10 text-amber-400 border border-amber-400/20 flex items-center gap-0.5">
                   <AlertTriangle size={8} /> local
+                </span>
+              )}
+              {bestEffort && (c.best_effort?.length ?? 0) > 0 && (
+                <span
+                  className="shrink-0 text-xs px-1 py-0.5 rounded bg-amber-400/10 text-amber-400 border border-amber-400/20"
+                  title={c.best_effort?.join(', ')}
+                >
+                  best effort
                 </span>
               )}
             </div>
@@ -1133,6 +1189,16 @@ function GroupCard({
                 .env
               </span>
             )}
+            {isReconstructedGroup(g) && bestEffortOf(g).length > 0 && (
+              <span
+                className="text-xs px-1.5 py-0.5 rounded bg-amber-400/10 text-amber-400 border border-amber-400/20"
+                title={`${bestEffortOf(g)
+                  .map(({ service, notes }) => `${service}: ${notes.join(', ')}`)
+                  .join('\n')}`}
+              >
+                best effort
+              </span>
+            )}
             {group.recreateServices.length > 0 && (
               <button
                 type="button"
@@ -1227,7 +1293,7 @@ function GroupCard({
           )}
 
           {/* Containers — collapsed by default */}
-          <ContainerTable containers={g.containers} />
+          <ContainerTable containers={g.containers} bestEffort={isReconstructedGroup(g)} />
         </>
       )}
     </div>

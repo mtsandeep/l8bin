@@ -1,7 +1,7 @@
 mod form;
 mod local;
 mod persist;
-mod preflight;
+pub(crate) mod preflight;
 mod remote;
 mod stage_path;
 mod validate;

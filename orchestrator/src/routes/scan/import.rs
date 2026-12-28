@@ -93,8 +93,11 @@ pub(super) async fn import_single_group(
     };
 
     // A group with no exposed ports has nothing to route to — import it as a
-    // background project (no subdomain, no auto-stop).
-    let is_background = !group.containers.iter().any(|c| !c.ports.is_empty());
+    // background project (no subdomain, no auto-stop). Host-network containers
+    // are always background: they listen directly on the host, and the compat
+    // layer requires host projects to be background.
+    let is_background = !group.containers.iter().any(|c| !c.ports.is_empty())
+        || group.containers.iter().any(|c| c.network_mode.as_deref() == Some("host"));
 
     // Determine primary image + port from the public service container
     let public_container = if is_background {
@@ -143,6 +146,21 @@ pub(super) async fn import_single_group(
     }
     // Compose-derived service columns — same as compose deploy persist.
     let compose_services = compose_bollard::ComposeParser::parse(&compose_yaml).map(|c| c.services).unwrap_or_default();
+
+    // A host-network service is refused at every recreate/start gate without
+    // the capability — reject the import up front, with the fix at hand, and
+    // preflight the node like a host-network deploy does.
+    if compose_services.values().any(|svc| svc.uses_host_network()) {
+        if !capabilities.contains(&litebin_common::capabilities::ProjectCapability::HostNetwork) {
+            return Err(
+                "this group's compose uses host networking — enable the Host networking capability on the review screen and import again"
+                    .to_string(),
+            );
+        }
+        crate::routes::deploy::compose::preflight::require_live_host_network_target(state, &group.node_id)
+            .await
+            .map_err(|e| format!("host networking unavailable on node '{}': {e}", group.node_id))?;
+    }
 
     // ── 2. Write DB rows ────────────────────────────────────────────────────
     let node_id_for_db = if group.node_id == "local" { None::<String> } else { Some(group.node_id.clone()) };
