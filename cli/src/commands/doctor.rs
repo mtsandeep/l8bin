@@ -102,12 +102,10 @@ pub(crate) async fn run(server_flag: Option<&str>, token_flag: Option<&str>, out
     let docker_ok =
         std::process::Command::new("docker").arg("version").arg("--format").arg("{{.Server.Version}}").output();
     match docker_ok {
-        Ok(o) if o.status.success() => checks.push(CheckResult {
-            name: "docker".into(),
-            ok: true,
-            detail: format!("docker {}", String::from_utf8_lossy(&o.stdout).trim()),
-            hint: None,
-        }),
+        Ok(o) if o.status.success() => {
+            let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            checks.push(evaluate_docker_version(&ver));
+        }
         _ => checks.push(CheckResult {
             name: "docker".into(),
             ok: false,
@@ -160,5 +158,64 @@ fn finish(checks: &[CheckResult], out: &Out) {
 
     if !all_ok {
         std::process::exit(1);
+    }
+}
+
+fn parse_major_minor(raw: &str) -> Option<(u64, u64)> {
+    let core = raw.trim().split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+fn evaluate_docker_version(ver: &str) -> CheckResult {
+    match parse_major_minor(ver) {
+        Some(v) if v < (20, 10) => CheckResult {
+            name: "docker".into(),
+            ok: false,
+            detail: format!("docker {ver} (too old; minimum 20.10 required)"),
+            hint: Some(
+                "upgrade Docker Engine (need API 1.41 / host-gateway): https://docs.docker.com/engine/install/".into(),
+            ),
+        },
+        Some(v) if v < (24, 0) => CheckResult {
+            name: "docker".into(),
+            ok: true,
+            detail: format!("docker {ver} (warning: recommended 24.0+)"),
+            hint: Some("older Docker engines are EOL and may hit BuildKit/OCI quirks — consider upgrading".into()),
+        },
+        _ => CheckResult { name: "docker".into(), ok: true, detail: format!("docker {ver}"), hint: None },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_version_thresholds() {
+        assert!(!evaluate_docker_version("20.9.5").ok);
+        assert!(!evaluate_docker_version("19.03.15").ok);
+
+        let warn = evaluate_docker_version("20.10.24");
+        assert!(warn.ok);
+        assert!(warn.hint.is_some());
+
+        let warn_23 = evaluate_docker_version("23.0.6");
+        assert!(warn_23.ok);
+        assert!(warn_23.hint.is_some());
+
+        let ok = evaluate_docker_version("24.0.0");
+        assert!(ok.ok);
+        assert!(ok.hint.is_none());
+
+        let ok_rc = evaluate_docker_version("27.1.0-rc.1");
+        assert!(ok_rc.ok);
+        assert!(ok_rc.hint.is_none());
+
+        let custom = evaluate_docker_version("dev-build");
+        assert!(custom.ok);
+        assert!(custom.hint.is_none());
     }
 }

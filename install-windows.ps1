@@ -486,6 +486,25 @@ function Update-HostsFile {
     }
 }
 
+$DockerMinVersion = [version]"20.10"
+$DockerRecommendedVersion = [version]"24.0"
+
+function Test-DockerVersion {
+    $raw = (docker version --format '{{.Server.Version}}' 2>$null)
+    if (-not $raw) { return }
+    $raw = ("$raw").Trim()
+    if ($raw -notmatch '^(\d+\.\d+(?:\.\d+)?)') { return }
+    $parsed = [version]$Matches[1]
+    if ($parsed -lt $DockerMinVersion) {
+        Write-Err "Docker Engine $raw is too old (minimum required: $DockerMinVersion; Engine API 1.41 / host-gateway).`nUpdate Docker Desktop: https://docs.docker.com/desktop/setup/install/windows-install/"
+        exit 1
+    }
+    if ($parsed -lt $DockerRecommendedVersion) {
+        Write-Warning "Docker Engine $raw is outdated (recommended: $DockerRecommendedVersion+). Older engines are EOL and may hit BuildKit/OCI quirks."
+        Write-Host "  Update Docker Desktop: https://docs.docker.com/desktop/setup/install/windows-install/" -ForegroundColor Yellow
+    }
+}
+
 # -- Master Install ----------------------------------------------------------
 function Install-Master {
     # -- Prerequisites ----------------------------------------------------------
@@ -501,6 +520,7 @@ function Install-Master {
         exit 1
     }
     Write-Info "Docker Compose available"
+    Test-DockerVersion
 
     # -- Install directory -------------------------------------------------------
     $TargetDir = if ($InstallDir) { $InstallDir } else { Join-Path $env:USERPROFILE "litebin" }

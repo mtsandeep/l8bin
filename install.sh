@@ -143,6 +143,9 @@ install_docker() {
   systemctl enable --now docker 2>/dev/null || true
 }
 
+DOCKER_MIN_VERSION="20.10"
+DOCKER_RECOMMENDED_VERSION="24.0"
+
 ensure_docker() {
   # Run-once: install flows redirect to update flows which re-invoke these.
   [ "${_L8B_DOCKER:-0}" = 1 ] && return 0
@@ -150,6 +153,7 @@ ensure_docker() {
     info "Docker found: $(docker --version)"
     _L8B_DOCKER=1
     ensure_docker_access
+    check_docker_version
     return
   fi
 
@@ -177,6 +181,7 @@ ensure_docker() {
         fi
       fi
       ensure_docker_access
+      check_docker_version
       return
     fi
   elif is_linux; then
@@ -232,6 +237,24 @@ ensure_docker_access() {
   echo "    sudo usermod -aG docker $(id -un)"
   echo "  Re-login (or: newgrp docker), then re-run."
   exit 1
+}
+
+# Warn on older (EOL) Docker Engine versions; fail below the hard API/feature floor.
+check_docker_version() {
+  local raw core
+  raw=$(docker version --format '{{.Server.Version}}' 2>/dev/null | tr -d '[:space:]' || true)
+  [ -n "$raw" ] || return 0
+  # Only compare standard numeric versions (skip custom/dev builds).
+  [[ "$raw" =~ ^[0-9]+\.[0-9]+ ]] || return 0
+  core="${raw%%-*}"
+  if [ "$(version_cmp "$core" "$DOCKER_MIN_VERSION")" = "2" ]; then
+    die "Docker Engine ${raw} is too old (minimum required: ${DOCKER_MIN_VERSION}; Engine API 1.41 / host-gateway).
+  Upgrade Docker: https://docs.docker.com/engine/install/"
+  fi
+  if [ "$(version_cmp "$core" "$DOCKER_RECOMMENDED_VERSION")" = "2" ]; then
+    warn "Docker Engine ${raw} is outdated (recommended: ${DOCKER_RECOMMENDED_VERSION}+). Older engines are EOL and may hit BuildKit/OCI quirks."
+    echo "  Upgrade Docker: https://docs.docker.com/engine/install/"
+  fi
 }
 
 # True when systemd already has our CPUWeight/MemoryLow properties on a unit.
