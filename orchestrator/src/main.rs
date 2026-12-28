@@ -87,6 +87,12 @@ pub struct AppState {
     pub stats_lock: Arc<tokio::sync::Mutex<()>>,
     /// Last computed stats response (served while fresh).
     pub stats_cache: Arc<std::sync::RwLock<Option<(std::time::Instant, routes::stats::BatchStatsResponse)>>>,
+    /// Coalesces concurrent /system/stats computations.
+    pub system_stats_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Last computed system stats response (served while fresh).
+    pub system_stats_cache: Arc<std::sync::RwLock<Option<(std::time::Instant, routes::health::SystemStatsResponse)>>>,
+    /// Stack container disk samples (container name -> (sampled_at, size_root_fs)).
+    pub system_disk_cache: Arc<DashMap<String, (std::time::Instant, u64)>>,
 }
 
 #[tokio::main]
@@ -422,6 +428,9 @@ async fn main() -> anyhow::Result<()> {
         split_dns_notify: Arc::new(tokio::sync::Notify::new()),
         stats_lock: Arc::new(tokio::sync::Mutex::new(())),
         stats_cache: Arc::new(std::sync::RwLock::new(None)),
+        system_stats_lock: Arc::new(tokio::sync::Mutex::new(())),
+        system_stats_cache: Arc::new(std::sync::RwLock::new(None)),
+        system_disk_cache: Arc::new(DashMap::new()),
     };
 
     backup::spawn_daily_snapshots(state.db.clone(), state.config.clone(), state.docker.clone());

@@ -26,6 +26,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Faster project lists** — `GET /projects` and `GET /project-backup/projects` load the per-project lookups in one batch of queries per request instead of per project.
+- **Cached `/system/stats`** — serves a stale-while-revalidate cache with 10-minute disk sampling; the dashboard polls it every 12 s.
 - **Single-container imports become Compose projects** — LiteBin imports containers as Compose projects only, so a standalone `docker run` container gets a reconstructed `compose.yaml` (image, command, entrypoint, runtime env, ports, volumes with `x-litebin.adopted-volumes`) and is stored — and shown in the review — as a Compose project; recreates/redeploys keep its command, env and volumes, and socket-mounting single containers are importable with recreate consent. Undo is unchanged.
 - **Scan reads configured ports, not just live ones** — stopped containers keep their `HostConfig.PortBindings`, so a stopped stack scans (and imports) as a web project; only stacks with no published ports at all become background projects.
 - **Unknown compose fields no longer block deploys** — unmapped fields (`pull_policy`, `secrets`, `extends`, …) report as `ignored` and deploy without them (docker-style); curated security/networking fields still block. Shown in the dashboard validate report and printed by the CLI.

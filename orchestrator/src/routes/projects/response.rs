@@ -202,7 +202,7 @@ impl ResponseContext {
         )));
         let mut vol_q = sqlx::query_as::<_, (String, String, Option<String>, String)>(sqlx::AssertSqlSafe(format!(
             "SELECT project_id, service_name, volume_name, container_path \
-                 FROM project_volumes WHERE project_id IN ({ph})"
+                 FROM project_volumes WHERE project_id IN ({ph}) ORDER BY container_path"
         )));
         for id in &ids {
             demo_q = demo_q.bind(*id);

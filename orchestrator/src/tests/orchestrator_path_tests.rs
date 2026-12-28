@@ -103,6 +103,9 @@ async fn live_orchestrator_state() -> anyhow::Result<AppState> {
         split_dns_notify: Arc::new(tokio::sync::Notify::new()),
         stats_lock: Arc::new(tokio::sync::Mutex::new(())),
         stats_cache: Arc::new(std::sync::RwLock::new(None)),
+        system_stats_lock: Arc::new(tokio::sync::Mutex::new(())),
+        system_stats_cache: Arc::new(std::sync::RwLock::new(None)),
+        system_disk_cache: Arc::new(DashMap::new()),
         usage_cache: Arc::new(DashMap::new()),
         upload_store: Arc::new(litebin_common::upload::UploadStore::new(
             std::env::temp_dir().join("l8b-test-upload-store"),
