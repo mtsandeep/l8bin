@@ -526,6 +526,23 @@ impl AgentClient {
         Self::decode(resp).await
     }
 
+    /// GET /containers/env?ids= — read containers' env for recreate-consent imports.
+    pub async fn containers_env(
+        &self,
+        ids: &[&str],
+    ) -> Result<litebin_common::agent_api::ContainerEnvResponse, AgentClientError> {
+        let joined = ids.join(",");
+        let resp = self
+            .client
+            .get(self.url(litebin_common::agent_api::CONTAINER_ENV_PATH))
+            .query(&[("ids", joined)])
+            .timeout(DEFAULT_AGENT_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::map_transport)?;
+        Self::decode(resp).await
+    }
+
     /// GET /internal/env?project_id= — read a project's runtime `.env` content.
     pub async fn get_env_file(
         &self,

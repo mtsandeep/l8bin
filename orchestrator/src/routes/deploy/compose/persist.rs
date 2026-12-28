@@ -331,6 +331,9 @@ pub(super) async fn persist_compose_deploy(
     {
         tracing::warn!(project_id = %project_id, error = %e, "compose deploy: failed to delete existing volumes");
     }
+    // Adopted volumes (x-litebin.adopted-volumes) record verbatim — they mount
+    // as-is at run time and project delete must never remove them.
+    let adopted_volumes = compose.adopted_volume_names();
     for svc_name in &v.start_order {
         let svc = &compose.services[svc_name];
         if let Some(ref vols) = svc.volumes {
@@ -339,7 +342,11 @@ pub(super) async fn persist_compose_deploy(
                 let parts: Vec<&str> = vol_str.splitn(3, ':').collect();
                 if parts.len() >= 2 {
                     let volume_name = if !parts[0].is_empty() {
-                        Some(litebin_common::types::scope_volume_source(parts[0], project_id))
+                        Some(if adopted_volumes.contains(parts[0]) {
+                            parts[0].to_string()
+                        } else {
+                            litebin_common::types::scope_volume_source(parts[0], project_id)
+                        })
                     } else {
                         None
                     };

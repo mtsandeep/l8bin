@@ -39,6 +39,7 @@ pub const CONTAINER_SCAN_PATH: &str = "/containers/scan";
 pub const CONTAINER_IMPORT_PATH: &str = "/containers/import";
 pub const CONTAINER_UNDO_IMPORT_PATH: &str = "/containers/undo-import";
 pub const CONTAINER_COMPOSE_FILE_PATH: &str = "/containers/compose-file";
+pub const CONTAINER_ENV_PATH: &str = "/containers/env";
 pub const IMAGES_LOAD_PATH: &str = "/images/load";
 pub const IMAGES_INSPECT_PATH: &str = "/images/inspect";
 pub const IMAGES_EXPORT_PATH: &str = "/images/export";
@@ -289,6 +290,9 @@ pub struct ContainerStatsResponse {
 pub struct ContainerImportSpec {
     pub container_id: String,
     pub new_name: String,
+    /// Compose service name (recreate-consent matching on the agent).
+    #[serde(default)]
+    pub service_name: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -296,6 +300,10 @@ pub struct ImportRequest {
     pub project_id: String,
     pub network_name: String,
     pub containers: Vec<ContainerImportSpec>,
+    /// Services to stop + remove instead of rename/connect (recreate-consent
+    /// imports); the orchestrator creates their sanitized replacements after.
+    #[serde(default)]
+    pub recreate: Vec<String>,
     pub compose_yaml: Option<String>,
     pub env_content: Option<String>,
 }
@@ -320,6 +328,13 @@ pub struct ComposeFileResponse {
     pub env_content: Option<String>,
 }
 
+/// Container env (`KEY=VALUE` pairs from docker inspect), fetched for
+/// recreate-consent imports so recreation keeps the service's runtime env.
+#[derive(Serialize, Deserialize)]
+pub struct ContainerEnvResponse {
+    pub envs: Vec<(String, Vec<String>)>,
+}
+
 // ── Undo import ───────────────────────────────────────────────────────────────
 
 #[derive(Serialize, Deserialize)]
@@ -338,6 +353,11 @@ pub struct UndoImportRequest {
     pub project_id: String,
     pub network_name: String,
     pub containers: Vec<ContainerUndoSpec>,
+    /// Managed-named containers to stop + remove instead of rename — the
+    /// sanitized replacements a failed import's recreate step created (plus
+    /// the docker-observe proxy sidecar). Empty for a regular undo.
+    #[serde(default)]
+    pub remove_names: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

@@ -1,4 +1,5 @@
 import { API_BASE, parseErrorMessage } from './client';
+import type { CompatibilityFinding } from './compose';
 import type { DeployType } from './types';
 
 // ── Scan & Import ─────────────────────────────────────────────────────────────
@@ -25,6 +26,8 @@ export interface ScanContainer {
   volumes: ScannedVolume[];
   suggested_public: boolean;
   image_is_local: boolean;
+  /** Conditions that require stop + recreate (with consent) instead of live adoption. */
+  recreate_reasons?: string[];
 }
 
 export interface ScanGroup {
@@ -67,12 +70,18 @@ export interface ImportGroupPayload {
   description?: string;
   /** Idle auto-stop for the imported project (default: true). */
   auto_stop?: boolean | null;
+  /** Consent to stop + recreate flagged services — the general gate for import changes that cannot be adopted in place (socket sanitization today; docker-run → Compose conversion and similar cases may take the same path). */
+  allow_recreate?: boolean | null;
+  /** Capability ids granted with the import ("raw-ports", "host-network"). */
+  capabilities?: string[];
 }
 
 export interface ImportedGroup {
   project_id: string;
   node_id: string;
   containers_imported: string[];
+  /** Services recreated (not adopted) — these groups are not undoable. */
+  recreated_services: string[];
   warnings: string[];
 }
 
@@ -117,6 +126,39 @@ export async function fetchImportHistory(): Promise<ImportHistoryEntry[]> {
   if (!res.ok) {
     const text = await res.text();
     throw new Error(parseErrorMessage(text, 'Failed to load import history'));
+  }
+  return res.json();
+}
+
+export interface ImportPreviewPayload {
+  node_id: string;
+  project_id: string;
+  deploy_type: DeployType;
+  compose_working_dir: string | null;
+  compose_file_found: boolean;
+  containers: ScanContainer[];
+  public_service: string | null;
+  /** Consent to stop + recreate flagged services — preview resolves the compose the same consented import would store (runtime env baked in). */
+  allow_recreate?: boolean | null;
+}
+
+export interface ImportPreview {
+  resolved_compose: string;
+  findings: CompatibilityFinding[];
+  required_capabilities: string[];
+  warnings: string[];
+}
+
+export async function previewImport(payload: ImportPreviewPayload): Promise<ImportPreview> {
+  const res = await fetch(`${API_BASE}/scan/preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(parseErrorMessage(text, 'Preview failed'));
   }
   return res.json();
 }

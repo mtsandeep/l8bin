@@ -6,6 +6,20 @@ use std::collections::HashMap;
 pub struct ComposeFile {
     #[serde(default)]
     pub services: HashMap<String, ComposeService>,
+    /// LiteBin import metadata (`x-litebin:` top-level key). Written by
+    /// scan/import when adopting existing containers.
+    #[serde(rename = "x-litebin", default)]
+    pub x_litebin: XLiteBin,
+}
+
+/// `x-litebin:` import metadata. `adopted-volumes` lists the original Docker
+/// volume names recorded at import — they are mounted verbatim (never scoped
+/// to `litebin_{project}_`) so the adopted data survives every recreate, and
+/// they are excluded from project-delete cleanup.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct XLiteBin {
+    #[serde(rename = "adopted-volumes", default)]
+    pub adopted_volumes: std::collections::HashSet<String>,
 }
 
 impl ComposeFile {
@@ -28,6 +42,12 @@ impl ComposeFile {
             }
         }
         names
+    }
+
+    /// Original Docker volume names adopted at import — mount verbatim,
+    /// never scope, never delete (see `XLiteBin`).
+    pub fn adopted_volume_names(&self) -> &std::collections::HashSet<String> {
+        &self.x_litebin.adopted_volumes
     }
 }
 
@@ -339,7 +359,10 @@ impl ComposeService {
                 .filter_map(|(k, v)| {
                     let key = k.as_str()?;
                     if v.is_null() {
-                        return None;
+                        // `KEY:` (null map value) inherits from the runtime
+                        // environment — emit a bare entry so compose_run's
+                        // bare-key fill applies.
+                        return Some(key.to_string());
                     }
                     let val = match v.as_str() {
                         Some(s) => s.to_string(),
@@ -570,6 +593,46 @@ fn parse_memory_size(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x_litebin_adopted_volumes_parse() {
+        let compose: ComposeFile = serde_yaml::from_str(
+            "services:
+  web:
+    image: nginx
+x-litebin:
+  adopted-volumes:
+    - myapp_pgdata
+    - myapp_redis
+",
+        )
+        .unwrap();
+        assert!(compose.adopted_volume_names().contains("myapp_pgdata"));
+        assert!(compose.adopted_volume_names().contains("myapp_redis"));
+        assert_eq!(compose.adopted_volume_names().len(), 2);
+
+        // Absent metadata → empty set (plain compose files unaffected).
+        let plain: ComposeFile = serde_yaml::from_str(
+            "services:
+  web:
+    image: nginx
+",
+        )
+        .unwrap();
+        assert!(plain.adopted_volume_names().is_empty());
+    }
+
+    #[test]
+    fn env_list_null_map_value_is_bare_inherit_entry() {
+        let svc: ComposeService =
+            serde_yaml::from_str("image: nginx\nenvironment:\n  A: b\n  INHERITED:\n  OTHER: null-literal").unwrap();
+        let env = svc.env_list();
+        assert!(env.contains(&"A=b".to_string()), "env: {env:?}");
+        // `INHERITED:` (null) → bare entry so compose_run fills it from the
+        // runtime env; the string "null-literal" stays a plain value.
+        assert!(env.contains(&"INHERITED".to_string()), "env: {env:?}");
+        assert!(env.contains(&"OTHER=null-literal".to_string()), "env: {env:?}");
+    }
 
     #[test]
     fn ports_long_syntax_with_published_and_protocol() {

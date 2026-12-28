@@ -20,6 +20,11 @@ pub struct ScanGroup {
     pub containers: Vec<ScanContainer>,
 }
 
+/// Reason shown when a container cannot be adopted in place and needs a
+/// restart + recreate at import (with the user's consent).
+pub const SOCKET_RECREATE_REASON: &str =
+    "mounts the Docker socket — recreated with LiteBin's read-only Docker proxy (grants docker-observe)";
+
 /// A single container within a `ScanGroup`.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ScanContainer {
@@ -38,6 +43,16 @@ pub struct ScanContainer {
     /// True if the image was built locally (no registry host, no namespace).
     /// Such projects can be imported but cannot be re-pulled by LiteBin on redeploy.
     pub image_is_local: bool,
+    /// Container `Cmd` — carried into the reconstructed compose `command:`.
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    /// Container `Entrypoint` — carried into the reconstructed compose `entrypoint:`.
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    /// Conditions that prevent adopting this container in place; importing it
+    /// requires consent to stop + recreate it (sanitized). Empty = adoptable.
+    #[serde(default)]
+    pub recreate_reasons: Vec<String>,
 }
 
 /// A port binding on a scanned container.
@@ -61,35 +76,12 @@ pub struct ScannedVolume {
     pub volume_type: String,
 }
 
-/// Returns true if an image name looks like a locally-built image
-/// (no registry host, no Docker Hub namespace, not a sha256 digest).
-/// Examples that return true:  "composehero-core-agent", "myapp"
-/// Examples that return false: "nginx", "nginx:latest", "ghcr.io/foo/bar", "sha256:abc"
-///
-/// Note: plain official images like "nginx" also have no slash but ARE pullable from Docker Hub.
-/// We use the presence of a registry label (`com.docker.compose.image` being absent but
-/// the container having a `build` compose label) as the primary signal, falling back to
-/// whether the image name matches the compose project-service naming pattern.
+/// True when an image is definitely not pullable from a registry. Only the
+/// `sha256:` digest case is definitive (locally built, unnamed); bare names
+/// (`myapp`, `nginx`) may be either, so they report false — the scan adds the
+/// compose build-label and `<project>-<service>` naming signals on top.
 pub fn is_local_image(image: &str) -> bool {
-    // sha256 digests: locally built but unnamed — definitely not pullable
-    if image.starts_with("sha256:") {
-        return true;
-    }
-    // Strip optional tag
-    let name_part = image.split(':').next().unwrap_or(image);
-    // If there's a slash, it has a namespace/registry → pullable
-    if name_part.contains('/') {
-        return false;
-    }
-    // If the first component contains a dot or a port-style colon, it's a registry host
-    // (already handled by slash check above for most cases, but belt-and-suspenders)
-    // Official single-word images (nginx, redis, postgres…) are pullable from Docker Hub.
-    // Locally-built images from docker-compose default to "<project>-<service>" pattern
-    // which always contains a hyphen and no dots. We can't be 100% certain without
-    // querying the Docker daemon, so we just flag the sha256 case definitively and
-    // leave everything else as non-local (safer default — user sees no false warnings
-    // for official images).
-    false
+    image.starts_with("sha256:")
 }
 
 /// The combined result from `GET /scan?node_id=all`.

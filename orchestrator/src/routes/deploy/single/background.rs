@@ -151,21 +151,20 @@ pub(super) async fn run_deploy_task(
     )
     .await?;
 
-    // Create project_services row for single-service deploy
-    sqlx::query(
-        "INSERT OR REPLACE INTO project_services (project_id, service_name, image, port, mapped_port, is_public, status, container_id, cmd, memory_limit_mb, cpu_limit)
-         VALUES (?, 'web', ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
+    // Record the running container on the service row (upsert — adoption
+    // markers on imported projects must survive redeploys).
+    crate::db::service_rows::record_single_service_running(
+        &state_clone.db,
+        &payload_clone.project_id,
+        &payload_clone.image,
+        payload_clone.port,
+        if is_background_clone { None } else { Some(mapped_port as i64) },
+        !is_background_clone,
+        &container_id,
+        project_clone.cmd.as_deref(),
+        project_clone.memory_limit_mb,
+        project_clone.cpu_limit,
     )
-    .bind(&payload_clone.project_id)
-    .bind(&payload_clone.image)
-    .bind(payload_clone.port)
-    .bind(if is_background_clone { None } else { Some(mapped_port as i64) })
-    .bind(!is_background_clone)
-    .bind(&container_id)
-    .bind(&project_clone.cmd)
-    .bind(project_clone.memory_limit_mb)
-    .bind(project_clone.cpu_limit)
-    .execute(&state_clone.db)
     .await?;
 
     // 6b. Readiness gate — fail the deploy when the port never answers (container stays up).

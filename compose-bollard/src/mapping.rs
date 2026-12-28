@@ -83,8 +83,11 @@ impl ComposeService {
             host_config.restart_policy = Some(policy);
         }
 
-        // Build env list: compose env first, then overrides (compose takes precedence on conflict)
-        let mut env = self.env_list();
+        // Build env list: compose env first, then overrides (compose takes precedence on conflict).
+        // Bare entries (`KEY` / `KEY:` null — inherit-from-runtime) are skipped:
+        // the create body needs KEY=VAL pairs; compose_run appends the resolved
+        // values (and drops unset ones) after this body.
+        let mut env = self.env_list().into_iter().filter(|e| e.contains('=')).collect::<Vec<_>>();
         // Add overrides that aren't already in the env list
         for (key, val) in &options.env_overrides {
             let has_key = env.iter().any(|e| e.split_once('=').map(|(k, _)| k == key.as_str()).unwrap_or(false));
@@ -143,16 +146,15 @@ pub(crate) fn parse_restart_policy(value: Option<&str>) -> Option<RestartPolicy>
         "unless-stopped" => {
             Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..Default::default() })
         }
-        policy if policy.starts_with("on-failure") => {
-            let retries = policy.strip_prefix("on-failure").and_then(|rest| rest.strip_prefix(':'));
-            match retries {
-                // Bare `on-failure` retries indefinitely, like Docker.
-                None => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), ..Default::default() }),
-                Some(n) => n.trim().parse::<i64>().ok().filter(|&n| n > 0).map(|n| RestartPolicy {
-                    name: Some(RestartPolicyNameEnum::ON_FAILURE),
-                    maximum_retry_count: Some(n),
-                }),
-            }
+        "on-failure" => Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), ..Default::default() }),
+        policy if policy.starts_with("on-failure:") => {
+            // `on-failure` may carry a numeric retry count (`on-failure:5`);
+            // anything else after the colon is rejected.
+            policy
+                .strip_prefix("on-failure:")
+                .and_then(|rest| rest.trim().parse::<i64>().ok())
+                .filter(|&n| n > 0)
+                .map(|n| RestartPolicy { name: Some(RestartPolicyNameEnum::ON_FAILURE), maximum_retry_count: Some(n) })
         }
         _ => None,
     }

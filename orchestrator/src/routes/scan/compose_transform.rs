@@ -4,7 +4,11 @@
 /// For services that have `build:` but no `image:`, we look up the container's
 /// current image (from Docker inspect) and inject it. The `build:` key is removed.
 /// Services that already have `image:` are left untouched.
-pub(super) fn resolve_compose_yaml(raw: String, containers: &[litebin_common::scan::ScanContainer]) -> String {
+pub(super) fn resolve_compose_yaml(
+    raw: String,
+    containers: &[litebin_common::scan::ScanContainer],
+    env_map: &std::collections::HashMap<String, Vec<String>>,
+) -> String {
     // Build lookup maps from scan data
     let image_map: std::collections::HashMap<&str, &str> =
         containers.iter().map(|c| (c.service_name.as_str(), c.image.as_str())).collect();
@@ -68,6 +72,14 @@ pub(super) fn resolve_compose_yaml(raw: String, containers: &[litebin_common::sc
                 image = image,
                 "resolve: replaced build: with image: from running container"
             );
+        }
+
+        // ── Merge captured runtime env ─────────────────────────────────────
+        // A flagged (recreated) service restarts from this file: env captured
+        // from the running container fills keys the compose doesn't declare —
+        // compose-declared keys win (docker precedence).
+        if let Some(env_pairs) = env_map.get(svc_name) {
+            merge_service_env(svc_map, env_pairs);
         }
 
         // ── Rewrite relative bind mounts → absolute paths ──────────────────
@@ -138,16 +150,137 @@ pub(super) fn resolve_compose_yaml(raw: String, containers: &[litebin_common::sc
         }
     }
 
+    record_adopted_volumes(&mut compose, containers);
+
     serde_yaml::to_string(&compose).unwrap_or(raw)
 }
 
-/// Reconstruct a minimal compose.yaml from container inspect data.
-/// Used as fallback when no compose.yaml is available.
-pub(super) fn reconstruct_compose_yaml(containers: &[litebin_common::scan::ScanContainer]) -> String {
+/// Original named Docker volumes used by the adopted containers, recorded as
+/// `x-litebin.adopted-volumes` so the run/persist paths mount them verbatim
+/// (never scoped to `litebin_{project}_`) and project delete keeps them —
+/// the data predates LiteBin and must survive recreates and removal.
+fn adopted_volume_names(containers: &[litebin_common::scan::ScanContainer]) -> Vec<String> {
+    let mut names: Vec<String> = containers
+        .iter()
+        .flat_map(|c| c.volumes.iter())
+        .filter(|v| v.volume_type == "volume")
+        .map(|v| v.source.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn record_adopted_volumes(compose: &mut serde_yaml::Value, containers: &[litebin_common::scan::ScanContainer]) {
+    let names = adopted_volume_names(containers);
+    if names.is_empty() {
+        return;
+    }
+    if let Some(root) = compose.as_mapping_mut() {
+        let list: Vec<serde_yaml::Value> = names.into_iter().map(serde_yaml::Value::String).collect();
+        let key = serde_yaml::Value::String("x-litebin".into());
+        // Merge into any existing x-litebin mapping instead of replacing it.
+        let mut meta = root.get(&key).and_then(|v| v.as_mapping().cloned()).unwrap_or_default();
+        meta.insert(serde_yaml::Value::String("adopted-volumes".into()), serde_yaml::Value::Sequence(list));
+        root.insert(key, serde_yaml::Value::Mapping(meta));
+    }
+}
+
+/// Merge `KEY=VALUE` pairs into a service's `environment:` (map or list
+/// form). Keys the compose already declares win — docker precedence; new keys
+/// are appended. `serde_yaml` quotes values on serialization as needed.
+fn merge_service_env(svc_map: &mut serde_yaml::Mapping, env_pairs: &[String]) {
+    let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    match svc_map.get(serde_yaml::Value::String("environment".into())) {
+        Some(serde_yaml::Value::Mapping(env)) => {
+            for key in env.keys() {
+                if let Some(k) = key.as_str() {
+                    declared.insert(k.to_string());
+                }
+            }
+        }
+        Some(serde_yaml::Value::Sequence(list)) => {
+            for entry in list {
+                if let Some(s) = entry.as_str()
+                    && let Some((k, _)) = s.split_once('=')
+                {
+                    declared.insert(k.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let fresh: Vec<(String, String)> = env_pairs
+        .iter()
+        .filter_map(|pair| pair.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .filter(|(k, _)| !declared.contains(k))
+        .collect();
+    if fresh.is_empty() {
+        return;
+    }
+
+    let env_value = svc_map
+        .entry(serde_yaml::Value::String("environment".into()))
+        .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    // Explicit null/scalar `environment:` declares nothing and cannot hold the
+    // merged keys — replace it with a mapping instead of dropping them.
+    if !env_value.is_mapping() && !env_value.is_sequence() {
+        *env_value = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+    if let Some(env) = env_value.as_mapping_mut() {
+        for (k, v) in fresh {
+            env.insert(serde_yaml::Value::String(k), serde_yaml::Value::String(v));
+        }
+    } else if let Some(list) = env_value.as_sequence_mut() {
+        // List-form environment: append the new keys as KEY=VALUE entries.
+        for (k, v) in fresh {
+            list.push(serde_yaml::Value::String(format!("{k}={v}")));
+        }
+    }
+}
+
+/// Reconstruct a compose.yaml from container inspect data — the stored compose
+/// for single-container (image-only) imports, and the fallback when a group's
+/// compose.yaml is unreachable.
+pub(super) fn reconstruct_compose_yaml(
+    containers: &[litebin_common::scan::ScanContainer],
+    env_map: &std::collections::HashMap<String, Vec<String>>,
+) -> String {
     let mut yaml = String::from("services:\n");
     for c in containers {
-        yaml.push_str(&format!("  {}:\n", c.service_name));
+        let name = if c.service_name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')) {
+            c.service_name.clone()
+        } else {
+            quote_yaml(&c.service_name)
+        };
+        yaml.push_str(&format!("  {name}:\n"));
         yaml.push_str(&format!("    image: {}\n", c.image));
+
+        // The container's command must survive the reconstruction — without
+        // it, a recreated/redeployed service falls back to the image default
+        // (e.g. a bare `sh` that exits immediately).
+        if !c.entrypoint.is_empty() {
+            let items: Vec<String> = c.entrypoint.iter().map(|s| quote_yaml(s)).collect();
+            yaml.push_str(&format!("    entrypoint: [{}]\n", items.join(", ")));
+        }
+        if !c.cmd.is_empty() {
+            let items: Vec<String> = c.cmd.iter().map(|s| quote_yaml(s)).collect();
+            yaml.push_str(&format!("    command: [{}]\n", items.join(", ")));
+        }
+
+        // Recreate-consent services: runtime env captured from the running
+        // container, so the recreated service keeps its configuration.
+        if let Some(env_pairs) = env_map.get(&c.service_name) {
+            let fresh: Vec<(&str, &str)> =
+                env_pairs.iter().filter_map(|p| p.split_once('=')).filter(|(k, _)| !k.is_empty()).collect();
+            if !fresh.is_empty() {
+                yaml.push_str("    environment:\n");
+                for (k, v) in fresh {
+                    yaml.push_str(&format!("      {}: {}\n", quote_yaml(k), quote_yaml(v)));
+                }
+            }
+        }
 
         // Ports (include all ports, not just externally published ones)
         if !c.ports.is_empty() {
@@ -176,5 +309,80 @@ pub(super) fn reconstruct_compose_yaml(containers: &[litebin_common::scan::ScanC
             }
         }
     }
+
+    // Same import metadata as the resolved path — adopted named volumes stay verbatim.
+    let names = adopted_volume_names(containers);
+    if !names.is_empty() {
+        yaml.push_str("x-litebin:\n  adopted-volumes:\n");
+        for name in names {
+            yaml.push_str(&format!("    - {}\n", name));
+        }
+    }
     yaml
+}
+
+/// Quote a scalar for hand-written YAML (env keys and values).
+fn quote_yaml(s: &str) -> String {
+    let escaped =
+        s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn watch_container() -> litebin_common::scan::ScanContainer {
+        litebin_common::scan::ScanContainer {
+            container_id: "cid".into(),
+            original_name: "demo-socket-docker-watch-1".into(),
+            service_name: "docker-watch".into(),
+            image: "docker:27-cli".into(),
+            state: "running".into(),
+            ports: vec![],
+            volumes: vec![],
+            suggested_public: false,
+            image_is_local: false,
+            cmd: vec![
+                "sh".into(),
+                "-c".into(),
+                "while true; do echo \"[$(date +%T)] containers: $(docker ps -q | wc -l)\"; sleep 10; done".into(),
+            ],
+            entrypoint: vec!["docker-entrypoint.sh".into()],
+            recreate_reasons: vec![],
+        }
+    }
+
+    /// The reconstructed compose must round-trip the container's command —
+    /// losing it makes a recreated service fall back to the image default
+    /// (a bare `sh` that exits immediately).
+    #[test]
+    fn reconstruct_carries_command_and_entrypoint() {
+        let yaml = reconstruct_compose_yaml(&[watch_container()], &Default::default());
+        let parsed = compose_bollard::ComposeParser::parse(&yaml).expect("reconstructed yaml parses");
+        let svc = parsed.services.get("docker-watch").expect("service present");
+        assert_eq!(
+            svc.cmd_list().expect("command survived"),
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "while true; do echo \"[$(date +%T)] containers: $(docker ps -q | wc -l)\"; sleep 10; done".to_string(),
+            ]
+        );
+        assert_eq!(svc.entrypoint_list().expect("entrypoint survived"), vec!["docker-entrypoint.sh".to_string()]);
+    }
+
+    #[test]
+    fn reconstruct_escapes_multiline_env_values() {
+        let mut c = watch_container();
+        c.cmd = vec![];
+        c.entrypoint = vec![];
+        let mut env_map = std::collections::HashMap::new();
+        env_map.insert("docker-watch".to_string(), vec!["CERT=line1\nline2".to_string()]);
+
+        let yaml = reconstruct_compose_yaml(&[c], &env_map);
+        let parsed = compose_bollard::ComposeParser::parse(&yaml).expect("multiline env parses");
+        let svc = parsed.services.get("docker-watch").expect("service present");
+        assert!(svc.env_list().iter().any(|e| e == "CERT=line1\nline2"), "env: {:?}", svc.env_list());
+    }
 }

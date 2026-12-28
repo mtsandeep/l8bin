@@ -21,12 +21,12 @@ Containers are grouped by their Compose project label (`com.docker.compose.proje
 
 1. **Safety guard** — any bind mount exposing the Docker socket rejects the whole group (redeploy it from a sanitized compose file instead).
 2. **Project rows** — a project (status `Importing` → derived once done) and one service row per container, recording the live container ids.
-3. **Compose resolution** (compose groups) — the original file is preferred, read from the host (over the agent for remote nodes); if it's gone, a minimal compose is reconstructed from Docker inspect (warning surfaced). Relative bind mounts (`./…`) are rewritten to absolute host paths and `build:` sections are replaced with the running image.
+3. **Compose resolution** (compose groups) — the original file is preferred, read from the host (over the agent for remote nodes); if it's gone, a minimal compose is reconstructed from Docker inspect (warning surfaced). Relative bind mounts (`./…`) are rewritten to absolute host paths and `build:` sections are replaced with the running image. **Single-container groups are always stored as a reconstructed Compose project**: the generated `compose.yaml` carries the container's image, command, entrypoint, env (from Docker inspect), ports and volumes, so a recreate keeps them and a future redeploy works as usual.
 4. **Docker work, in place** — each container is **renamed live** (`litebin-{id}` / `litebin-{id}.{service}`, zero downtime), the managed network `litebin-{id}` is created and attached (existing networks stay attached — nothing is disconnected), and the orchestrator/agent joins the network so it can proxy.
-5. **Files — copied, never moved** — LiteBin writes its own `projects/{id}/` with the resolved `compose.yaml` and, if one existed next to the original, its `.env` (a placeholder `.env` otherwise — container env vars are not extracted). The original compose directory is left untouched, and app data stays put: bind mounts keep pointing at their original absolute paths, volumes keep their names.
+5. **Files — copied, never moved** — LiteBin writes its own `projects/{id}/` with the resolved `compose.yaml` and, if one existed next to the original, its `.env` (a placeholder `.env` otherwise — compose-project env vars are not extracted; a single container's env is baked into its generated `compose.yaml`). The original compose directory is left untouched, and app data stays put: bind mounts keep pointing at their original absolute paths, volumes keep their names.
 6. **Routing** — the project gets its `{project_id}.{domain}` subdomain (or a custom domain set afterwards); host port bindings keep working as before.
 
-The review step in the dashboard lets you set the project id, name/description, which service is public, and allow raw host ports before importing.
+The review step in the dashboard lets you set the project id, name/description, which service is public, allow raw host ports or host networking (capabilities are granted server-side with the import), and sleep-when-idle before importing.
 
 ### What changes vs. what stays
 
@@ -35,7 +35,7 @@ The review step in the dashboard lets you set the project id, name/description, 
 | Changes | container names, an extra network attachment, LiteBin DB rows + routing + project dir |
 | Stays | image, env vars inside containers, original volumes (names and bind paths), other networks, Compose labels, host port bindings |
 
-Two consequences worth knowing: the old `docker compose` project can no longer manage the containers by name (they're renamed out of its convention), and container env vars are **not** extracted — only a `.env` file found next to the original compose travels over, so check env in the dashboard after importing.
+Two consequences worth knowing: the old `docker compose` project can no longer manage the containers by name (they're renamed out of its convention), and for compose groups container env vars are **not** extracted — only a `.env` file found next to the original compose travels over, so check env in the dashboard after importing. A single container has no compose file to copy, so LiteBin generates one: it is imported as a **Compose project** with its runtime env baked into the generated `compose.yaml` (undo works the same way, until the first redeploy).
 
 ## Rollback: undo an import
 
@@ -44,7 +44,27 @@ Imports are reversible because the import itself is additive: rename containers,
 - `POST /projects/{id}/undo-import` (admin scope). In the dashboard: the **Undo import** button on the import results step, and the undo icon on a project card while it is available.
 - Undo is offered only **before the first redeploy**: the rows record the adopted container id at import time, and a redeploy recreates containers (new ids) — at that point deleting the project is the only removal. A 409 explains this if it's attempted anyway.
 - Changes made in LiteBin after the import (edited compose/env, settings) are discarded with the rows; the containers keep running with their current runtime state under their original names.
-- **Hard failures during import roll back automatically**: if no container of a group could be adopted (agent unreachable, network creation failed, every rename failed), the partial state is undone and the group is reported as failed — no half-imported project is left behind. Partial success (some containers adopted, warnings for the rest) keeps the project and offers undo.
+- **Hard failures during import roll back automatically**: if no container of a group could be adopted (agent unreachable, network creation failed, every rename failed), the partial state is undone and the group is reported as failed — no half-imported project is left behind. One exception: if the rollback cannot reach the node, the partial project is deliberately left in place so its renamed containers stay managed — undo the import or delete the project once the node is back. Partial success (some containers adopted, warnings for the rest) keeps the project and offers undo.
+
+## Recreate consent (Docker socket mounts)
+
+Containers whose host mounts expose the Docker daemon socket cannot be adopted in place — a running container's bind mounts are immutable, and LiteBin refuses to manage raw socket access. Instead of blocking the whole group, the import screen marks these services **"requires restart & recreate"** with the reason on each item, and the group shows a **needs confirmation** chip. Checking the consent box ("Import all and recreate the marked services") makes the group importable in one shot:
+
+- Flagged services are stopped and their originals removed, then recreated from the stored compose with the socket bind stripped, `DOCKER_HOST` pointing at LiteBin's read-only proxy (the `docker-observe` capability is granted as part of the consent), and all LiteBin policies applied immediately.
+- Their runtime env (docker inspect) is captured before removal and baked into the stored compose — compose-declared keys win — so a `docker run -e` service keeps its configuration.
+- Everything else in the group is adopted live as usual.
+- **These groups cannot be undone** (the originals no longer exist) — delete is the exit. The import history shows them as such.
+
+The API keeps the safe default: socket groups are rejected unless the request passes `allow_recreate`. There is deliberately no per-service skip — a skipped service would be orphaned (unmanageable by its renamed-out compose project) and would silently lose connectivity to its siblings at their first redeploy.
+
+## The first redeploy
+
+Adopted containers keep running exactly as they were — LiteBin's create-time policies (capability allowlist, `no-new-privileges`, pids limit, log rotation, Caddy ingress instead of published ports) apply only to containers LiteBin *creates*. The **first redeploy/recreate** is therefore the transition point:
+
+- All policies take effect, and **undo ends** (the adopted containers no longer exist to rename back).
+- The import review's **"What changes on the first redeploy"** card (`POST /scan/preview`) shows the full compatibility findings beforehand — same report a compose deploy produces.
+- **Adopted volumes keep their original names and data**: the stored compose carries `x-litebin: { adopted-volumes: [...] }`, so named volumes mount verbatim across recreates instead of being re-scoped to empty `litebin_{project}_*` volumes.
+- Deleting an imported project removes only LiteBin-scoped volumes — adopted volumes (original names) and absolute binds are left in place, so `docker compose up` on the original directory reattaches them.
 
 ## Idle sleep after import
 
@@ -55,6 +75,7 @@ Imported projects follow the platform default: **auto-stop after 15 idle minutes
 - **Id collisions** are rejected up front (existing project, or duplicates within one batch).
 - **Docker-side failures never fail an import by themselves** — they surface as per-project warnings (e.g. one container that couldn't be renamed is skipped and stays foreign; it remains visible on the next scan). Only a total failure of a group's Docker work triggers the automatic rollback above.
 - Stopped containers import fine (nothing is restarted); they show their real state once the periodic Docker reconcile runs (local node).
+- **Locally-built images** (`build:` at scan time, or a local-only tag) import and keep running, but LiteBin cannot re-pull them — a redeploy relies on the image still existing on the node. The import result includes a warning for each such image.
 
 ## Import history
 
@@ -68,7 +89,7 @@ Every adoption is recorded (`import_history` table, one row per project id, surv
 
 ## Dashboard flow
 
-**Scan & Import** lives at `/manage/import`, reachable from the home page's empty state, the Nodes page header, and a per-node button that pre-filters the scan to that node. Four steps: scan → select groups (socket-exposing groups are blocked from selection) → review ids and options behind an explicit **"What this import will do"** panel and confirmation (renames, network attach, what stays, the idle-sleep default, and the per-project **Sleep when idle** toggle) → results with per-project warnings and an **Undo import** button. Groups whose compose file or `.env` was found on disk are marked, so you know whether the stored compose is the original or a reconstruction.
+**Scan & Import** lives at `/manage/import`, reachable from the home page's empty state, the Nodes page header, and a per-node button that pre-filters the scan to that node. Four steps: scan → select groups (socket-exposing groups need an explicit restart-and-recreate confirmation before they can be enabled) → review ids and options behind an explicit **"What this import will do"** panel and confirmation (renames, network attach, what stays, the idle-sleep default, and the per-project **Sleep when idle** toggle) → results with per-project warnings and an **Undo import** button. Groups whose compose file or `.env` was found on disk are marked, so you know whether the stored compose is the original or a reconstruction.
 
 ## API (admin scope)
 
@@ -80,12 +101,18 @@ POST /scan/import                     -- adopt groups; each echoes its scan entr
                                       --  containers[], deploy_type, compose_file_found,
                                       --  env_file_found, compose_working_dir?,
                                       --  public_service?, setup_routing, name?, description?,
-                                      --  auto_stop? (default true) }] }
+                                      --  auto_stop? (default true), allow_recreate? (default false),
+                                      --  capabilities?: ["raw-ports", "host-network"] }] }
 
 POST /projects/{id}/undo-import      -- rename containers back (never stopped),
                                       -- drop the managed network + project dir + rows
 
 GET  /scan/imports                    -- import history with undo availability
+
+POST /scan/preview                    -- resolve the compose an import would
+                                      -- store + compatibility findings (no
+                                      -- mutations; safe to call repeatedly)
+                                      -- accepts allow_recreate for env bake
 ```
 
 Related: [multi-server.md](multi-server.md) (agents carry scan/import for their node), [multi-service.md](multi-service.md) (the stored compose drives later deploys).

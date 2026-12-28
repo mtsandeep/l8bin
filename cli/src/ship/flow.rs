@@ -288,6 +288,7 @@ async fn resume_existing(client: &reqwest::Client, server: &str, project: &Proje
         project.node_id.as_deref(),
         node_name,
         None,
+        false,
         &mut timer,
     )
     .await?;
@@ -636,6 +637,7 @@ pub(super) async fn poll_deploy_status(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn await_runtime_config_and_start(
     client: &reqwest::Client,
     server: &str,
@@ -643,6 +645,7 @@ pub(super) async fn await_runtime_config_and_start(
     node_id: Option<&str>,
     node_name: Option<&str>,
     compose_override: Option<&[String]>,
+    env_files_synced: bool,
     timer: &mut ShipTimer,
 ) -> Result<bool> {
     // The checkpoint is configuration, not shipping.
@@ -655,8 +658,11 @@ pub(super) async fn await_runtime_config_and_start(
     );
 
     // Upload compose env_file references that can ship automatically; the rest
-    // must be placed on the node before containers start.
-    sync_compose_env_files(client, server, project_id, std::path::Path::new("."), compose_override).await;
+    // must be placed on the node before containers start. Skipped when the
+    // caller already synced (redeploy path syncs before submit).
+    if !env_files_synced {
+        sync_compose_env_files(client, server, project_id, std::path::Path::new("."), compose_override).await;
+    }
 
     // Best-effort: env already on the server (e.g. a resume) skips the setup choice.
     let mut has_env = print_server_env(client, server, project_id).await;
@@ -933,10 +939,16 @@ async fn sync_compose_env_files(
         if r.name == ".env" {
             continue;
         }
-        match std::fs::read(project_dir.join(&r.name)) {
-            Ok(content) if litebin_common::compose_env_file::is_flat_env_file_name(&r.name) => {
-                uploads.push((r.name, content));
+        // Validate the name before touching the filesystem — a `../../x` ref
+        // must not be read at all, not merely dropped after reading.
+        if !litebin_common::compose_env_file::is_flat_env_file_name(&r.name) {
+            if r.required {
+                pending.push(r.name);
             }
+            continue;
+        }
+        match std::fs::read(project_dir.join(&r.name)) {
+            Ok(content) => uploads.push((r.name, content)),
             // `required: false` files are silently skipped when missing —
             // docker compose ignores them too.
             _ if r.required => pending.push(r.name),

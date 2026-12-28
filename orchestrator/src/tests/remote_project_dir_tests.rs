@@ -15,7 +15,7 @@ use crate::AppState;
 use crate::copy_engine::{self, NodeRef};
 use crate::tests::helpers::{TEST_SETUP_CODE, build_router, build_test_state, test_config};
 
-const COMPOSE: &str = "services:\n  web:\n    image: nginx:1.27\n";
+const COMPOSE: &str = "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n";
 
 /// Every request the stand-in saw: `(method and target, body)`.
 type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
@@ -170,8 +170,8 @@ async fn insert_remote_compose_project(server: &TestServer, db: &SqlitePool, id:
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO project_services (project_id, service_name, image, status, is_oneshot) \
-         VALUES (?, 'web', 'nginx:1.27', 'stopped', 0)",
+        "INSERT INTO project_services (project_id, service_name, image, port, is_public, status, is_oneshot) \
+         VALUES (?, 'web', 'nginx:1.27', 80, 1, 'stopped', 0)",
     )
     .bind(id)
     .execute(db)

@@ -55,8 +55,10 @@ export interface Project {
   updated_at: number;
   public_stats: ServiceInfo | null;
   port_mismatch?: PortMismatch | null;
-  /** Adopted from existing containers via scan/import; undo-import available. */
+  /** True when this project was created by adopting existing containers (scan/import). */
   imported?: boolean;
+  /** Undo import is available: the services still run the exact containers that were adopted (no redeploy/restart/recreate since import). */
+  undoable?: boolean;
 }
 
 export interface ProjectStats {

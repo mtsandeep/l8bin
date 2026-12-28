@@ -69,6 +69,11 @@ impl DockerManager {
 
             let image = inspect.config.as_ref().and_then(|c| c.image.clone()).unwrap_or_default();
 
+            // Cmd/Entrypoint so a reconstructed compose (no compose file on
+            // disk reachable from here) can reproduce the container's command.
+            let cmd = inspect.config.as_ref().and_then(|c| c.cmd.clone()).unwrap_or_default();
+            let entrypoint = inspect.config.as_ref().and_then(|c| c.entrypoint.clone()).unwrap_or_default();
+
             let state_str = inspect
                 .state
                 .as_ref()
@@ -81,28 +86,47 @@ impl DockerManager {
 
             let group_key = compose_project.clone().unwrap_or_else(|| raw_name.clone());
 
-            // Build ports from network_settings
-            let ports: Vec<ScannedPort> = inspect
-                .network_settings
-                .as_ref()
-                .and_then(|ns| ns.ports.as_ref())
-                .map(|port_map| {
-                    let mut result = Vec::new();
-                    for (spec, bindings) in port_map {
-                        let parts: Vec<&str> = spec.splitn(2, '/').collect();
-                        let Ok(internal) = parts[0].parse::<u16>() else { continue };
-                        let protocol = parts.get(1).copied().unwrap_or("tcp").to_string();
-                        let external = bindings
-                            .as_ref()
-                            .and_then(|b| b.first())
-                            .and_then(|b| b.host_port.as_ref())
-                            .and_then(|p| p.parse::<u16>().ok());
-                        result.push(ScannedPort { internal, external, protocol });
+            // Build ports from live network settings, filled from the configured
+            // bindings — Docker drops network_settings.ports when a container is
+            // stopped, but host_config.port_bindings persists, and imports of
+            // stopped stacks must still see their published ports.
+            let mut port_map: HashMap<(u16, String), ScannedPort> = HashMap::new();
+            if let Some(ns_ports) = inspect.network_settings.as_ref().and_then(|ns| ns.ports.as_ref()) {
+                for (spec, bindings) in ns_ports {
+                    let parts: Vec<&str> = spec.splitn(2, '/').collect();
+                    let Ok(internal) = parts[0].parse::<u16>() else { continue };
+                    let protocol = parts.get(1).copied().unwrap_or("tcp").to_string();
+                    let external = bindings
+                        .as_ref()
+                        .and_then(|b| b.first())
+                        .and_then(|b| b.host_port.as_ref())
+                        .and_then(|p| p.parse::<u16>().ok());
+                    port_map.insert((internal, protocol.clone()), ScannedPort { internal, external, protocol });
+                }
+            }
+            if let Some(bindings) = inspect.host_config.as_ref().and_then(|hc| hc.port_bindings.as_ref()) {
+                for (spec, bound) in bindings {
+                    let parts: Vec<&str> = spec.splitn(2, '/').collect();
+                    let Ok(internal) = parts[0].parse::<u16>() else { continue };
+                    let protocol = parts.get(1).copied().unwrap_or("tcp").to_string();
+                    let key = (internal, protocol.clone());
+                    let external = bound
+                        .as_ref()
+                        .and_then(|b| b.first())
+                        .and_then(|b| b.host_port.as_ref())
+                        .and_then(|p| p.parse::<u16>().ok());
+                    match port_map.get_mut(&key) {
+                        // Live binding wins; only fill the gaps (stopped containers).
+                        Some(existing) if existing.external.is_none() => existing.external = external,
+                        Some(_) => {}
+                        None => {
+                            port_map.insert(key, ScannedPort { internal, external, protocol });
+                        }
                     }
-                    result.sort_by_key(|p| p.internal);
-                    result
-                })
-                .unwrap_or_default();
+                }
+            }
+            let mut ports: Vec<ScannedPort> = port_map.into_values().collect();
+            ports.sort_by_key(|p| p.internal);
 
             // Build volumes from mounts
             let volumes: Vec<ScannedVolume> = inspect
@@ -142,6 +166,17 @@ impl DockerManager {
             });
             let image_is_local = is_local_image(&image) || has_build_label || matches_build_pattern;
 
+            // Conditions that require stop + recreate (with consent) instead of
+            // live adoption. Today: a bind mount exposing the Docker socket.
+            let recreate_reasons = if volumes
+                .iter()
+                .any(|v| v.volume_type == "bind" && crate::docker::bind_source_exposes_docker_socket(&v.source))
+            {
+                vec![crate::scan::SOCKET_RECREATE_REASON.to_string()]
+            } else {
+                Vec::new()
+            };
+
             groups.entry(group_key.clone()).or_default().push(ScanContainer {
                 container_id: id.clone(),
                 original_name: raw_name,
@@ -152,6 +187,9 @@ impl DockerManager {
                 volumes,
                 suggested_public: has_external_port, // refined below
                 image_is_local,
+                cmd,
+                entrypoint,
+                recreate_reasons,
             });
 
             // Track group metadata (only needs to be set once per group)

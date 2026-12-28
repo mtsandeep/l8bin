@@ -74,7 +74,6 @@ impl ComposeRunPlan {
 
     /// Build a `ComposeRunPlan` from a pre-parsed `ComposeFile`.
     /// Use this when you've already parsed/validated the compose (e.g. deploy path).
-    ///
     /// `strict` (real container start) also enforces compose `env_file`:
     /// a missing required file fails the plan; lenient parses skip it.
     pub fn from_compose(
@@ -333,6 +332,10 @@ fn build_configs(
     // The compose file lives at projects/<id>/compose.yaml on this node.
     let env_file_base = crate::types::projects_dir().join(project_id);
 
+    // Volumes adopted at import (x-litebin.adopted-volumes) mount verbatim —
+    // never scoped — so the adopted data keeps being mounted across recreates.
+    let adopted_volumes = compose.adopted_volume_names().clone();
+
     let mut configs = Vec::new();
     for svc_name in service_order {
         let Some(svc) = compose.services.get(svc_name) else { continue };
@@ -358,9 +361,16 @@ fn build_configs(
 
         // Scope named volumes to the project (e.g. "pgdata" -> "myproject_pgdata").
         // Only prefix volumes whose source doesn't start with / or ./ (those are
-        // host bind mounts, not Docker named volumes).
-        let binds =
-            svc.volumes.as_ref().map(|vols| vols.iter().map(|v| scope_volume_name(v, project_id)).collect::<Vec<_>>());
+        // host bind mounts, not Docker named volumes); adopted volumes stay
+        // verbatim (see `adopted_volumes` above).
+        let binds = svc.volumes.as_ref().map(|vols| {
+            vols.iter()
+                .map(|v| match volume_spec_source(v) {
+                    Some(source) if adopted_volumes.contains(source) => v.clone(),
+                    _ => scope_volume_name(v, project_id),
+                })
+                .collect::<Vec<_>>()
+        });
 
         // env_file value-interpolation pool, compose-go order: runtime env >
         // compose `environment:` values, with env-file keys joining after both.
@@ -384,12 +394,10 @@ fn build_configs(
             strict,
         )
         .map_err(|e| anyhow::anyhow!("service '{svc_name}': {e}"))?;
-        // Env order = ascending priority. The container create merges these
-        // last-entry-wins on top of the compose environment in the bollard
-        // body, so re-appending `environment:` yields docker precedence:
-        // environment: > env_file > project runtime env. Bare `KEY` entries
-        // (list form / null map value) inherit from the runtime env per the
-        // spec's "resolve from the environment" — dropped when unset.
+        // Env order = ascending priority, appended after the compose
+        // environment in the create body — last-entry-wins yields docker
+        // precedence: environment: > env_file > runtime env. Bare `KEY`
+        // entries inherit from the runtime env; dropped when unset.
         let mut env = extra_env.to_vec();
         env.extend(env_file_env);
         for entry in svc.env_list() {
@@ -471,6 +479,14 @@ fn scope_volume_name(volume_spec: &str, project_id: &str) -> String {
     format!("{}:{}", crate::types::scope_volume_source(&source, project_id), rest)
 }
 
+/// The source side of a compose volume spec ("pgdata" out of
+/// "pgdata:/var/lib/postgresql/data"). Adopted volumes are always simple
+/// named Docker volumes — Windows-path and other bind specs simply never
+/// match the adopted set, so plain colon splitting is enough here.
+fn volume_spec_source(volume_spec: &str) -> Option<&str> {
+    volume_spec.split_once(':').map(|(src, _)| src)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +542,42 @@ services:
         assert!(generated.contains("server docker /var/run/docker.sock pool-max-conn 16"));
 
         let _ = std::fs::remove_dir_all(crate::types::projects_dir().join(project_id));
+    }
+
+    #[test]
+    fn adopted_volumes_mount_verbatim() {
+        let yaml = "services:
+  db:
+    image: postgres:16
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./data:/data
+x-litebin:
+  adopted-volumes:
+    - pgdata
+";
+        let plan = build_compose_run_plan(yaml, "proj", &[], None, false).unwrap();
+        let cfg = plan.configs.iter().find(|c| c.service_name == "db").unwrap();
+        let binds = cfg.binds.clone().unwrap();
+        // Adopted named volume: verbatim, not scoped to litebin_proj_pgdata.
+        assert!(binds.contains(&"pgdata:/var/lib/postgresql/data".to_string()), "binds: {binds:?}");
+        assert!(!binds.iter().any(|b| b.starts_with("litebin_proj_")), "binds: {binds:?}");
+        // Non-adopted relative bind still scopes under the project dir.
+        assert!(binds.contains(&"projects/proj/data:/data".to_string()), "binds: {binds:?}");
+    }
+
+    #[test]
+    fn scoped_volumes_without_metadata() {
+        let yaml = "services:
+  db:
+    image: postgres:16
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+";
+        let plan = build_compose_run_plan(yaml, "proj", &[], None, false).unwrap();
+        let cfg = plan.configs.iter().find(|c| c.service_name == "db").unwrap();
+        let binds = cfg.binds.clone().unwrap();
+        assert!(binds.contains(&"litebin_proj_pgdata:/var/lib/postgresql/data".to_string()), "binds: {binds:?}");
     }
 
     #[test]

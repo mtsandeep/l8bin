@@ -1,5 +1,6 @@
 mod compose_transform;
 mod import;
+mod preview;
 mod undo;
 
 use std::collections::HashMap;
@@ -19,9 +20,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AppState, auth::backend::PasswordBackend, nodes, routes::manage::get_node_from_db};
 use import::import_single_group;
+pub use preview::{PreviewRequest, PreviewResponse, preview_import};
 pub use undo::{UndoImportSummary, undo_import};
-// Re-exported for utoipa's `paths!` registration, which references the
-// `__path_*` struct generated next to the handler.
+// The `__path_*` re-exports are for utoipa's `paths!` registration, which
+// references the struct generated next to each handler.
+pub use preview::__path_preview_import;
 pub use undo::__path_undo_import;
 
 // ── Scan ──────────────────────────────────────────────────────────────────────
@@ -132,6 +135,13 @@ pub struct ImportGroupRequest {
     /// the platform default). Imported services often ran 24/7 under plain
     /// Compose, so the import review lets users opt out up front.
     pub auto_stop: Option<bool>,
+    /// Consent to stop + recreate the flagged services — the general gate for
+    /// import changes that cannot be adopted in place (today: Docker socket
+    /// mounts, sanitized via the read-only proxy; other cases, e.g. a
+    /// docker-run → Compose conversion, may take the same path).
+    pub allow_recreate: Option<bool>,
+    /// Capability ids to grant with the import (e.g. "raw-ports", "host-network").
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -143,7 +153,12 @@ pub struct ImportRequest {
 pub struct ImportedGroup {
     pub project_id: String,
     pub node_id: String,
+    /// All imported container ids: adopted in place plus the sanitized
+    /// replacements of consented recreate services.
     pub containers_imported: Vec<String>,
+    /// Services that were recreated (not adopted) — these groups are not
+    /// undoable.
+    pub recreated_services: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -183,6 +198,15 @@ pub async fn import_containers(
     for group in &req.groups {
         if !seen_ids.insert(group.project_id.clone()) {
             global_errors.push(format!("duplicate project_id '{}' in import request", group.project_id));
+        }
+        if !crate::validation::is_valid_project_id(&group.project_id) {
+            global_errors.push(format!(
+                "invalid project_id '{}': lowercase letters, digits and hyphens only (max 63 chars)",
+                group.project_id
+            ));
+        }
+        if let Err(e) = import::parse_capabilities(group.capabilities.as_deref()) {
+            global_errors.push(e);
         }
     }
     // If there were duplicates, return early — don't import any
@@ -248,16 +272,21 @@ pub async fn import_history(
     }
 
     // `undoable` recomputes the same condition the undo endpoint guards on:
-    // service rows still carry the adopted container as their live container.
-    /// (project_id, node_id, imported_at, undone_at, name, live, undoable)
+    // every service row still carries the adopted container as its live
+    // container, and no service was recreated at import.
+    // (project_id, node_id, imported_at, undone_at, name, live, undoable)
     type HistoryRow = (String, String, i64, Option<i64>, Option<String>, bool, bool);
     let rows: Vec<HistoryRow> = sqlx::query_as(
         "SELECT h.project_id, h.node_id, h.imported_at, h.undone_at, p.name, \
                 (p.id IS NOT NULL AND h.undone_at IS NULL) AS live, \
-                EXISTS(SELECT 1 FROM project_services s \
-                       WHERE s.project_id = h.project_id \
-                         AND s.imported_original_name IS NOT NULL \
-                         AND s.container_id = s.imported_container_id) AS undoable \
+                (EXISTS(SELECT 1 FROM project_services s WHERE s.project_id = h.project_id) \
+                 AND NOT EXISTS(SELECT 1 FROM project_services s \
+                        WHERE s.project_id = h.project_id \
+                          AND (s.imported_original_name IS NULL \
+                               OR s.imported_container_id IS NULL \
+                               OR s.container_id IS NULL OR s.container_id = '' \
+                               OR s.container_id != s.imported_container_id)) \
+                 AND h.recreated_services = 0) AS undoable \
          FROM import_history h LEFT JOIN projects p ON p.id = h.project_id \
          ORDER BY h.imported_at DESC LIMIT 200",
     )

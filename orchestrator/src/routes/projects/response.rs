@@ -42,9 +42,11 @@ pub struct ProjectResponse {
     /// True when demo mode is enabled on this project.
     pub demo_mode: bool,
     /// True when the project was created by adopting existing containers
-    /// (scan/import) and they have not been recreated since — an
-    /// "undo import" (rename back, drop managed network + rows) is available.
+    /// (scan/import) — the "imported" chip.
     pub imported: bool,
+    /// An "undo import" is available: adoption markers still match the live
+    /// containers and no service was recreated at import.
+    pub undoable: bool,
 }
 
 /// The port the proxy dials vs the ports the container declares.
@@ -140,14 +142,32 @@ pub(super) async fn to_project_response(project: &Project, state: &crate::AppSta
         .fetch_one(db)
         .await
         .unwrap_or(false);
-    let imported: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM project_services \
-         WHERE project_id = ? AND imported_original_name IS NOT NULL AND container_id = imported_container_id)",
+    // Provenance marker: adoption markers on the rows, or — for groups whose
+    // every service was recreated (their markers are NULL by design) — the
+    // import history, scoped to this row's lifetime (history outlives deleted
+    // projects, so a later project reusing the id must not inherit the chip).
+    // `undoable` mirrors the undo_import guard: every service adopted and
+    // still running the exact container it was imported as, nothing recreated.
+    // One round trip — this runs per project on list responses.
+    let (imported, undoable): (bool, bool) = sqlx::query_as(
+        "SELECT \
+           EXISTS(SELECT 1 FROM project_services ps \
+                  WHERE ps.project_id = ?1 AND ps.imported_original_name IS NOT NULL) \
+           OR EXISTS(SELECT 1 FROM import_history h \
+                     WHERE h.project_id = ?1 AND h.undone_at IS NULL AND h.imported_at >= ?2), \
+         EXISTS(SELECT 1 FROM project_services ps WHERE ps.project_id = ?1) \
+         AND NOT EXISTS(SELECT 1 FROM project_services ps \
+                WHERE ps.project_id = ?1 \
+                  AND (ps.imported_original_name IS NULL OR ps.imported_container_id IS NULL \
+                       OR ps.container_id IS NULL OR ps.container_id = '' \
+                       OR ps.container_id != ps.imported_container_id)) \
+         AND COALESCE((SELECT h2.recreated_services FROM import_history h2 WHERE h2.project_id = ?1), 0) = 0",
     )
     .bind(&project.id)
+    .bind(project.created_at)
     .fetch_one(db)
     .await
-    .unwrap_or(false);
+    .unwrap_or((false, false));
     let public_stats = if project.deploy_type == Some(DeployType::Compose) {
         // Multi-service: look up the public service from project_services
         let row: Option<PublicServiceRow> = sqlx::query_as(
@@ -248,5 +268,6 @@ pub(super) async fn to_project_response(project: &Project, state: &crate::AppSta
             .map(|entry| PortMismatch { routed_port: entry.0, container_ports: entry.1.clone() }),
         demo_mode,
         imported,
+        undoable,
     }
 }

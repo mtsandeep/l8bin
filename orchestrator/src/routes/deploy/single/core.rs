@@ -328,19 +328,17 @@ async fn stage_only_path(
 
     // Seed the service row so the staged project shows its service and the
     // first start can mark it running (mirrors compose staging).
-    if let Err(e) = sqlx::query(
-        "INSERT OR REPLACE INTO project_services (project_id, service_name, image, port, is_public, status, cmd, memory_limit_mb, cpu_limit)
-         VALUES (?, 'web', ?, ?, ?, ?, ?, ?, ?)",
+    if let Err(e) = crate::db::service_rows::seed_single_service_row(
+        &state.db,
+        &payload.project_id,
+        &payload.image,
+        payload.port,
+        !is_background,
+        ProjectStatus::Pending,
+        project.cmd.as_deref(),
+        project.memory_limit_mb,
+        project.cpu_limit,
     )
-    .bind(&payload.project_id)
-    .bind(&payload.image)
-    .bind(payload.port)
-    .bind(!is_background)
-    .bind(ProjectStatus::Pending)
-    .bind(&project.cmd)
-    .bind(project.memory_limit_mb)
-    .bind(project.cpu_limit)
-    .execute(&state.db)
     .await
     {
         tracing::warn!(project_id = %payload.project_id, error = %e, "deploy: failed to seed staged service row");

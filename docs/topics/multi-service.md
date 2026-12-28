@@ -42,7 +42,7 @@ Docker socket mounts are always stripped, even when declared read-only. Approved
 
 ### Compose field support
 
-Top-level keys recognized by LiteBin: `version`, `name`, `services`, `volumes`, `networks`, `configs`, `secrets`, `x-litebin`. Unknown top-level keys or unknown service fields fail validation (`unsupported`).
+Top-level keys recognized by LiteBin: `version`, `name`, `services`, `volumes`, `networks`, `configs`, `secrets`, `x-litebin` (import metadata — `adopted-volumes` mounts those volumes verbatim, never re-scoped or deleted). Unknown top-level keys or unknown service fields fail validation (`unsupported`).
 
 #### Supported service fields
 

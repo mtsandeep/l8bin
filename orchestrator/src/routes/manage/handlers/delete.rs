@@ -70,8 +70,15 @@ pub(crate) async fn cleanup_project_containers(
     Ok(())
 }
 
-/// Build a list of scoped volume names for a project (from DB for multi-service, from JSON for single-service).
+/// Build the list of volume names project deletion may remove. Only
+/// project-scoped volumes qualify (`litebin_{id}_*`, `projects/{id}/…`) —
+/// volumes adopted at import keep their original names and predate LiteBin,
+/// so deleting the project must leave them for `docker compose up` to
+/// reattach. Transfers use `volume_list` instead, which includes them.
 pub(crate) async fn build_volume_list(db: &sqlx::SqlitePool, project: &crate::db::models::Project) -> Vec<String> {
+    let is_scoped = |name: &str| {
+        name.starts_with(&format!("litebin_{}_", project.id)) || name.starts_with(&format!("projects/{}/", project.id))
+    };
     if uses_compose_lifecycle(project.deploy_type.as_ref()) {
         match sqlx::query_as::<_, (String,)>(
             "SELECT volume_name FROM project_volumes WHERE project_id = ? AND volume_name IS NOT NULL",
@@ -80,9 +87,9 @@ pub(crate) async fn build_volume_list(db: &sqlx::SqlitePool, project: &crate::db
         .fetch_all(db)
         .await
         {
-            Ok(rows) => rows.into_iter().map(|(name,)| name).collect(),
+            Ok(rows) => rows.into_iter().map(|(name,)| name).filter(|name| is_scoped(name)).collect(),
             Err(e) => {
-                tracing::warn!(project = %project.id, error = %e, "delete: failed to fetch project volumes");
+                tracing::warn!(project_id = %project.id, error = %e, "delete: failed to fetch project volumes");
                 Vec::new()
             }
         }

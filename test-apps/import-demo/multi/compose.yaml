@@ -1,0 +1,37 @@
+# demo-multi — a 3-service compose stack for testing LiteBin's scan & import.
+# Exercises: multi-service grouping, depends_on with service_healthy,
+# a named volume (pgdata — adopted-volumes must survive recreates),
+# a relative bind (./site — rewritten to absolute at import), healthchecks.
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "8102:80"
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+    depends_on:
+      api:
+        condition: service_started
+      db:
+        condition: service_healthy
+
+  api:
+    image: node:22-alpine
+    command: ["node", "-e", "require('http').createServer((q,s)=>s.end('demo-multi api ok')).listen(3000)"]
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: demo
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

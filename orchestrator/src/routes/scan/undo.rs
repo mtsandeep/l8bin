@@ -6,6 +6,8 @@ use axum_login::AuthSession;
 use litebin_common::types::project_network_name;
 use litebin_common::{agent_api::ContainerUndoSpec, error::ApiError};
 use serde::Serialize;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 use crate::{AppState, auth::backend::PasswordBackend, nodes, routes::manage::get_node_from_db};
 
@@ -49,6 +51,17 @@ pub async fn undo_import(
         return Err(ApiError::unauthorized("not authenticated"));
     }
 
+    // Same per-project lock as start/stop/recreate — a start creating
+    // containers while undo deletes the rows would orphan them. Non-blocking:
+    // a busy project answers 409 immediately.
+    let semaphore =
+        state.project_locks.entry(project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
+    let _permit = semaphore.try_acquire_owned().map_err(|_| {
+        ApiError::conflict(format!(
+            "project '{project_id}' has an operation in progress — wait for it to finish before undoing the import"
+        ))
+    })?;
+
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
@@ -59,7 +72,9 @@ pub async fn undo_import(
     use litebin_common::types::ProjectStatus;
     if matches!(
         project.status,
-        ProjectStatus::Deploying
+        ProjectStatus::Pending
+            | ProjectStatus::Starting
+            | ProjectStatus::Deploying
             | ProjectStatus::Migrating
             | ProjectStatus::Exporting
             | ProjectStatus::Stopping
@@ -69,6 +84,19 @@ pub async fn undo_import(
             "project '{}' is {} — wait for it to finish before undoing the import",
             project_id, project.status
         )));
+    }
+
+    // Recreated groups have no undo markers (their originals are gone) — read
+    // the history first so that 409 isn't shadowed by the 400 below.
+    let recreated: i64 = sqlx::query_scalar("SELECT recreated_services FROM import_history WHERE project_id = ?")
+        .bind(&project_id)
+        .fetch_optional(&state.db)
+        .await?
+        .unwrap_or(0);
+    if recreated > 0 {
+        return Err(ApiError::conflict(
+            "this import recreated services (their original containers no longer exist) — undo is unavailable; delete the project instead",
+        ));
     }
 
     // (service_name, container_id, imported_original_name, imported_container_id)
@@ -82,6 +110,19 @@ pub async fn undo_import(
     if rows.is_empty() {
         return Err(ApiError::bad_request(format!(
             "project '{}' was not created by a container import, or the import was already undone",
+            project_id
+        )));
+    }
+
+    // Every service row must be an adopted one: a row without markers was
+    // recreated or added later — undo would leave it behind.
+    let total_services: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_services WHERE project_id = ?")
+        .bind(&project_id)
+        .fetch_one(&state.db)
+        .await?;
+    if rows.len() as i64 != total_services {
+        return Err(ApiError::conflict(format!(
+            "some services in '{}' were not adopted by the import — undo is unavailable; delete the project instead",
             project_id
         )));
     }
@@ -108,16 +149,24 @@ pub async fn undo_import(
         })
         .collect();
 
-    let (renamed, warnings) = perform_import_undo(&state, &project_id, project.node_id.as_deref(), specs).await?;
+    let (renamed, warnings) =
+        perform_import_undo(&state, &project_id, project.node_id.as_deref(), specs, Vec::new()).await?;
 
-    // Rows go last — the FK cascade removes services, volumes, routes, and capabilities.
-    sqlx::query("DELETE FROM projects WHERE id = ?").bind(&project_id).execute(&state.db).await?;
-    // Keep the history entry (it has no FK) — mark it undone instead.
-    let _ = sqlx::query("UPDATE import_history SET undone_at = ? WHERE project_id = ? AND undone_at IS NULL")
+    // Rows go last — the FK cascade removes services, volumes, routes, and
+    // capabilities. One transaction with the history mark so neither lands alone.
+    let mut tx = state.db.begin().await.map_err(|e| ApiError::internal(format!("db begin: {e}")))?;
+    sqlx::query("DELETE FROM projects WHERE id = ?")
+        .bind(&project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal(format!("delete project rows: {e}")))?;
+    sqlx::query("UPDATE import_history SET undone_at = ? WHERE project_id = ? AND undone_at IS NULL")
         .bind(chrono::Utc::now().timestamp())
         .bind(&project_id)
-        .execute(&state.db)
-        .await;
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal(format!("mark import undone: {e}")))?;
+    tx.commit().await.map_err(|e| ApiError::internal(format!("db commit undo: {e}")))?;
     let _ = state.route_sync_tx.send(());
 
     tracing::info!(project_id = %project_id, renamed = renamed.len(), "import undone");
@@ -127,12 +176,15 @@ pub async fn undo_import(
 /// The Docker/filesystem side of an import undo: rename containers back (only
 /// those still carrying the managed name), drop the managed network, and
 /// remove the copied project directory. Shared by the undo endpoint and the
-/// import failure rollback. Never stops containers.
+/// import failure rollback (`remove_names` carries the sanitized replacements
+/// a failed recreate step created — stopped and removed, never renamed).
+/// Never stops adopted containers.
 pub(super) async fn perform_import_undo(
     state: &AppState,
     project_id: &str,
     node_id: Option<&str>,
     specs: Vec<ContainerUndoSpec>,
+    remove_names: Vec<String>,
 ) -> Result<(Vec<String>, Vec<String>), ApiError> {
     let network_name = project_network_name(project_id, None);
     let mut renamed = Vec::new();
@@ -150,10 +202,13 @@ pub(super) async fn perform_import_undo(
                 project_id: project_id.to_string(),
                 network_name,
                 containers: specs,
+                remove_names,
             })
             .await
             .map_err(|e| ApiError::bad_request(format!("agent undo-import failed: {e}")))?;
         (renamed, warnings) = (resp.renamed, resp.warnings);
+        // The master copy mirrors the agent-side project dir — drop it with them.
+        let _ = std::fs::remove_dir_all(litebin_common::types::projects_dir().join(project_id));
     } else {
         for spec in &specs {
             // Only rename back containers that still carry the managed name —
@@ -182,12 +237,38 @@ pub(super) async fn perform_import_undo(
                 None => warnings.push(format!("container {} no longer exists; nothing to rename", spec.container_id)),
             }
         }
+        // Failed-import rollback: the sanitized replacements the recreate step
+        // created are ours — stop and remove them (absent names are a no-op).
+        for name in &remove_names {
+            match state.docker.find_container_by_name(name).await {
+                Ok(Some(cid)) => {
+                    let _ = state.docker.stop_container(&cid).await;
+                    if let Err(e) = state.docker.remove_container(&cid).await {
+                        warnings.push(format!("remove replacement {name}: {e}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warnings.push(format!("lookup replacement {name}: {e}")),
+            }
+        }
+
+        // The docker-observe sidecar network exists only after a sanitized
+        // recreate (rollback path) — plain undos never created it.
+        if !remove_names.is_empty()
+            && let Err(e) = state
+                .docker
+                .remove_named_network(&litebin_common::types::docker_observe_network_name(project_id, None))
+                .await
+        {
+            warnings.push(format!("remove docker-observe network: {e}"));
+        }
+
         // Disconnects every remaining endpoint (incl. the orchestrator), then removes.
         if let Err(e) = state.docker.remove_named_network(&network_name).await {
             warnings.push(format!("remove network {network_name}: {e}"));
         }
         // Import only ever wrote copies here.
-        let project_dir = std::path::PathBuf::from("projects").join(project_id);
+        let project_dir = litebin_common::types::projects_dir().join(project_id);
         if project_dir.exists()
             && let Err(e) = std::fs::remove_dir_all(&project_dir)
         {

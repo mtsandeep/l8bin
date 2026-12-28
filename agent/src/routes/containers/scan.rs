@@ -1,6 +1,7 @@
 use axum::{Json, extract::State};
 use litebin_common::agent_api::{
-    ComposeFileResponse, ContainerImportResult, ImportRequest, ImportResponse, UndoImportRequest, UndoImportResponse,
+    ComposeFileResponse, ContainerEnvResponse, ContainerImportResult, ImportRequest, ImportResponse, UndoImportRequest,
+    UndoImportResponse,
 };
 use litebin_common::error::ApiError;
 use litebin_common::scan::ScanGroup;
@@ -31,6 +32,10 @@ pub async fn import_containers(
     let mut errors = Vec::new();
 
     for spec in &req.containers {
+        let recreate = req.recreate.iter().any(|svc| svc == &spec.service_name);
+        if recreate {
+            continue;
+        }
         let inspect = state
             .docker
             .inspect_container(&spec.container_id)
@@ -48,8 +53,30 @@ pub async fn import_containers(
         }
     }
 
+    // Stop + remove the services marked for recreation (the orchestrator
+    // creates their sanitized replacements right after). Everything else is
+    // adopted live below.
+    for svc in &req.recreate {
+        let Some(spec) = req.containers.iter().find(|c| &c.service_name == svc) else { continue };
+        if let Err(e) = state.docker.stop_container(&spec.container_id).await {
+            tracing::warn!(service = %svc, error = %e, "import: stop before recreate failed (remove may still succeed)");
+        }
+        if let Err(e) = state.docker.remove_container(&spec.container_id).await {
+            // A surviving original would run next to its sanitized
+            // replacement — abort before any rename happens.
+            return Err(ApiError::internal(format!(
+                "cannot remove '{svc}' ({}) before recreation: {e} — the original container must not outlive its replacement",
+                spec.container_id
+            )));
+        }
+        tracing::info!(service = %svc, container_id = %spec.container_id, "import: removed for sanitized recreation");
+    }
+
     // Rename each container (live — container keeps running)
     for spec in &req.containers {
+        if req.recreate.iter().any(|svc| svc == &spec.service_name) {
+            continue; // removed above; replaced by the orchestrator
+        }
         match state.docker.rename_container(&spec.container_id, &spec.new_name).await {
             Ok(()) => {
                 results.push(ContainerImportResult {
@@ -80,6 +107,9 @@ pub async fn import_containers(
 
     // Connect each container to the new litebin network
     for spec in &req.containers {
+        if req.recreate.iter().any(|svc| svc == &spec.service_name) {
+            continue;
+        }
         if let Err(e) = state.docker.connect_container_to_network(&spec.container_id, &req.network_name).await {
             tracing::warn!(error = %e, container = %spec.new_name, network = %req.network_name, "import: connect to network failed");
             errors.push(format!("connect {} to {}: {}", spec.new_name, req.network_name, e));
@@ -113,6 +143,8 @@ pub async fn import_containers(
                 tracing::info!(path = ?env_path, "import: wrote .env");
             }
         }
+        // Snapshot the written .env as applied — no pending env on a fresh import.
+        crate::routes::containers::write_env_snapshot(&req.project_id);
     }
 
     Ok(Json(ImportResponse { results, errors }))
@@ -164,6 +196,30 @@ pub async fn undo_import(
         }
     }
 
+    // Failed-import rollback: the sanitized replacements the recreate step
+    // created are ours — stop and remove them (absent names are a no-op).
+    for name in &req.remove_names {
+        match state.docker.find_container_by_name(name).await {
+            Ok(Some(cid)) => {
+                let _ = state.docker.stop_container(&cid).await;
+                if let Err(e) = state.docker.remove_container(&cid).await {
+                    warnings.push(format!("remove replacement {name}: {e}"));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warnings.push(format!("lookup replacement {name}: {e}")),
+        }
+    }
+
+    // The docker-observe sidecar network exists only after a sanitized
+    // recreate (rollback path) — plain undos never created it.
+    if !req.remove_names.is_empty() {
+        let _ = state
+            .docker
+            .remove_named_network(&litebin_common::types::docker_observe_network_name(&req.project_id, None))
+            .await;
+    }
+
     // Disconnects every remaining endpoint (incl. this agent), then removes.
     if let Err(e) = state.docker.remove_named_network(&req.network_name).await {
         warnings.push(format!("remove network {}: {}", req.network_name, e));
@@ -179,6 +235,34 @@ pub async fn undo_import(
     }
 
     Ok(Json(UndoImportResponse { renamed, warnings }))
+}
+
+/// GET /containers/env?ids=a,b,c
+/// Returns each container's env (`KEY=VALUE` from docker inspect). Used by the
+/// orchestrator to bake runtime env into recreated services and reconstructed
+/// single-container composes. Never exposed to the dashboard.
+pub async fn container_env(
+    State(state): State<AgentState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<ContainerEnvResponse>, ApiError> {
+    let Some(ids) = params.get("ids") else {
+        return Err(ApiError::bad_request("missing `ids` query param"));
+    };
+    let mut envs = Vec::new();
+    for id in ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match state.docker.inspect_container(id).await {
+            Ok(inspect) => {
+                let env = inspect.config.as_ref().and_then(|c| c.env.clone()).unwrap_or_default();
+                envs.push((id.to_string(), env));
+            }
+            // Best-effort: a container removed mid-import must not drop
+            // the env capture for every other service on the node.
+            Err(e) => {
+                tracing::warn!(container_id = %id, error = %e, "container_env: container gone, skipping")
+            }
+        }
+    }
+    Ok(Json(ContainerEnvResponse { envs }))
 }
 
 /// GET /containers/compose-file?dir=<path>

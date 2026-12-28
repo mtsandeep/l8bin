@@ -298,6 +298,18 @@ Containers are renamed back to their original names (they keep running), the man
                 {project.name || project.id}
               </h3>
               <StatusBadge status={stats?.status || project.status} />
+              {project.imported && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] text-sky-300 whitespace-nowrap"
+                  title={
+                    project.undoable
+                      ? 'Imported from existing Docker containers — undo available'
+                      : 'Imported from existing Docker containers'
+                  }
+                >
+                  imported
+                </span>
+              )}
               {project.port_mismatch && (
                 <span
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-[10px] text-amber-300 whitespace-nowrap"
@@ -837,7 +849,7 @@ Containers are renamed back to their original names (they keep running), the man
             </span>
           )}
 
-          {project.imported && (
+          {project.undoable && (
             <button
               type="button"
               onClick={handleUndoImport}

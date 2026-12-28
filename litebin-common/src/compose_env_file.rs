@@ -1,21 +1,12 @@
 //! Node-side loading of compose `env_file:` references.
 //!
-//! Compose-declared env files live beside `compose.yaml` under `projects/<id>/`.
-//! Every path is confined to that project directory — `..` escapes and paths
-//! resolving outside it are rejected, so a compose file can never make LiteBin
-//! read arbitrary node files.
-//!
-//! Files are parsed per the Compose spec's env-file format (comments, blank
-//! lines, quoting, inline comments, escapes, yaml-style `KEY: value`, bare
-//! `VAR` inheritance). Values are interpolated with compose-bollard's `${VAR}`
-//! rules against a layered pool — project runtime env > compose `environment:`
-//! values > keys from earlier env files — mirroring compose-go's resolver, with
-//! the node system env as outermost fallback. Single-quoted values stay
-//! literal, and `format: raw` files pass values as-is (quotes and `$` kept).
-//!
-//! dotenvy is deliberately NOT used here: it silently performs its own
-//! `${VAR}` substitution (resolving against earlier keys in the file, unknown
-//! vars → empty), which would fight the interpolation below.
+//! Paths are confined to `projects/<id>/` (lexical + symlink check) so a
+//! compose file can never make LiteBin read arbitrary node files. Values get
+//! compose-go-style `${VAR}` interpolation — runtime env > `environment:` >
+//! earlier env files, node env as outermost fallback; single-quoted values
+//! stay literal and `format: raw` passes values verbatim. dotenvy is not
+//! used: it silently does its own `${VAR}` substitution, which would fight
+//! this interpolation.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -59,16 +50,10 @@ pub fn is_flat_env_file_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Load one service's `env_file` entries into ordered `KEY=VALUE` strings.
-///
-/// Files are processed in declaration order; for duplicate keys the last file
-/// wins (first-seen key order is kept). A missing file errors when `required`
-/// and `strict` are both set (real container start) and is silently skipped
-/// otherwise (validation, preflight, `required: false`).
-///
-/// `interp_env` is the external `${VAR}` lookup pool (per service: project
-/// runtime env over compose `environment:` values); keys from the env files
-/// join it as they are parsed, after the external layer — compose-go's order.
+/// Load one service's `env_file` entries into ordered `KEY=VALUE` strings,
+/// last file wins per key. A missing file errors when `required && strict`
+/// (real container start) and is skipped otherwise. `interp_env` is the
+/// external `${VAR}` pool; env-file keys join after it (compose-go order).
 pub fn resolve_service_env_files(
     base: &Path,
     specs: &[EnvFileSpec],
@@ -145,12 +130,10 @@ pub fn resolve_service_env_files(
     Ok(order.into_iter().map(|key| format!("{}={}", key, values[&key])).collect())
 }
 
-/// Parse one env file into ordered (key, value) pairs.
-///
-/// Unquoted and double-quoted values are `${VAR}`-interpolated against the
-/// threaded `pool`; single-quoted values stay literal; bare `VAR` lines inherit
-/// from the external environment and are skipped when unset. `format_raw`
-/// passes values as-is (quotes and `$` kept), like `docker run --env-file`.
+/// Parse one env file into ordered (key, value) pairs. Unquoted and
+/// double-quoted values are `${VAR}`-interpolated against `pool`; single
+/// quotes stay literal; bare `VAR` inherits the external env (skipped when
+/// unset); `raw` passes values verbatim (`docker run --env-file`).
 fn load_env_file(
     path: &Path,
     format_raw: bool,
@@ -254,10 +237,9 @@ fn parse_env_file_content(content: &str, raw: bool) -> Vec<(String, EnvValue)> {
     pairs
 }
 
-/// Scan a quoted value starting at `rest` (content after the opening quote on
-/// the first line). If the closing quote is not on that line, continuation
-/// lines are consumed (`*i` advances) until it closes or the file ends —
-/// multi-line quoted values (PEM blocks, JSON) parse like in compose-go.
+/// Scan a quoted value; continuation lines are consumed until the quote closes
+/// or input ends — multi-line quoted values (PEM blocks, JSON) parse like
+/// compose-go.
 fn quoted_across_lines(lines: &[&str], i: &mut usize, rest: &str, quote: char, process_escapes: bool) -> String {
     let mut source = rest.to_string();
     loop {
@@ -271,10 +253,9 @@ fn quoted_across_lines(lines: &[&str], i: &mut usize, rest: &str, quote: char, p
     }
 }
 
-/// Consume a quoted value up to the closing quote. Returns whether the closing
-/// quote was found (unterminated values run to end of input). Double-quoted
-/// (`process_escapes`) supports `\n`, `\r`, `\t`, `\\`, `\"`; single-quoted
-/// only escapes `\'`. Newlines from continuation lines stay in the value.
+/// Consume a quoted value up to the closing quote (unterminated values run to
+/// end of input). Double-quoted (`process_escapes`) supports `\n`, `\r`,
+/// `\t`, `\\`, `\"`; single-quoted only `\'`.
 fn parse_quoted(rest: &str, quote: char, process_escapes: bool) -> (String, bool) {
     let mut out = String::new();
     let mut chars = rest.chars();

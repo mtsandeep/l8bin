@@ -1,0 +1,13 @@
+# demo-socket — a service that mounts the Docker daemon socket.
+# Exercises the RECREATE-CONSENT path: the group shows "needs confirmation",
+# and importing with consent stops + recreates this service sanitized
+# (socket stripped, DOCKER_HOST -> litebin read-only proxy, docker-observe granted).
+#
+# After import + recreate, `docker ps` still works (read-only endpoint via the
+# proxy) but anything mutating fails — check with: docker logs demo-socket-docker-watch-1
+services:
+  docker-watch:
+    image: docker:27-cli
+    command: ["sh", "-c", "while true; do echo \"[$(date +%T)] containers: $(docker ps -q | wc -l)\"; sleep 10; done"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

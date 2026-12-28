@@ -30,8 +30,17 @@ export default function DeleteConfirmModal({
     if (path.includes('/docker.sock')) return false;
     return v.volume_name?.startsWith('/') || !v.volume_name;
   });
+  // Adopted at import — original names, kept so `docker compose up` reattaches them.
+  const adoptedVolumes = volumes.filter(
+    (v) =>
+      v.volume_name &&
+      !v.volume_name.startsWith('litebin_') &&
+      !v.volume_name.startsWith('projects/') &&
+      !v.volume_name.startsWith('/'),
+  );
 
-  const hasAnyVolumes = namedVolumes.length > 0 || relativeBinds.length > 0 || absoluteBinds.length > 0;
+  const hasAnyVolumes =
+    namedVolumes.length > 0 || relativeBinds.length > 0 || absoluteBinds.length > 0 || adoptedVolumes.length > 0;
 
   return (
     <div className={MODAL_OVERLAY}>
@@ -95,6 +104,22 @@ export default function DeleteConfirmModal({
                       <span className="font-mono">
                         {absoluteBinds.map((v) => v.volume_name || v.container_path).join(', ')}
                       </span>
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {adoptedVolumes.length > 0 && (
+                <div className="flex items-start gap-2 bg-slate-900/60 border border-emerald-500/20 rounded-md px-3 py-2">
+                  <HardDrive size={12} className="text-emerald-400 mt-0.5 shrink-0" />
+                  <div>
+                    <p className="text-[11px] text-slate-300">Adopted volumes — kept</p>
+                    <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                      {adoptedVolumes.map((v) => v.volume_name).join(', ')}
+                    </p>
+                    <p className="text-[10px] text-emerald-400/80 mt-0.5">
+                      Imported from existing containers — left in place so <code>docker compose up</code> reattaches
+                      them.
                     </p>
                   </div>
                 </div>

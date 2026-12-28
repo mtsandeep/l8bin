@@ -61,8 +61,6 @@ export async function deleteExport(file: string): Promise<void> {
   if (!res.ok) throw new Error('Failed to delete export');
 }
 
-// Download an export bundle in the browser — fetched as a blob (auth cookies
-// apply) and saved via a temporary anchor click.
 // Native browser download — the server sets Content-Disposition and streams,
 // so the save dialog appears immediately instead of buffering the file first.
 export async function downloadExport(file: string): Promise<void> {

@@ -1,0 +1,8 @@
+# demo-rawports — a service with an explicit HOST:CONTAINER port mapping.
+# Exercises the raw-ports CAPABILITY path (not recreate): the import review
+# shows the "Allow raw ports" toggle / the preview reports the requirement.
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "8103:80"

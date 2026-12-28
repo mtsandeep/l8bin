@@ -531,20 +531,20 @@ pub async fn start_project(
             )
             .await?;
 
-            if let Err(e) = sqlx::query(
-                "INSERT OR REPLACE INTO project_services (project_id, service_name, image, port, mapped_port, is_public, status, container_id, cmd, memory_limit_mb, cpu_limit)
-                 VALUES (?, 'web', ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
+            // Upsert (not REPLACE) so adoption markers on imported projects
+            // survive the restart.
+            if let Err(e) = crate::db::service_rows::record_single_service_running(
+                &state.db,
+                &project_id,
+                image,
+                internal_port,
+                port,
+                !project.is_background,
+                &new_cid,
+                project.cmd.as_deref(),
+                project.memory_limit_mb,
+                project.cpu_limit,
             )
-            .bind(&project_id)
-            .bind(image)
-            .bind(internal_port)
-            .bind(port)
-            .bind(!project.is_background)
-            .bind(&new_cid)
-            .bind(&project.cmd)
-            .bind(project.memory_limit_mb)
-            .bind(project.cpu_limit)
-            .execute(&state.db)
             .await
             {
                 tracing::warn!(project_id = %project_id, error = %e, "start: failed to upsert project_services row");

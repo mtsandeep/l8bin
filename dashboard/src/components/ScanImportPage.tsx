@@ -28,22 +28,29 @@ import {
   type ImportedGroup,
   type ImportGroupPayload,
   type ImportHistoryEntry,
+  type ImportPreview,
   importContainers,
+  previewImport,
   type ScanContainer,
   type ScanGroup,
   scanContainers,
   undoImport,
-  updateProjectSettings,
 } from '../api';
 import { useNodes } from '../hooks/useNodes';
 import { useAuth } from './AuthContext';
+import CompatFindings from './CompatFindings';
 
 type Step = 'scan' | 'select' | 'review' | 'result';
 
-function hasDockerSock(containers: ScanContainer[]): boolean {
-  return containers.some((c) =>
-    c.volumes.some((v) => v.source.endsWith('/docker.sock') || v.destination.endsWith('/docker.sock')),
-  );
+function recreateServicesOf(g: ScanGroup): { service: string; reasons: string[] }[] {
+  return g.containers
+    .filter((c) => (c.recreate_reasons?.length ?? 0) > 0)
+    .map((c) => ({ service: c.service_name, reasons: c.recreate_reasons ?? [] }));
+}
+
+/** No container exposes a port → the backend imports the group as a background project. */
+function isBackgroundGroup(g: ScanGroup): boolean {
+  return g.containers.every((c) => c.ports.length === 0);
 }
 
 interface EditableGroup {
@@ -56,8 +63,11 @@ interface EditableGroup {
   name: string;
   description: string;
   allowRawPorts: boolean;
+  allowHostNetwork: boolean;
   autoStop: boolean;
-  hasDockerSocket: boolean;
+  /** Services that need stop + recreate (consent required to import). */
+  recreateServices: { service: string; reasons: string[] }[];
+  recreateConsent: boolean;
   selected: boolean;
 }
 
@@ -73,13 +83,13 @@ function StateChip({ state }: { state: string }) {
       : state === 'exited'
         ? 'text-slate-400 bg-slate-400/10'
         : 'text-amber-400 bg-amber-400/10';
-  return <span className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${color}`}>{state}</span>;
+  return <span className={`text-xs px-1.5 py-0.5 rounded font-mono ${color}`}>{state}</span>;
 }
 
 function NodeBadge({ name, isLocal }: { name: string; isLocal: boolean }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-medium border ${
+      className={`inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full font-medium border ${
         isLocal
           ? 'bg-violet-500/10 border-violet-500/30 text-violet-300'
           : 'bg-blue-500/10 border-blue-500/30 text-blue-300'
@@ -115,6 +125,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
     {},
   );
   const [history, setHistory] = useState<ImportHistoryEntry[]>([]);
+  const [previews, setPreviews] = useState<Record<string, ImportPreview | 'loading' | string>>({});
   const [historyBusy, setHistoryBusy] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState('');
 
@@ -128,6 +139,37 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
     loadHistory();
   }, [loadHistory]);
 
+  // Compatibility preview per group — what the first redeploy changes.
+  const previewKey = (g: EditableGroup) => `${g.nodeId}:${g.originalGroup.group_key}`;
+
+  const fetchPreview = useCallback((g: EditableGroup) => {
+    const key = previewKey(g);
+    setPreviews((p) => ({ ...p, [key]: 'loading' }));
+    previewImport({
+      node_id: g.nodeId,
+      project_id: g.projectId,
+      deploy_type: g.originalGroup.deploy_type,
+      compose_working_dir: g.originalGroup.compose_working_dir,
+      compose_file_found: g.originalGroup.compose_file_found,
+      containers: g.originalGroup.containers,
+      public_service: isBackgroundGroup(g.originalGroup) ? null : g.publicService || null,
+      allow_recreate: g.recreateConsent,
+    })
+      .then((preview) => setPreviews((p) => ({ ...p, [key]: preview })))
+      .catch((e: unknown) => setPreviews((p) => ({ ...p, [key]: e instanceof Error ? e.message : 'Preview failed' })));
+  }, []);
+
+  // Entering the review step previews every selected group once (idempotent —
+  // existing entries stay until explicitly refreshed).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (step !== 'review') return;
+    for (const g of groups.filter((x) => x.selected)) {
+      if (previews[previewKey(g)] === undefined) fetchPreview(g);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step]);
+
   // ── Step 1: Scan ───────────────────────────────────────────────────────────
   const runScan = useCallback(async () => {
     setScanning(true);
@@ -140,7 +182,10 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
 
       // Local groups
       for (const g of result.local) {
-        const pub = g.containers.find((c) => c.suggested_public)?.service_name ?? g.containers[0]?.service_name ?? '';
+        const pub =
+          g.containers.find((c) => c.suggested_public)?.service_name ??
+          g.containers.find((c) => c.ports.length > 0)?.service_name ??
+          '';
         built.push({
           originalGroup: g,
           nodeId: 'local',
@@ -150,9 +195,11 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
           name: '',
           description: '',
           allowRawPorts: false,
+          allowHostNetwork: false,
           autoStop: true,
-          hasDockerSocket: hasDockerSock(g.containers),
-          selected: !hasDockerSock(g.containers),
+          recreateServices: recreateServicesOf(g),
+          recreateConsent: false,
+          selected: g.containers.every((c) => (c.recreate_reasons?.length ?? 0) === 0),
         });
       }
 
@@ -161,7 +208,10 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
         const node = nodes.find((n) => n.id === nodeId);
         const nodeName = node?.name ?? nodeId;
         for (const g of nodeGroups) {
-          const pub = g.containers.find((c) => c.suggested_public)?.service_name ?? g.containers[0]?.service_name ?? '';
+          const pub =
+            g.containers.find((c) => c.suggested_public)?.service_name ??
+            g.containers.find((c) => c.ports.length > 0)?.service_name ??
+            '';
           built.push({
             originalGroup: g,
             nodeId,
@@ -171,14 +221,18 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
             name: '',
             description: '',
             allowRawPorts: false,
+            allowHostNetwork: false,
             autoStop: true,
-            hasDockerSocket: hasDockerSock(g.containers),
-            selected: !hasDockerSock(g.containers),
+            recreateServices: recreateServicesOf(g),
+            recreateConsent: false,
+            selected: g.containers.every((c) => (c.recreate_reasons?.length ?? 0) === 0),
           });
         }
       }
 
       setGroups(built);
+      // Compat findings are per-scan — stale previews must not survive a rescan.
+      setPreviews({});
       setStep(built.length > 0 ? 'select' : 'scan');
       if (built.length === 0)
         setScanError('No foreign containers found — all containers appear to be managed by LiteBin already.');
@@ -190,16 +244,26 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
   }, [filterNodeId, nodes]);
 
   // ── Step 2: Selection ──────────────────────────────────────────────────────
+  const groupSelectable = (g: EditableGroup) => g.recreateServices.length === 0 || g.recreateConsent;
+
   const toggleSelect = (idx: number) =>
-    setGroups((gs) => gs.map((g, i) => (i === idx && !g.hasDockerSocket ? { ...g, selected: !g.selected } : g)));
+    setGroups((gs) => gs.map((g, i) => (i === idx && groupSelectable(g) ? { ...g, selected: !g.selected } : g)));
 
   const toggleAll = () => {
-    const importable = groups.filter((g) => !g.hasDockerSocket);
+    const importable = groups.filter(groupSelectable);
     const allSelected = importable.every((g) => g.selected);
-    setGroups((gs) => gs.map((g) => ({ ...g, selected: g.hasDockerSocket ? false : !allSelected })));
+    setGroups((gs) => gs.map((g) => ({ ...g, selected: groupSelectable(g) ? !allSelected : false })));
+  };
+
+  // Consent auto-selects the group; revoking it deselects (the group cannot
+  // be imported without it).
+  const setConsent = (idx: number, consent: boolean) => {
+    setGroups((gs) => gs.map((g, i) => (i === idx ? { ...g, recreateConsent: consent, selected: consent } : g)));
   };
 
   const selectedCount = groups.filter((g) => g.selected).length;
+  // Single-container groups are imported as reconstructed Compose projects.
+  const convertsSingleToCompose = groups.some((g) => g.selected && g.originalGroup.deploy_type === DeployType.Image);
 
   // ── Step 3: Review / Edit ──────────────────────────────────────────────────
   const startEdit = (idx: number) => {
@@ -218,7 +282,10 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
     setGroups((gs) =>
       gs.map((g, i) => (i === editingIdx ? { ...g, ...editDraft, projectId: pid, projectIdError: error } : g)),
     );
-    if (!error) setEditingIdx(null);
+    if (!error) {
+      setEditingIdx(null);
+      if (editingIdx !== null) fetchPreview({ ...groups[editingIdx], ...editDraft, projectId: pid });
+    }
   };
 
   // ── Step 4: Import ─────────────────────────────────────────────────────────
@@ -231,8 +298,8 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
         node_id: g.nodeId,
         project_id: g.projectId,
         group_key: g.originalGroup.group_key,
-        public_service: g.publicService || null,
-        setup_routing: true,
+        public_service: isBackgroundGroup(g.originalGroup) ? null : g.publicService || null,
+        setup_routing: !isBackgroundGroup(g.originalGroup),
         containers: g.originalGroup.containers,
         deploy_type: g.originalGroup.deploy_type,
         compose_working_dir: g.originalGroup.compose_working_dir,
@@ -241,18 +308,10 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
         name: g.name || undefined,
         description: g.description || undefined,
         auto_stop: g.autoStop,
+        allow_recreate: g.recreateConsent,
+        capabilities: [...(g.allowRawPorts ? ['raw-ports'] : []), ...(g.allowHostNetwork ? ['host-network'] : [])],
       }));
       const result = await importContainers(payload);
-
-      // Apply raw-ports setting for imported projects.
-      const settingsPromises = selected
-        .filter((g) => g.allowRawPorts)
-        .map((g) =>
-          updateProjectSettings(g.projectId, {
-            allow_raw_ports: true,
-          }).catch(() => {}),
-        );
-      await Promise.all(settingsPromises);
 
       setImportResult(result);
       loadHistory(); // the new imports appear in the history immediately
@@ -270,6 +329,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
     try {
       const summary = await undoImport(projectId);
       setUndoOutcomes((o) => ({ ...o, [projectId]: { renamed: summary.renamed.length, warnings: summary.warnings } }));
+      loadHistory(); // the Previous imports list flips to "undone"
     } catch (e: unknown) {
       setUndoOutcomes((o) => ({ ...o, [projectId]: e instanceof Error ? e.message : 'Undo failed' }));
     }
@@ -303,14 +363,14 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
           </button>
           <div>
             <h1 className="text-sm font-semibold text-slate-100">Import Existing Projects</h1>
-            <p className="text-[11px] text-slate-500">Detect & migrate Docker containers into LiteBin</p>
+            <p className="text-xs text-slate-500">Detect & migrate Docker containers into LiteBin</p>
           </div>
           {/* Step indicator */}
-          <div className="ml-auto flex items-center gap-1.5 text-[11px]">
+          <div className="ml-auto flex items-center gap-1.5 text-xs">
             {(['scan', 'select', 'review', 'result'] as Step[]).map((s, i) => (
               <div key={s} className="flex items-center gap-1.5">
                 <div
-                  className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-medium ${
+                  className={`w-5 h-5 rounded-full flex items-center justify-center text-xs font-medium ${
                     step === s
                       ? 'bg-violet-600 text-white'
                       : ['scan', 'select', 'review', 'result'].indexOf(step) > i
@@ -371,7 +431,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
               <div className="w-full max-w-2xl rounded-xl border border-slate-700/60 bg-slate-900/50 text-left">
                 <div className="px-4 py-3 border-b border-slate-700/60">
                   <h3 className="text-xs font-semibold text-slate-200">Previous imports</h3>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
+                  <p className="text-xs text-slate-500 mt-0.5">
                     Adopted projects and their undo status — undo is available until the first redeploy
                   </p>
                 </div>
@@ -393,20 +453,20 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-mono text-slate-200 truncate">{h.project_id}</span>
-                            {h.name && <span className="text-[11px] text-slate-500 truncate">{h.name}</span>}
+                            {h.name && <span className="text-xs text-slate-500 truncate">{h.name}</span>}
                           </div>
-                          <div className="text-[10px] text-slate-500 mt-0.5">
+                          <div className="text-xs text-slate-500 mt-0.5">
                             {h.node_id === 'local' ? 'local' : h.node_id} · imported{' '}
                             {new Date(h.imported_at * 1000).toLocaleDateString()}
                           </div>
                         </div>
-                        <span className={`text-[10px] px-2 py-0.5 rounded ${state.cls}`}>{state.label}</span>
+                        <span className={`text-xs px-2 py-0.5 rounded ${state.cls}`}>{state.label}</span>
                         {h.live && h.undoable && (
                           <button
                             type="button"
                             onClick={() => undoFromHistory(h.project_id)}
                             disabled={busy}
-                            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border border-slate-600/60 text-slate-300 hover:border-amber-400/50 hover:text-amber-300 transition-colors disabled:opacity-50 cursor-pointer"
+                            className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border border-slate-600/60 text-slate-300 hover:border-amber-400/50 hover:text-amber-300 transition-colors disabled:opacity-50 cursor-pointer"
                           >
                             {busy ? <Loader2 size={11} className="animate-spin" /> : <Undo2 size={11} />}
                             {busy ? 'Undoing…' : 'Undo'}
@@ -417,7 +477,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                   })}
                 </div>
                 {historyError && (
-                  <div className="px-4 py-2 text-[11px] text-red-400 border-t border-slate-800/60">{historyError}</div>
+                  <div className="px-4 py-2 text-xs text-red-400 border-t border-slate-800/60">{historyError}</div>
                 )}
               </div>
             )}
@@ -459,12 +519,12 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                     disabled={scanning}
                     className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer disabled:opacity-40"
                   >
-                    {groups.filter((g) => !g.hasDockerSocket).every((g) => g.selected) ? (
+                    {groups.filter(groupSelectable).every((g) => g.selected) ? (
                       <CheckSquare size={13} className="text-violet-400" />
                     ) : (
                       <Square size={13} />
                     )}
-                    {groups.filter((g) => !g.hasDockerSocket).every((g) => g.selected) ? 'Deselect all' : 'Select all'}
+                    {groups.filter(groupSelectable).every((g) => g.selected) ? 'Deselect all' : 'Select all'}
                   </button>
                 </div>
               </div>
@@ -475,7 +535,10 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                     key={`${g.nodeId}-${g.originalGroup.group_key}`}
                     group={g}
                     onToggle={() => toggleSelect(idx)}
-                    selectable={!g.hasDockerSocket}
+                    selectable={g.recreateServices.length === 0 || g.recreateConsent}
+                    onConsent={
+                      g.recreateServices.length > 0 ? (consent: boolean) => setConsent(idx, consent) : undefined
+                    }
                   />
                 ))}
               </div>
@@ -518,10 +581,10 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
             {/* What the import will do — surfaced before committing so the
                 behavior changes are never a surprise. */}
             <details open className="rounded-xl border border-amber-500/25 bg-amber-500/5">
-              <summary className="px-4 py-3 text-xs font-medium text-amber-300 cursor-pointer select-none flex items-center gap-1.5">
-                <AlertTriangle size={13} /> What this import will do
+              <summary className="px-4 py-3 text-sm font-medium text-amber-300 cursor-pointer select-none flex items-center gap-1.5">
+                <AlertTriangle size={14} /> What this import will do
               </summary>
-              <div className="px-4 pb-4 grid gap-3 sm:grid-cols-2 text-[11px] leading-relaxed">
+              <div className="px-4 pb-4 grid gap-3 sm:grid-cols-2 text-xs leading-relaxed">
                 <div>
                   <p className="text-slate-300 font-medium mb-1">Changes</p>
                   <ul className="space-y-1 text-slate-400">
@@ -547,6 +610,15 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                       • compose.yaml / .env are <span className="text-slate-300">copied</span> into LiteBin&apos;s
                       project directory — your original files stay untouched
                     </li>
+                    {convertsSingleToCompose && (
+                      <li>
+                        • LiteBin currently imports containers as{' '}
+                        <span className="text-slate-300">Compose projects only</span> — a{' '}
+                        <code className="text-slate-300">docker run</code> container is converted into a proper{' '}
+                        <code className="text-slate-300">compose.yaml</code> built from its existing flags (image,
+                        command, entrypoint, env, ports, volumes), and LiteBin manages it as Compose from then on
+                      </li>
+                    )}
                   </ul>
                 </div>
                 <div>
@@ -562,8 +634,9 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                       these containers by name
                     </li>
                     <li>
-                      • Container env vars are <span className="text-slate-300">not extracted</span> — only a{' '}
-                      <code className="text-slate-300">.env</code> next to the compose file carries over
+                      • Compose-project env vars are <span className="text-slate-300">not extracted</span> — only a{' '}
+                      <code className="text-slate-300">.env</code> next to the compose file carries over; single
+                      containers get their env baked into the generated compose.yaml
                     </li>
                     <li>• Locally-built images import fine but can&apos;t be re-pulled on redeploy</li>
                   </ul>
@@ -600,7 +673,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                                 <NodeBadge name={g.nodeName} isLocal={g.nodeId === 'local'} />
                                 <TypeChip type={g.originalGroup.deploy_type} />
                                 {g.originalGroup.compose_file_found && (
-                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-400/10 text-emerald-400 border border-emerald-400/20">
+                                  <span className="text-xs px-1.5 py-0.5 rounded bg-emerald-400/10 text-emerald-400 border border-emerald-400/20">
                                     compose.yaml found
                                   </span>
                                 )}
@@ -617,21 +690,39 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                                 </p>
                               )}
                               <p className="text-xs text-slate-500">
-                                Public: <span className="text-slate-300">{g.publicService || '—'}</span>
-                                {' · '}
+                                {isBackgroundGroup(g.originalGroup) ? (
+                                  <>No HTTP port — imported as a background project{' · '}</>
+                                ) : (
+                                  <>
+                                    Public: <span className="text-slate-300">{g.publicService || '—'}</span>
+                                    {' · '}
+                                  </>
+                                )}
                                 {g.originalGroup.containers.length} service
                                 {g.originalGroup.containers.length !== 1 ? 's' : ''}
                               </p>
-                              {(g.allowRawPorts || g.hasDockerSocket) && (
+                              {g.originalGroup.deploy_type === DeployType.Image && (
+                                <p className="text-xs text-amber-300/80">
+                                  docker run → Compose: a compose.yaml is generated from this container&apos;s existing
+                                  flags on import, and LiteBin manages it as Compose from then on
+                                </p>
+                              )}
+                              {(g.allowRawPorts || g.allowHostNetwork || g.recreateServices.length > 0) && (
                                 <div className="flex items-center gap-2 flex-wrap">
                                   {g.allowRawPorts && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-400/10 text-sky-300 border border-sky-400/20">
+                                    <span className="text-xs px-1.5 py-0.5 rounded bg-sky-400/10 text-sky-300 border border-sky-400/20">
                                       raw ports
                                     </span>
                                   )}
-                                  {g.hasDockerSocket && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-400/10 text-red-300 border border-red-400/20">
-                                      Docker socket import blocked
+                                  {g.allowHostNetwork && (
+                                    <span className="text-xs px-1.5 py-0.5 rounded bg-sky-400/10 text-sky-300 border border-sky-400/20">
+                                      host network
+                                    </span>
+                                  )}
+                                  {g.recreateServices.length > 0 && (
+                                    <span className="text-xs px-1.5 py-0.5 rounded bg-amber-400/10 text-amber-300 border border-amber-400/20">
+                                      {g.recreateServices.length} service{g.recreateServices.length !== 1 ? 's' : ''}{' '}
+                                      restart &amp; recreate (sanitized socket)
                                     </span>
                                   )}
                                 </div>
@@ -651,6 +742,59 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                             </div>
                           )}
                           <ContainerTable containers={g.originalGroup.containers} />
+                          {(() => {
+                            const preview = previews[previewKey(g)];
+                            if (preview === undefined) return null;
+                            if (preview === 'loading') {
+                              return (
+                                <div className="flex items-center gap-1.5 text-xs text-slate-500 pt-1">
+                                  <Loader2 size={11} className="animate-spin" /> Checking compatibility…
+                                </div>
+                              );
+                            }
+                            if (typeof preview === 'string') {
+                              return (
+                                <div className="flex items-center gap-2 text-xs text-amber-400 pt-1">
+                                  <AlertTriangle size={11} /> {preview}
+                                  <button
+                                    type="button"
+                                    onClick={() => fetchPreview(g)}
+                                    className="underline hover:text-amber-300 cursor-pointer"
+                                  >
+                                    Retry
+                                  </button>
+                                </div>
+                              );
+                            }
+                            return (
+                              <details className="rounded-lg border border-sky-500/20 bg-sky-500/5">
+                                <summary className="px-3 py-2 text-xs font-medium text-sky-300 cursor-pointer select-none">
+                                  What changes on the first redeploy
+                                  {preview.required_capabilities.length > 0 && (
+                                    <span className="ml-1.5 text-amber-400 font-normal">
+                                      (requires: {preview.required_capabilities.join(', ')})
+                                    </span>
+                                  )}
+                                </summary>
+                                <div className="px-3 pb-3">
+                                  <CompatFindings findings={preview.findings} />
+                                  {preview.warnings.length > 0 && (
+                                    <p className="mt-2 text-xs text-amber-400">{preview.warnings.join('; ')}</p>
+                                  )}
+                                  {preview.resolved_compose && (
+                                    <details className="mt-2">
+                                      <summary className="text-xs text-slate-500 cursor-pointer select-none">
+                                        Resolved compose.yaml (as stored)
+                                      </summary>
+                                      <pre className="mt-1 max-h-48 overflow-auto rounded bg-slate-950/60 p-2 text-xs leading-relaxed text-slate-400">
+                                        {preview.resolved_compose}
+                                      </pre>
+                                    </details>
+                                  )}
+                                </div>
+                              </details>
+                            );
+                          })()}
                         </>
                       )}
                     </div>
@@ -658,8 +802,8 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                 })}
             </div>
 
-            <div className="flex items-center justify-between gap-3 pt-2">
-              <label className="flex items-start gap-2 text-xs text-slate-300 cursor-pointer select-none max-w-md">
+            <div className="flex items-center gap-4 pt-2">
+              <label className="flex-1 min-w-0 flex items-start gap-2 text-sm text-slate-300 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={acknowledged}
@@ -668,13 +812,14 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                 />
                 <span>
                   I understand the running containers will be renamed in place and managed by LiteBin from here on
-                  <span className="block text-[10px] text-slate-500 mt-0.5">
+                  <span className="block text-xs text-slate-500 mt-0.5">
                     An &quot;Undo import&quot; (rename back, drop the managed network and rows) stays available until
-                    the first redeploy
+                    the first redeploy — from then on LiteBin policies (capabilities, networking, logging) apply;
+                    adopted volumes keep their original names and data
                   </span>
                 </span>
               </label>
-              <div className="flex items-center gap-3">
+              <div className="flex shrink-0 items-center gap-3 ml-auto">
                 {groups.filter((g) => g.selected && g.projectIdError).length > 0 && (
                   <span className="text-xs text-amber-400 flex items-center gap-1">
                     <AlertTriangle size={12} /> Fix errors before importing
@@ -731,6 +876,9 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                 </div>
                 <p className="text-xs text-slate-400">
                   {imp.containers_imported.length} container{imp.containers_imported.length !== 1 ? 's' : ''} imported
+                  {imp.recreated_services?.length > 0 && (
+                    <span className="text-slate-500"> · {imp.recreated_services.join(', ')} recreated (sanitized)</span>
+                  )}
                 </p>
                 {(() => {
                   const outcome = undoOutcomes[imp.project_id];
@@ -747,7 +895,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                         Import undone — {outcome.renamed} container{outcome.renamed !== 1 ? 's' : ''} renamed back to
                         their original names
                         {outcome.warnings.length > 0 && (
-                          <span className="block text-[10px] text-amber-400 mt-1">{outcome.warnings.join('; ')}</span>
+                          <span className="block text-xs text-amber-400 mt-1">{outcome.warnings.join('; ')}</span>
                         )}
                       </div>
                     );
@@ -766,6 +914,13 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                       </div>
                     );
                   }
+                  if (imp.recreated_services?.length > 0) {
+                    return (
+                      <p className="mt-3 text-xs text-slate-500">
+                        Imported with recreation — undo is unavailable for this project; delete is the exit.
+                      </p>
+                    );
+                  }
                   return (
                     <div className="mt-3 flex items-center gap-3">
                       <button
@@ -775,7 +930,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                       >
                         <Undo2 size={12} /> Undo import
                       </button>
-                      <span className="text-[10px] text-slate-500">
+                      <span className="text-xs text-slate-500">
                         Renames containers back, removes the managed network and project rows
                       </span>
                     </div>
@@ -823,7 +978,7 @@ function TypeChip({ type }: { type: string }) {
   const isCompose = type === DeployType.Compose;
   return (
     <span
-      className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded font-medium ${
+      className={`inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded font-medium ${
         isCompose ? 'bg-blue-400/10 text-blue-300' : 'bg-slate-400/10 text-slate-400'
       }`}
     >
@@ -836,7 +991,7 @@ function TypeChip({ type }: { type: string }) {
 function ContainerTable({ containers }: { containers: ScanContainer[] }) {
   return (
     <div className="border-t border-slate-700/40 px-4 py-2">
-      <div className="grid grid-cols-[minmax(100px,0.15fr)_minmax(140px,1fr)_minmax(60px,0.1fr)_minmax(100px,0.2fr)_minmax(60px,0.1fr)] gap-2 px-2 pb-1.5 text-[10px] text-slate-600 font-medium uppercase tracking-wider">
+      <div className="grid grid-cols-[minmax(100px,0.15fr)_minmax(140px,1fr)_minmax(60px,0.1fr)_minmax(100px,0.2fr)_minmax(60px,0.1fr)] gap-2 px-2 pb-1.5 text-xs text-slate-600 font-medium uppercase tracking-wider">
         <span>Service</span>
         <span>Image</span>
         <span>State</span>
@@ -852,13 +1007,18 @@ function ContainerTable({ containers }: { containers: ScanContainer[] }) {
             <div className="flex items-center gap-1.5 min-w-0">
               {c.suggested_public && <Globe size={11} className="text-violet-400 shrink-0" />}
               <span className="font-medium text-slate-300 truncate">{c.service_name}</span>
+              {(c.recreate_reasons?.length ?? 0) > 0 && (
+                <span className="shrink-0" title={c.recreate_reasons?.join('; ')}>
+                  <AlertTriangle size={11} className="text-amber-400" />
+                </span>
+              )}
             </div>
             <div className="min-w-0 flex items-center gap-1.5">
               <span className="font-mono text-slate-500 truncate" title={c.image}>
                 {c.image}
               </span>
               {c.image_is_local && (
-                <span className="shrink-0 text-[10px] px-1 py-0.5 rounded bg-amber-400/10 text-amber-400 border border-amber-400/20 flex items-center gap-0.5">
+                <span className="shrink-0 text-xs px-1 py-0.5 rounded bg-amber-400/10 text-amber-400 border border-amber-400/20 flex items-center gap-0.5">
                   <AlertTriangle size={8} /> local
                 </span>
               )}
@@ -901,10 +1061,12 @@ function GroupCard({
   group,
   onToggle,
   selectable,
+  onConsent,
 }: {
   group: EditableGroup;
   onToggle?: () => void;
   selectable?: boolean;
+  onConsent?: (consent: boolean) => void;
 }) {
   const g = group.originalGroup;
   const [expanded, setExpanded] = useState(false);
@@ -932,7 +1094,7 @@ function GroupCard({
             : undefined
         }
       >
-        {selectable && (
+        {selectable ? (
           <div className="shrink-0">
             {group.selected ? (
               <CheckSquare size={16} className="text-violet-400" />
@@ -940,26 +1102,49 @@ function GroupCard({
               <Square size={16} className="text-slate-600" />
             )}
           </div>
-        )}
+        ) : group.recreateServices.length > 0 ? (
+          <div
+            className="shrink-0 opacity-40 cursor-not-allowed"
+            title="Confirm restart & recreate inside the card to enable this group"
+          >
+            <Square size={16} className="text-slate-600" />
+          </div>
+        ) : null}
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-mono font-semibold text-slate-100 truncate">{g.group_key}</span>
             <NodeBadge name={group.nodeName} isLocal={group.nodeId === 'local'} />
             <TypeChip type={g.deploy_type} />
+            {isBackgroundGroup(g) && (
+              <span
+                className="text-xs px-1.5 py-0.5 rounded bg-slate-400/10 text-slate-300 border border-slate-400/20"
+                title="No HTTP port — imported as a background project"
+              >
+                background
+              </span>
+            )}
             {g.compose_file_found && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-400/10 text-emerald-400 border border-emerald-400/20">
+              <span className="text-xs px-1.5 py-0.5 rounded bg-emerald-400/10 text-emerald-400 border border-emerald-400/20">
                 compose.yaml
               </span>
             )}
             {g.env_file_found && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-400/10 text-sky-400 border border-sky-400/20">
+              <span className="text-xs px-1.5 py-0.5 rounded bg-sky-400/10 text-sky-400 border border-sky-400/20">
                 .env
               </span>
             )}
-            {group.hasDockerSocket && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-400/10 text-red-300 border border-red-400/20">
-                import blocked: Docker socket mount
-              </span>
+            {group.recreateServices.length > 0 && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpanded(!expanded);
+                }}
+                className="text-xs px-1.5 py-0.5 rounded bg-amber-400/10 text-amber-300 border border-amber-400/20 hover:bg-amber-400/20 hover:border-amber-400/40 transition-colors cursor-pointer"
+                title="Show what needs confirmation"
+              >
+                needs confirmation
+              </button>
             )}
           </div>
         </div>
@@ -980,8 +1165,71 @@ function GroupCard({
         </div>
       </div>
 
-      {/* Containers — collapsed by default */}
-      {expanded && <ContainerTable containers={g.containers} />}
+      {expanded && (
+        <>
+          {group.recreateServices.length > 0 && (
+            <div className="px-4 pb-3 space-y-2">
+              <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 space-y-1.5">
+                <p className="text-xs font-medium text-amber-300 flex items-center gap-1.5">
+                  <AlertTriangle size={12} /> Requires restart &amp; recreate ({group.recreateServices.length})
+                </p>
+                {group.recreateServices.map((r) => (
+                  <div key={r.service} className="flex items-start gap-2 text-xs">
+                    <span className="font-mono text-slate-200 shrink-0">{r.service}</span>
+                    <span className="text-slate-400">— {r.reasons.join('; ')}</span>
+                  </div>
+                ))}
+                {g.deploy_type === DeployType.Image && (
+                  <p className="text-xs text-slate-400 pt-0.5">
+                    <span className="text-amber-300 font-medium">Imported as Compose:</span> LiteBin currently imports
+                    containers as Compose projects only — a{' '}
+                    <span className="font-mono text-slate-300">compose.yaml</span> is generated from this
+                    container&apos;s existing flags (image, command, entrypoint, env, ports, volumes) and LiteBin
+                    manages it as Compose from then on
+                  </p>
+                )}
+                <p className="text-xs text-slate-500 pt-0.5">
+                  You <span className="text-slate-400">cannot undo</span> the import of this project. The above listed
+                  services restart during import.
+                </p>
+                {onConsent && !group.recreateConsent && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onConsent(true);
+                    }}
+                    className="mt-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 transition-colors cursor-pointer"
+                  >
+                    Enable import
+                  </button>
+                )}
+                {group.recreateConsent && (
+                  <div className="flex items-center gap-2 text-xs">
+                    <CheckCircle size={12} className="text-emerald-400" />
+                    <span className="text-slate-400">Approved — this group is enabled and selected</span>
+                    {onConsent && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onConsent(false);
+                        }}
+                        className="text-slate-500 hover:text-slate-300 underline cursor-pointer"
+                      >
+                        revoke
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Containers — collapsed by default */}
+          <ContainerTable containers={g.containers} />
+        </>
+      )}
     </div>
   );
 }
@@ -1020,7 +1268,7 @@ function EditForm({
           className="w-full px-3 py-2 bg-slate-900/50 border border-slate-700/50 rounded-md text-sm text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-violet-500/50 focus:ring-1 focus:ring-violet-500/25 transition-colors"
           placeholder="my-project"
         />
-        <p className="text-[11px] text-slate-500 mt-1">Lowercase letters, digits, hyphens only</p>
+        <p className="text-xs text-slate-500 mt-1">Lowercase letters, digits, hyphens only</p>
       </div>
       <div>
         <label htmlFor="import-display-name" className="block text-xs font-medium text-slate-400 mb-1.5">
@@ -1069,7 +1317,7 @@ function EditForm({
         <label className="flex items-center justify-between gap-2 cursor-pointer">
           <div>
             <span className="text-xs text-slate-300">Allow raw ports</span>
-            <p className="text-[10px] text-slate-500 mt-0.5">Expose all compose ports directly on host (TCP/UDP)</p>
+            <p className="text-xs text-slate-500 mt-0.5">Expose all compose ports directly on host (TCP/UDP)</p>
           </div>
           <button
             type="button"
@@ -1085,8 +1333,27 @@ function EditForm({
         </label>
         <label className="flex items-center justify-between gap-2 cursor-pointer">
           <div>
+            <span className="text-xs text-slate-300">Allow host networking</span>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Run services with network_mode: host (bypasses the project bridge)
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.allowHostNetwork ?? false}
+            onClick={() => onChange({ allowHostNetwork: !(draft.allowHostNetwork ?? false) })}
+            className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors cursor-pointer ${(draft.allowHostNetwork ?? false) ? 'bg-violet-500' : 'bg-slate-600'}`}
+          >
+            <span
+              className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${(draft.allowHostNetwork ?? false) ? 'translate-x-3.5' : 'translate-x-0.5'}`}
+            />
+          </button>
+        </label>
+        <label className="flex items-center justify-between gap-2 cursor-pointer">
+          <div>
             <span className="text-xs text-slate-300">Sleep when idle</span>
-            <p className="text-[10px] text-slate-500 mt-0.5">
+            <p className="text-xs text-slate-500 mt-0.5">
               Stop the project after 15 idle minutes and wake it on the next visit (turn off for always-on services)
             </p>
           </div>

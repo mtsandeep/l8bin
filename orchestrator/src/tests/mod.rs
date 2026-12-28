@@ -30,4 +30,5 @@ mod settings_tests;
 mod sleep_settings_tests;
 mod stats_offline_tests;
 mod token_scope_tests;
+mod undo_import_tests;
 mod waker_tests;

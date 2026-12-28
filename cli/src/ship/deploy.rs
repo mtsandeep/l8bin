@@ -254,6 +254,7 @@ pub(super) async fn build_and_deploy(
         &format!("Deploy failed for project '{}'", project_id),
         Some(image.path.as_str()),
         None,
+        false,
         &mut timer,
     )
     .await?;
@@ -280,6 +281,7 @@ pub(super) async fn finish_deploy_response(
     fail_label: &str,
     cleanup_tar: Option<&str>,
     compose_override: Option<&[String]>,
+    env_files_synced: bool,
     timer: &mut ShipTimer,
 ) -> Result<Option<String>> {
     if status == ProjectStatus::Unconfigured {
@@ -293,6 +295,7 @@ pub(super) async fn finish_deploy_response(
             stage_node,
             stage_node_name,
             compose_override,
+            env_files_synced,
             timer,
         )
         .await?;
@@ -508,6 +511,9 @@ async fn deploy_compose(
             &format!("Compose deploy failed for project '{}'", project_id),
             None,
             Some(compose_files),
+            // The redeploy path synced compose env files before submit
+            // (maybe_update_runtime_env) — skip the duplicate upload.
+            !is_new_project,
             timer,
         )
         .await?

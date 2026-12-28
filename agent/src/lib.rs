@@ -155,6 +155,7 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/containers/import", post(routes::containers::import_containers))
         .route("/containers/undo-import", post(routes::containers::undo_import))
         .route("/containers/compose-file", get(routes::containers::get_compose_file))
+        .route("/containers/env", get(routes::containers::container_env))
         .route("/images/load", post(routes::images::load_image))
         .route("/images/inspect", get(routes::images::inspect_image))
         .route("/images/layers", get(routes::images::image_layers))

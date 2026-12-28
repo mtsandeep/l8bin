@@ -45,6 +45,25 @@ fn port_u16(port: i64) -> u16 {
     u16::try_from(port).unwrap_or(80)
 }
 
+/// True when a non-background project has at least one HTTP port to route to.
+/// Staged/incomplete projects pass — their own not-ready pages handle them.
+async fn project_has_routable_port(db: &sqlx::SqlitePool, project: &crate::db::models::Project) -> bool {
+    if matches!(project.status, ProjectStatus::Pending | ProjectStatus::Unconfigured) {
+        return true;
+    }
+    if project.deploy_type == Some(litebin_common::types::DeployType::Compose) {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM project_services WHERE project_id = ? AND port IS NOT NULL)",
+        )
+        .bind(&project.id)
+        .fetch_one(db)
+        .await
+        .unwrap_or(true)
+    } else {
+        project.internal_port.is_some()
+    }
+}
+
 async fn all_service_upstreams(state: &AppState, project: &crate::db::models::Project) -> Vec<String> {
     if project.deploy_type != Some(litebin_common::types::DeployType::Compose) {
         if let Some(port) = project.internal_port {
@@ -210,6 +229,13 @@ pub async fn wake_for_host(
     };
 
     if project.is_background {
+        return (StatusCode::NOT_FOUND, not_found_page()).into_response();
+    }
+
+    // A web project with nothing to route to (e.g. imported without an HTTP
+    // port) 404s like a background project instead of looping the waiting page.
+    if !project_has_routable_port(&state.db, &project).await {
+        tracing::warn!(project = %project.id, "waker: project has no HTTP port — returning 404");
         return (StatusCode::NOT_FOUND, not_found_page()).into_response();
     }
 

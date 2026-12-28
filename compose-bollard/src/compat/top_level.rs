@@ -63,6 +63,13 @@ pub(super) fn analyze_top_level(
                 format!("top-level {name} are ignored"),
                 None,
             )),
+            "x-litebin" => findings.push(finding(
+                "x-litebin",
+                None,
+                FindingDisposition::Supported,
+                "LiteBin import metadata is honored (adopted volumes keep their original names and are never re-scoped or deleted)",
+                None,
+            )),
             other if other.starts_with("x-") => findings.push(finding(
                 other,
                 None,
