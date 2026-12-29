@@ -239,7 +239,6 @@ impl CloudflareDnsRouter {
         let error_routes = json!({ "routes": error_route_list });
 
         json!({
-            "admin": { "listen": "0.0.0.0:2019" },
             "logging": logging["logging"],
             "apps": {
                 "http": {
@@ -457,6 +456,8 @@ impl CloudflareDnsRouter {
         let logging = litebin_common::heartbeat::caddy_logging_config();
 
         json!({
+            // Kept for agents that predate `CaddyClient::load`: they pass this config
+            // to Caddy as is, and without it Caddy would only answer on its own localhost.
             "admin": { "listen": "0.0.0.0:2019" },
             "logging": logging["logging"],
             "apps": {
@@ -513,6 +514,14 @@ mod tests {
         assert_eq!(dashboard["handle"][1]["upstreams"][0]["dial"], "litebin-orchestrator:5080");
         assert!(dashboard["handle"][1].get("subroute").is_none(), "no subroute split");
         assert!(dashboard["match"][0].get("path").is_none(), "no path matcher");
+    }
+
+    /// Agents that predate the socket forward this config unchanged; without an
+    /// admin address Caddy falls back to its own localhost and they lose it.
+    #[test]
+    fn agent_config_keeps_an_admin_address_for_older_agents() {
+        let agent = CloudflareDnsRouter::build_agent_caddy_config(&[], "example.com", None, "203.0.113.1");
+        assert_eq!(agent["admin"]["listen"], "0.0.0.0:2019");
     }
 
     /// Every proxy route in both node configs starts with an encode handler.

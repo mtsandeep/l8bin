@@ -37,8 +37,7 @@ pub async fn sync_caddy(State(state): State<AgentState>, Json(config): Json<Valu
         &upload_upstream,
     );
 
-    let url = format!("{}/load", caddy.admin_url());
-    match caddy.post_json(&url, &enriched).await {
+    match caddy.load(&enriched).await {
         Ok(resp) if resp.status().is_success() => {
             tracing::info!("agent caddy config loaded and persisted");
             StatusCode::OK

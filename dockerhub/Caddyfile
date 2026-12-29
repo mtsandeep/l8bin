@@ -1,5 +1,5 @@
 {
-	admin 0.0.0.0:2019
+	admin {$CADDY_ADMIN_LISTEN:0.0.0.0:2019}
 }
 
 # All dashboard-host traffic (API + SPA) goes to the orchestrator, which routes

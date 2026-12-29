@@ -443,9 +443,6 @@ impl MasterProxyRouter {
         let error_routes = json!({ "routes": error_route_list });
 
         json!({
-            "admin": {
-                "listen": "0.0.0.0:2019"
-            },
             "logging": logging["logging"],
             "apps": {
                 "http": {
@@ -512,8 +509,7 @@ impl RoutingProvider for MasterProxyRouter {
         tracing::info!(route_count = projects.len(), "syncing caddy config (master proxy)");
         tracing::debug!(config = %serde_json::to_string_pretty(&config).unwrap_or_default(), "caddy config payload");
 
-        let url = format!("{}/load", self.caddy.admin_url());
-        let resp = self.caddy.post_json(&url, &config).await?;
+        let resp = self.caddy.load(&config).await?;
 
         if !resp.status().is_success() {
             let status = resp.status();

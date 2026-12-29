@@ -87,8 +87,7 @@ impl RoutingProvider for CloudflareDnsRouter {
             poke_subdomain,
         );
 
-        let url = format!("{}/load", self.master_caddy.admin_url());
-        let resp = self.master_caddy.post_json(&url, &master_config).await?;
+        let resp = self.master_caddy.load(&master_config).await?;
 
         if !resp.status().is_success() {
             let status = resp.status();

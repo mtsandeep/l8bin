@@ -15,6 +15,9 @@ services:
       # Export/import bundle folders (host-visible for scp)
       - ./data/exports:/app/data/exports
       - ./data/imports:/app/data/imports
+      - caddy-admin:/run/caddy-admin
+    environment:
+      CADDY_ADMIN_URL: unix:///run/caddy-admin/admin.sock
     env_file:
       - .env
     depends_on:
@@ -39,6 +42,8 @@ services:
     image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d # keep in sync with CADDY_IMAGE in install.sh
     container_name: litebin-caddy
     restart: unless-stopped
+    environment:
+      CADDY_ADMIN_LISTEN: unix//run/caddy-admin/admin.sock|0600
     env_file:
       - .env
     ports:
@@ -53,6 +58,7 @@ services:
       - caddy-config:/config
       # Persist Caddy's internal root CA across restarts
       - caddy-root:/root/.local/share/caddy
+      - caddy-admin:/run/caddy-admin
     logging:
       driver: json-file
       options:
@@ -79,6 +85,9 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./projects:/app/projects
+      - caddy-agent-admin:/run/caddy-admin
+    environment:
+      AGENT_CADDY_ADMIN_URL: unix:///run/caddy-admin/admin.sock
     env_file:
       - .env
     networks:
@@ -94,7 +103,10 @@ services:
     container_name: litebin-agent-caddy
     restart: unless-stopped
     network_mode: "service:agent"
+    environment:
+      CADDY_ADMIN: unix//run/caddy-admin/admin.sock|0600
     volumes:
+      - caddy-agent-admin:/run/caddy-admin
       - caddy-agent-data:/data
       - caddy-agent-config:/config
     logging:
@@ -115,5 +127,7 @@ volumes:
   caddy-data:
   caddy-config:
   caddy-root:
+  caddy-admin:
   caddy-agent-data:
   caddy-agent-config:
+  caddy-agent-admin:

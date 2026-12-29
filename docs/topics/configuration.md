@@ -9,7 +9,8 @@ All configuration is done via environment variables in `.env` after install.
 | `DOMAIN` | *(seeded at install)* | Platform domain (e.g. `example.com` or `apps.example.com`). After install, live value is stored in the DB and editable via Dashboard → Settings. |
 | `DASHBOARD_SUBDOMAIN` | `l8bin` | Dashboard served at `{subdomain}.{domain}` (DB-backed after seed) |
 | `POKE_SUBDOMAIN` | `poke` | Wake-report endpoint subdomain (DB-backed; no Settings UI) |
-| `CADDY_ADMIN_URL` | `http://caddy:2019` | Caddy admin API URL (the installer's value; the code default is `http://localhost:2019`) |
+| `CADDY_ADMIN_URL` | `unix:///run/caddy-admin/admin.sock` | Caddy admin API: a Unix socket or an `http://` URL. Set in `docker-compose.yml`, which overrides `.env` (the code default is `http://localhost:2019`). See [security.md](security.md#caddy-admin-api) |
+| `CADDY_ADMIN_LISTEN` | `unix//run/caddy-admin/admin.sock\|0600` | Where Caddy listens for it at boot; must name the same socket. Set on the `caddy` service |
 | `DASHBOARD_UPSTREAM` | `dashboard:80` | Where the orchestrator proxies non-API dashboard-host traffic (SPA) |
 | `DATABASE_URL` | `sqlite:./data/litebin.db` | SQLite database path |
 | `DOCKER_NETWORK` | `litebin-network` | Docker bridge network shared by all services and app containers |
@@ -77,7 +78,7 @@ Agent-specific variables carry the `AGENT_` prefix; the others reuse the master'
 | `AGENT_CADDY_CONTAINER_NAME` | `litebin-agent-caddy` | Name of the agent's Caddy sidecar container |
 | `AGENT_PORT` | `8443` | Agent API listen port; the installer publishes it on the host as `5083` |
 | `AGENT_PUBLIC_IP` | *(auto-detected)* | Override if behind NAT |
-| `AGENT_CADDY_ADMIN_URL` | `http://litebin-agent-caddy:2019` | Local Caddy admin API URL (the installer's value; the code default is `http://localhost:2019`) |
+| `AGENT_CADDY_ADMIN_URL` | `unix:///run/caddy-admin/admin.sock` | Local Caddy admin API (the installer's value, set on the container; the code default is `http://localhost:2019`) |
 | `AGENT_UPLOAD_PORT` | `8445` | Loopback listener for direct chunked uploads (reached by the agent Caddy on `:443` via `/__l8b_upload/*`; not exposed on the host) |
 | `AGENT_BACKUP_PORT` | `8446` | Internal backup job server (Docker network only, reached by the agent Caddy via `/__l8b_backup/*`; not exposed on the host) |
 | `DOCKER_NETWORK` | `litebin-network` | Same as the master's |

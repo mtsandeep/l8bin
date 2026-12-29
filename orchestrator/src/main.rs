@@ -204,6 +204,8 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    litebin_common::caddy::warn_if_admin_exposed(&config.caddy_admin_url);
+
     // Ensure projects directory exists
     std::fs::create_dir_all("projects")?;
 

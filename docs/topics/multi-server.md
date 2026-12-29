@@ -247,16 +247,16 @@ In master_proxy mode, on-demand TLS is never triggered — all connections arriv
 The startup order matters for the agent to successfully push its config:
 
 1. **Agent Caddy sidecar** starts first (via `run_agent_caddy`)
-   - Loads initial Caddyfile: admin on `0.0.0.0:2019`, catch-all 502 on `:80`
+   - Loads initial Caddyfile: admin on a private Unix socket, catch-all 502 on `:80`
    - No TLS yet — TLS is added when the agent pushes the full config
 
 2. **Agent app** starts second (via `run_agent_container`)
    - Reads cert PEM files from `/certs/` volume
-   - Connects to agent Caddy admin API at `litebin-agent-caddy:2019`
+   - Connects to the agent Caddy admin API over the socket in the shared `litebin-agent-caddy-admin` volume
    - Pushes base config with TLS cert (`load_pem`) + catch-all 502 on `:80` and `:443`
    - If persisted config exists (from previous run), pushes that instead
 
-Both containers must be on `litebin-network` for DNS resolution (`litebin-agent-caddy:2019`) to work. The install script calls `ensure_agent_network` before creating either container.
+Both containers must be on `litebin-network` so Caddy can reach the agent (`litebin-agent:8444`). The install script calls `ensure_agent_network` before creating either container.
 
 ## Bandwidth Comparison
 

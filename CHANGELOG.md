@@ -48,6 +48,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **App containers can no longer reach Caddy's admin API** — the unauthenticated API moved from port 2019, open to every container on a shared network, to a Unix socket only Caddy and the orchestrator/agent mount. Existing masters switch when the update's `docker-compose.yml` change is accepted, agents on their next update; until then a startup warning says so. Host port 2019 is no longer reserved, so apps with raw ports can publish it.
 - **Deleting an imported project no longer destroys its adopted volumes** — the compose-project delete path fetched every recorded volume itself and passed it to cleanup, bypassing the adopted-volume filter that only the single-service path had; project delete now always uses the validated volume allow-list.
 - **Named Docker volumes import by name, not host path** — scanned volume mounts now record the volume's Docker name (Docker reports the daemon-internal `/var/lib/docker/volumes/…` path as the mount source), so the stored compose references the volume by name and the adopted-volumes block matches it, instead of a path coupled to the daemon's storage layout.
 - **Imports stop pinning image-provided settings into the generated compose** — env, labels, command and entrypoint that merely came from the image (versions, `PATH`, docker's injected `HOSTNAME`, `maintainer` labels, default entrypoints) are no longer copied in; they re-apply from the image on every recreate instead of overriding a newer image's values with stale copies.

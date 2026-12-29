@@ -225,8 +225,7 @@ pub async fn rebuild_local_caddy(state: &AgentState) -> anyhow::Result<()> {
     // redirect-prone public endpoint).
     normalize_ask_endpoint(&mut config);
 
-    let url = format!("{}/load", caddy.admin_url());
-    let resp = caddy.post_json(&url, &config).await?;
+    let resp = caddy.load(&config).await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -466,7 +465,6 @@ fn build_config_from_scratch(
     litebin_common::caddy::add_edge_compression(&mut routes);
 
     let config = json!({
-        "admin": { "listen": "0.0.0.0:2019" },
         "logging": logging["logging"],
         "apps": {
             "http": {
@@ -514,7 +512,6 @@ pub fn build_base_caddy_config(cert_pem: &str, key_pem: &str, upload_upstream: &
     litebin_common::caddy::add_edge_compression(&mut routes);
 
     let config = json!({
-        "admin": { "listen": "0.0.0.0:2019" },
         "logging": logging["logging"],
         "apps": {
             "http": {

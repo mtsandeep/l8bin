@@ -20,7 +20,7 @@ Alternatives considered: Go (good fit, but larger binaries and less memory-effic
 
 Caddy serves as the reverse proxy on both master and agent nodes.
 
-- **Dynamic config via admin API** — LiteBin pushes JSON config programmatically. No config file reloads, no SIGHUP, no race conditions. Add a route, remove a route, change an upstream — all via HTTP POST to `localhost:2019`.
+- **Dynamic config via admin API** — LiteBin pushes JSON config programmatically. No config file reloads, no SIGHUP, no race conditions. Add a route, remove a route, change an upstream — all via HTTP POST over a private Unix socket.
 - **Automatic HTTPS** — Let's Encrypt certificates are provisioned on demand. No certbot, no cron jobs, no manual renewal. Caddy handles it.
 - **JSON config** — The admin API accepts and returns JSON, which maps directly to Rust structs. No template rendering, no config file parsing.
 - **On-demand TLS** — In Cloudflare DNS mode, agents need certs for arbitrary subdomains. Caddy's on-demand TLS with a permission endpoint (`/caddy/ask`) solves this cleanly — provision a cert only if the domain belongs to a known project.

@@ -678,8 +678,23 @@ run_agent_container() {
     -v "${certs_dir}":/certs:ro \
     -v litebin-agent-data:/data \
     -v "${install_dir}/projects:/app/projects" \
+    -v litebin-agent-caddy-admin:/run/caddy-admin \
+    -e AGENT_CADDY_ADMIN_URL=unix:///run/caddy-admin/admin.sock \
     -p "${agent_port}:8443" \
     "$(image_ref agent)"
+}
+
+# Bootstrap Caddyfile of the agent sidecar — the agent replaces the live config on startup.
+generate_agent_caddyfile() {
+  cat > "$1" <<'AGENT_CADDYFILE'
+{
+    admin {$CADDY_ADMIN_LISTEN:0.0.0.0:2019}
+}
+
+:80 {
+    respond 502
+}
+AGENT_CADDYFILE
 }
 
 run_agent_caddy() {
@@ -689,7 +704,10 @@ run_agent_caddy() {
     -v litebin-agent-caddy-data:/data
     -v litebin-agent-caddy-config:/config
     -v litebin-agent-caddy-root:/root/.local/share/caddy
+    -v litebin-agent-caddy-admin:/run/caddy-admin
   )
+  # Rewritten on every run: older installs pinned the admin API to 0.0.0.0.
+  [ -n "$install_dir" ] && [ -d "${install_dir}/agent" ] && generate_agent_caddyfile "${install_dir}/agent/Caddyfile"
   [ -n "$install_dir" ] && [ -f "${install_dir}/agent/Caddyfile" ] && mounts+=(-v "${install_dir}/agent/Caddyfile:/etc/caddy/Caddyfile:ro")
   remove_container litebin-agent-caddy
   docker run -d \
@@ -702,6 +720,7 @@ run_agent_caddy() {
     --log-opt max-size=25m \
     --log-opt max-file=3 \
     --network litebin-network \
+    -e "CADDY_ADMIN_LISTEN=unix//run/caddy-admin/admin.sock|0600" \
     -p 80:80 \
     -p 443:443 \
     -p 443:443/udp \
@@ -714,7 +733,8 @@ run_agent_caddy() {
 generate_caddyfile() {
   cat > "$1" <<'CADDYFILE'
 {
-	admin 0.0.0.0:2019
+	# The compose file sets a private socket; the default serves compose files that predate it.
+	admin {$CADDY_ADMIN_LISTEN:0.0.0.0:2019}
 }
 
 # All dashboard-host traffic (API + SPA) goes to the orchestrator, which routes
@@ -820,14 +840,16 @@ generate_compose() {
       - orchestrator-data:/app/data
       - ./projects:/app/projects
       - ./exports:/app/data/exports
-      - ./imports:/app/data/imports"
+      - ./imports:/app/data/imports
+      - caddy-admin:/run/caddy-admin"
   [ -n "$certs_dir" ] && orch_volumes="${orch_volumes}
       - ${certs_dir}:/certs:ro"
 
   local caddy_volumes="      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
-      - caddy-root:/root/.local/share/caddy"
+      - caddy-root:/root/.local/share/caddy
+      - caddy-admin:/run/caddy-admin"
   [ -n "$certs_dir" ] && caddy_volumes="${caddy_volumes}
       - ${certs_dir}:/certs:ro"
 
@@ -836,8 +858,7 @@ generate_compose() {
   local total_mem_kb
   total_mem_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 0)
   if [ "${total_mem_kb:-0}" -gt 0 ] && [ "$total_mem_kb" -lt 2097152 ]; then
-    caddy_mem_env="    environment:
-      - GOMEMLIMIT=35MiB
+    caddy_mem_env="      - GOMEMLIMIT=35MiB
 "
   fi
 
@@ -854,6 +875,8 @@ services:
         max-file: "3"
     volumes:
 ${orch_volumes}
+    environment:
+      - CADDY_ADMIN_URL=unix:///run/caddy-admin/admin.sock
     env_file:
       - .env
     depends_on:
@@ -882,6 +905,8 @@ ${orch_volumes}
       options:
         max-size: "25m"
         max-file: "3"
+    environment:
+      - CADDY_ADMIN_LISTEN=unix//run/caddy-admin/admin.sock|0600
 ${caddy_mem_env}    env_file:
       - .env
     ports:
@@ -905,6 +930,7 @@ volumes:
   caddy-data:
   caddy-config:
   caddy-root:
+  caddy-admin:
 COMPOSE_EOF
 }
 
@@ -1279,9 +1305,6 @@ install_master() {
 DOMAIN=${DOMAIN}
 DASHBOARD_SUBDOMAIN=${DASHBOARD_SUBDOMAIN}
 POKE_SUBDOMAIN=${POKE_SUBDOMAIN}
-
-# Caddy
-CADDY_ADMIN_URL=http://caddy:2019
 
 # Database
 DATABASE_URL=sqlite:./data/litebin.db
@@ -1669,15 +1692,11 @@ install_agent() {
     info "Updating certificates..."
     echo "$cert_bundle" | apply_cert_bundle "$certs_dir"
 
-    # Restart agent container
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^litebin-agent"; then
-      local agent_port
-      agent_port=$(agent_published_port)
-
+    # Restart rather than recreate: the certs directory is bind-mounted, and the
+    # installed agent's settings must keep matching its image and Caddy sidecar.
+    if is_agent_running; then
       info "Restarting agent with new certificates..."
-      remove_container litebin-agent
-      IMAGE_TAG=$(cat "${install_dir}/.version" 2>/dev/null || echo latest)
-      run_agent_container "$install_dir" "$certs_dir" "$agent_port" >/dev/null
+      docker restart litebin-agent >/dev/null
     else
       warn "No running agent container found. Run 'install.sh agent' to start one."
     fi
@@ -1733,17 +1752,6 @@ install_agent() {
   mkdir -p "${install_dir}/agent"
   mkdir -p "$certs_dir"
 
-  # Create agent Caddyfile (admin on 0.0.0.0 so agent can reach it from another container)
-  cat > "${install_dir}/agent/Caddyfile" <<'AGENT_CADDYFILE'
-{
-    admin 0.0.0.0:2019
-}
-
-:80 {
-    respond 502
-}
-AGENT_CADDYFILE
-
   IMAGE_TAG="$release_url"
 
   # -- Interactive prompts -----------------------------------------------
@@ -1791,7 +1799,6 @@ AGENT_CA_CERT_PATH=/certs/ca.pem
 DOCKER_NETWORK=litebin-network
 
 # Caddy sidecar
-AGENT_CADDY_ADMIN_URL=http://litebin-agent-caddy:2019
 AGENT_CADDY_CONTAINER_NAME=litebin-agent-caddy
 EOF
   chmod 600 "${install_dir}/agent/.env" 2>/dev/null || true

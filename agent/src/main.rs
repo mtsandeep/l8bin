@@ -126,6 +126,8 @@ async fn main() -> Result<()> {
         container_disk_cache: Arc::new(DashMap::new()),
     };
 
+    litebin_common::caddy::warn_if_admin_exposed(&cfg.caddy_admin_url);
+
     // Push persisted Caddy config on startup (so routes exist immediately)
     if let Some(caddy) = &state.caddy {
         let persisted = sync::read(&last_caddy_config).clone();
@@ -135,8 +137,7 @@ async fn main() -> Result<()> {
             // raw orchestrator config, which omits/clobbers these.
             let upload_upstream = format!("litebin-agent:{}", cfg.upload_port);
             routes::waker::enrich_agent_config(&mut config, &cfg.cert_pem, &cfg.key_pem, &upload_upstream);
-            let url = format!("{}/load", caddy.admin_url());
-            match caddy.post_json(&url, &config).await {
+            match caddy.load(&config).await {
                 Ok(resp) if resp.status().is_success() => {
                     info!("loaded persisted caddy config on startup");
                 }
@@ -155,8 +156,7 @@ async fn main() -> Result<()> {
                 &cfg.key_pem,
                 &format!("litebin-agent:{}", cfg.upload_port),
             );
-            let url = format!("{}/load", caddy.admin_url());
-            match caddy.post_json(&url, &base_config).await {
+            match caddy.load(&base_config).await {
                 Ok(resp) if resp.status().is_success() => {
                     info!("loaded base caddy config with TLS cert on startup");
                 }

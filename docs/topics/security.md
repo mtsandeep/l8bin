@@ -79,6 +79,12 @@ Host
 └── agent (5083 → 8443 internal)
 ```
 
+### Caddy admin API
+
+Caddy's admin API has no authentication: whoever reaches it controls every route, including the dashboard's. Caddy shares networks with app containers, so the API listens on a Unix socket instead of a port. The socket lives in a volume (`caddy-admin`, or `litebin-agent-caddy-admin` on agents) that only Caddy and the orchestrator or agent mount.
+
+If the admin URL is ever set to an `http://` address, LiteBin logs a warning at startup, because app containers can then reach the API.
+
 ---
 
 ## mTLS (Master ↔ Agent)

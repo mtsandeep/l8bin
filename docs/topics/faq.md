@@ -451,7 +451,6 @@ The following ports are reserved for LiteBin's own services and are **never boun
 |---|---|---|
 | 80 | Caddy HTTP | Fixed (Caddyfile) |
 | 443 | Caddy HTTPS / HTTP/3 | Fixed (Caddyfile) |
-| 2019 | Caddy admin API | Fixed (Caddyfile) |
 | 5080 | Orchestrator HTTP | `PORT` env var, default 5080 |
 | 5083 | Agent host port | Conventional install-script mapping |
 | 8443 | Agent internal HTTPS | `AGENT_PORT` env var, default 8443 |

@@ -337,6 +337,9 @@ $orchPorts    volumes:
       - ./projects:/app/projects
       - ./exports:/app/data/exports
       - ./imports:/app/data/imports
+      - caddy-admin:/run/caddy-admin
+    environment:
+      - CADDY_ADMIN_URL=unix:///run/caddy-admin/admin.sock
     env_file:
       - .env
     depends_on:
@@ -365,6 +368,8 @@ $orchPorts    volumes:
       options:
         max-size: "25m"
         max-file: "3"
+    environment:
+      - CADDY_ADMIN_LISTEN=unix//run/caddy-admin/admin.sock|0600
     env_file:
       - .env
     ports:
@@ -378,6 +383,7 @@ $orchPorts    volumes:
       - caddy-data:/data
       - caddy-config:/config
       - caddy-root:/root/.local/share/caddy
+      - caddy-admin:/run/caddy-admin
     networks:
       - litebin-network
 
@@ -391,6 +397,7 @@ volumes:
   caddy-data:
   caddy-config:
   caddy-root:
+  caddy-admin:
 "@
 }
 
@@ -428,7 +435,9 @@ function New-CaddyfileContent([bool]$IsLocal) {
         # Live: Caddy auto-provisions HTTPS via Let's Encrypt
         '{$DASHBOARD_SUBDOMAIN}.{$DOMAIN} {'
     }
-    return "{`n`tadmin 0.0.0.0:2019`n}`n`n" + $sites + "`n" + $routes + "`n}`n"
+    # The compose file sets a private socket; the default serves compose files that predate it.
+    $admin = '{$CADDY_ADMIN_LISTEN:0.0.0.0:2019}'
+    return "{`n`tadmin " + $admin + "`n}`n`n" + $sites + "`n" + $routes + "`n}`n"
 }
 
 # -- CLI Install -------------------------------------------------------------
@@ -573,9 +582,6 @@ function Install-Master {
 DOMAIN=$Domain
 DASHBOARD_SUBDOMAIN=$DashboardSub
 POKE_SUBDOMAIN=poke
-
-# Caddy
-CADDY_ADMIN_URL=http://caddy:2019
 
 # Database
 DATABASE_URL=sqlite:./data/litebin.db
