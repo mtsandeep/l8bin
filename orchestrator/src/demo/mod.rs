@@ -146,6 +146,7 @@ pub fn teardown_instance(
         if let Err(error) = crate::routes::manage::handlers::delete_project(
             axum::extract::State(state),
             axum::extract::Path(project_id.clone()),
+            axum::body::Bytes::new(),
         )
         .await
         {

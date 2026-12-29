@@ -277,6 +277,7 @@ use utoipa::OpenApi;
             // Manage
             crate::routes::manage::helpers::MessageResponse,
             crate::routes::manage::handlers::RecreateRequest,
+            crate::routes::manage::handlers::DeleteProjectBody,
             // Deploy
             crate::routes::deploy::single::DeployRequest,
             crate::routes::deploy::single::DeployResponse,

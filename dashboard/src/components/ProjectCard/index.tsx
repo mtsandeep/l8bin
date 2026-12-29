@@ -930,8 +930,8 @@ export default function ProjectCard({
           project={project}
           nodeOffline={nodeOffline}
           isDeleting={loading === 'delete'}
-          onConfirm={() =>
-            handleAction('delete', () => deleteProject(project.id)).then(() => setShowDeleteConfirm(false))
+          onConfirm={(volumes) =>
+            handleAction('delete', () => deleteProject(project.id, volumes)).then(() => setShowDeleteConfirm(false))
           }
           onCancel={() => setShowDeleteConfirm(false)}
         />

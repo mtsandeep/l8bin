@@ -337,10 +337,15 @@ export async function updateServiceSettings(
   }
 }
 
-export async function deleteProject(projectId: string): Promise<string[] | undefined> {
+/** Delete a project. `volumes` is an explicit allow-list (a subset of the
+ * project's scoped and adopted volumes); omitted = the API default
+ * (project-scoped volumes only, adopted import volumes kept). */
+export async function deleteProject(projectId: string, volumes?: string[]): Promise<string[] | undefined> {
   const res = await fetch(`${API_BASE}/projects/${projectId}`, {
     method: 'DELETE',
     credentials: 'include',
+    headers: volumes ? { 'Content-Type': 'application/json' } : undefined,
+    body: volumes ? JSON.stringify({ volumes }) : undefined,
   });
   if (!res.ok) {
     const text = await res.text();

@@ -15,16 +15,16 @@ use super::shared::uses_compose_lifecycle;
 pub(crate) async fn cleanup_project_containers(
     state: &AppState,
     project: &crate::db::models::Project,
+    volumes: &[String],
 ) -> Result<(), ApiError> {
     let project_id = &project.id;
     let is_local = project.node_id.as_deref().map(|n| n == "local").unwrap_or(true);
 
     if is_local {
         if uses_compose_lifecycle(project.deploy_type.as_ref()) {
-            delete_all_services(state, project_id).await;
+            delete_all_services(state, project_id, volumes).await;
         } else {
-            let volumes: Vec<String> = build_volume_list(&state.db, project).await;
-            if let Err(e) = state.docker.cleanup_project_resources(project_id, &volumes).await {
+            if let Err(e) = state.docker.cleanup_project_resources(project_id, volumes).await {
                 tracing::warn!(project = %project_id, error = %e, "delete: cleanup incomplete (janitor reaps orphans)");
             }
         }
@@ -33,7 +33,6 @@ pub(crate) async fn cleanup_project_containers(
         let Some(node_id) = project.node_id.as_deref() else {
             return Err(ApiError::bad_request("project has no node"));
         };
-        let volumes = build_volume_list(&state.db, project).await;
 
         let reachable = match get_node_from_db(&state.db, node_id).await {
             Ok(node) if node.status == NodeStatus::Online => {
@@ -49,7 +48,7 @@ pub(crate) async fn cleanup_project_containers(
             if let Err(e) = agent
                 .cleanup(&litebin_common::agent_api::CleanupRequest {
                     project_id: project_id.clone(),
-                    volumes,
+                    volumes: volumes.to_vec(),
                     keep_project_dir: false,
                 })
                 .await
@@ -70,56 +69,71 @@ pub(crate) async fn cleanup_project_containers(
     Ok(())
 }
 
-/// Build the list of volume names project deletion may remove. Only
-/// project-scoped volumes qualify (`litebin_{id}_*`, `projects/{id}/…`) —
-/// volumes adopted at import keep their original names and predate LiteBin,
-/// so deleting the project must leave them for `docker compose up` to
-/// reattach. Transfers use `volume_list` instead, which includes them.
-pub(crate) async fn build_volume_list(db: &sqlx::SqlitePool, project: &crate::db::models::Project) -> Vec<String> {
+/// Volumes project deletion may touch, split by origin: project-scoped
+/// (`litebin_{id}_*`, `projects/{id}/…` — LiteBin-created) and adopted
+/// (original names recorded at import — they predate LiteBin). Absolute bind
+/// paths are never returned: they are user-managed host directories.
+pub(crate) async fn volume_deletion_lists(
+    db: &sqlx::SqlitePool,
+    project: &crate::db::models::Project,
+) -> (Vec<String>, Vec<String>) {
     let is_scoped = |name: &str| {
         name.starts_with(&format!("litebin_{}_", project.id)) || name.starts_with(&format!("projects/{}/", project.id))
     };
     if uses_compose_lifecycle(project.deploy_type.as_ref()) {
-        match sqlx::query_as::<_, (String,)>(
-            "SELECT volume_name FROM project_volumes WHERE project_id = ? AND volume_name IS NOT NULL",
-        )
-        .bind(&project.id)
-        .fetch_all(db)
-        .await
-        {
-            Ok(rows) => rows.into_iter().map(|(name,)| name).filter(|name| is_scoped(name)).collect(),
-            Err(e) => {
-                tracing::warn!(project_id = %project.id, error = %e, "delete: failed to fetch project volumes");
-                Vec::new()
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT volume_name FROM project_volumes WHERE project_id = ? AND volume_name IS NOT NULL")
+                .bind(&project.id)
+                .fetch_all(db)
+                .await
+                .unwrap_or_default();
+        let (mut scoped, mut adopted) = (Vec::new(), Vec::new());
+        for (name,) in rows {
+            if is_scoped(&name) {
+                scoped.push(name);
+            } else if !name.starts_with('/') {
+                adopted.push(name);
             }
         }
+        for list in [&mut scoped, &mut adopted] {
+            list.sort();
+            list.dedup();
+        }
+        (scoped, adopted)
     } else if let Some(ref vols_json) = project.volumes {
-        serde_json::from_str::<Vec<litebin_common::types::VolumeMount>>(vols_json)
+        let scoped = serde_json::from_str::<Vec<litebin_common::types::VolumeMount>>(vols_json)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|v| {
-                let name = v.name.as_deref().unwrap_or(&project.id);
-                if name.starts_with('/') {
-                    None // absolute bind mount — user-managed
-                } else {
-                    Some(litebin_common::types::scope_volume_source(name, &project.id))
-                }
-            })
-            .collect()
+            .filter(|v| !v.name.as_deref().unwrap_or(&project.id).starts_with('/'))
+            .map(|v| litebin_common::types::scope_volume_source(v.name.as_deref().unwrap_or(&project.id), &project.id))
+            .collect();
+        (scoped, Vec::new())
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     }
+}
+
+/// Optional DELETE body: an explicit volume allow-list. Absent = the default
+/// (project-scoped volumes only).
+#[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+pub struct DeleteProjectBody {
+    /// Volumes to remove — a subset of this project's scoped and adopted
+    /// volumes. Bind mounts are never removable through LiteBin.
+    #[serde(default)]
+    pub volumes: Option<Vec<String>>,
 }
 
 #[utoipa::path(
     delete,
     path = "/projects/{id}",
-    description = "Delete a project: containers and volumes on its node, project files, DB rows, and routes.",
+    description = "Delete a project: containers and volumes on its node, project files, DB rows, and routes. An optional body selects which volumes to remove — scoped volumes by default, adopted import volumes included only when listed.",
     params(
         ("id" = String, Path, description = "Project ID"),
     ),
+    request_body(content = Option<DeleteProjectBody>, content_type = "application/json"),
     responses(
         (status = 200, body = MessageResponse),
+        (status = 400, description = "Invalid body, or a volume not attached to this project"),
         (status = 404, description = "Project not found"),
         (status = 500, description = "Internal server error"),
     ),
@@ -129,7 +143,13 @@ pub(crate) async fn build_volume_list(db: &sqlx::SqlitePool, project: &crate::db
 pub async fn delete_project(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<MessageResponse>, ApiError> {
+    let body: DeleteProjectBody = if body.is_empty() {
+        DeleteProjectBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid delete body: {e}")))?
+    };
     let project = sqlx::query_as::<_, crate::db::models::Project>("SELECT * FROM projects WHERE id = ?")
         .bind(&project_id)
         .fetch_optional(&state.db)
@@ -143,7 +163,27 @@ pub async fn delete_project(
         crate::demo::teardown_all(&state, &project).await;
     }
 
-    cleanup_project_containers(&state, &project).await?;
+    let (scoped, adopted) = volume_deletion_lists(&state.db, &project).await;
+    let volumes = match body.volumes {
+        None => scoped,
+        Some(selected) => {
+            let mut allowed: std::collections::HashSet<&str> =
+                scoped.iter().chain(adopted.iter()).map(String::as_str).collect();
+            for name in &selected {
+                if name.starts_with('/') {
+                    return Err(ApiError::bad_request(
+                        "bind mounts are never removed by LiteBin — remove them manually",
+                    ));
+                }
+                if !allowed.remove(name.as_str()) {
+                    return Err(ApiError::bad_request(format!("volume '{name}' is not attached to this project")));
+                }
+            }
+            selected
+        }
+    };
+
+    cleanup_project_containers(&state, &project, &volumes).await?;
 
     // Capture image refs (single-service + per-service) before the rows go, delete
     // the rows, then reclaim — the reference check in cleanup_unused_image must see

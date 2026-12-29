@@ -265,7 +265,7 @@ async fn live_local_compose_background_uses_orchestrator_lifecycle() {
         let recreated_id = assert_background_compose_state(&state, &project_id).await?;
         anyhow::ensure!(recreated_id != first_id);
 
-        let _ = delete_project(State(state.clone()), Path(project_id.clone()))
+        let _ = delete_project(State(state.clone()), Path(project_id.clone()), axum::body::Bytes::new())
             .await
             .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
@@ -386,7 +386,7 @@ async fn live_remote_compose_background_dispatches_through_agent_http() {
         let (_, stopped_status, _) = service_row(&state.db, &project_id).await?;
         anyhow::ensure!(stopped_status == "stopped");
 
-        let _ = delete_project(State(state.clone()), Path(project_id.clone()))
+        let _ = delete_project(State(state.clone()), Path(project_id.clone()), axum::body::Bytes::new())
             .await
             .map_err(|error| anyhow::anyhow!("{}: {}", error.status(), error.message()))?;
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")

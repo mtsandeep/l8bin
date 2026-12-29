@@ -1,4 +1,4 @@
-import { AlertTriangle, Folder, FolderTree, HardDrive } from 'lucide-react';
+import { AlertTriangle, HardDrive } from 'lucide-react';
 import { useState } from 'react';
 import type { Project, ServiceVolumeInfo } from '../../api';
 import { MODAL_NARROW, MODAL_OVERLAY } from '../modalStyles';
@@ -8,7 +8,8 @@ interface DeleteConfirmModalProps {
   isDeleting: boolean;
   /** When true, the project's node is offline — deletion only removes the DB record. */
   nodeOffline?: boolean;
-  onConfirm: () => void;
+  /** Volumes the user chose to remove; undefined = keep the API default (scoped only). */
+  onConfirm: (volumes: string[] | undefined) => void;
   onCancel: () => void;
 }
 
@@ -23,24 +24,94 @@ export default function DeleteConfirmModal({
 
   const volumes: ServiceVolumeInfo[] = project.public_stats?.volumes ?? [];
 
-  const namedVolumes = volumes.filter((v) => v.volume_name?.startsWith('litebin_'));
-  const relativeBinds = volumes.filter((v) => v.volume_name?.startsWith('projects/'));
+  // The predicates narrow `volume_name` to string — the checkbox rows read it
+  // directly.
+  const withName = (prefix: string) =>
+    volumes.filter((v): v is ServiceVolumeInfo & { volume_name: string } => v.volume_name?.startsWith(prefix) ?? false);
+  const namedVolumes = withName('litebin_');
+  const relativeBinds = withName('projects/');
   const absoluteBinds = volumes.filter((v) => {
     const path = v.volume_name || v.container_path || '';
     if (path.includes('/docker.sock')) return false;
     return v.volume_name?.startsWith('/') || !v.volume_name;
   });
-  // Adopted at import — original names, kept so `docker compose up` reattaches them.
+  // Adopted at import — original names, kept unless explicitly selected.
   const adoptedVolumes = volumes.filter(
-    (v) =>
-      v.volume_name &&
+    (v): v is ServiceVolumeInfo & { volume_name: string } =>
+      !!v.volume_name &&
       !v.volume_name.startsWith('litebin_') &&
       !v.volume_name.startsWith('projects/') &&
       !v.volume_name.startsWith('/'),
   );
+  // Anonymous volumes get a 64-hex docker-generated name.
+  const isAnonymous = (name: string) => /^[0-9a-f]{64}$/.test(name);
 
   const hasAnyVolumes =
     namedVolumes.length > 0 || relativeBinds.length > 0 || absoluteBinds.length > 0 || adoptedVolumes.length > 0;
+
+  // Volume selection: LiteBin-managed volumes checked, adopted (imported)
+  // volumes unchecked — they predate LiteBin and outlive the project by default.
+  const [selected, setSelected] = useState<Set<string>>(() => {
+    const initial = new Set<string>();
+    for (const v of namedVolumes) initial.add(v.volume_name);
+    return initial;
+  });
+  const toggleVolume = (name: string) =>
+    setSelected((s) => {
+      const next = new Set(s);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  const selectedList = Array.from(selected);
+
+  // Spec form the user wrote (`dockhand_data:/app/data`) — the scoped real
+  // name is the prefix + original, so stripping it recovers the label.
+  // Spec form the user wrote (`dockhand_data:/app/data`, `./site:/…`): the
+  // stored names are the prefix + original, so stripping recovers the label.
+  const specLabel = (v: ServiceVolumeInfo & { volume_name: string }) => {
+    const scopedPrefix = `litebin_${project.id}_`;
+    const relativePrefix = `projects/${project.id}/`;
+    const source = v.volume_name.startsWith(scopedPrefix)
+      ? v.volume_name.slice(scopedPrefix.length)
+      : v.volume_name.startsWith(relativePrefix)
+        ? `./${v.volume_name.slice(relativePrefix.length)}`
+        : v.volume_name;
+    return `${source}:${v.container_path}`;
+  };
+
+  const VolumeRow = ({
+    label,
+    sub,
+    checked,
+    onToggle,
+  }: {
+    label: string;
+    sub: React.ReactNode;
+    checked?: boolean;
+    onToggle?: () => void;
+  }) => (
+    <div className="flex items-start gap-2 bg-slate-900/60 border border-slate-700/40 rounded-md px-3 py-2">
+      {onToggle && (
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={onToggle}
+          disabled={isDeleting}
+          className="mt-0.5 rounded border-slate-600 bg-slate-900 text-red-500 focus:ring-red-500/25 focus:ring-offset-0 cursor-pointer"
+        />
+      )}
+      <HardDrive size={12} className={`${checked === false ? 'text-emerald-400' : 'text-red-400'} mt-0.5 shrink-0`} />
+      <div className="min-w-0">
+        <p className="text-[11px] text-slate-300 font-mono truncate" title={label}>
+          {label}
+        </p>
+        <p className="text-[10px] text-slate-500 mt-0.5 truncate" title={typeof sub === 'string' ? sub : undefined}>
+          {sub}
+        </p>
+      </div>
+    </div>
+  );
 
   return (
     <div className={MODAL_OVERLAY}>
@@ -61,8 +132,7 @@ export default function DeleteConfirmModal({
             </p>
           ) : (
             <p className="text-xs text-slate-400">
-              This action is <span className="text-red-400 font-medium">permanent and irreversible</span>. All
-              containers, networks, and project data will be removed.
+              This action is <span className="text-red-400 font-medium">permanent and irreversible</span>.
             </p>
           )}
 
@@ -70,60 +140,37 @@ export default function DeleteConfirmModal({
             <div className="space-y-2">
               <p className="text-xs font-medium text-slate-300">Volume cleanup</p>
 
-              {namedVolumes.length > 0 && (
-                <div className="flex items-start gap-2 bg-slate-900/60 border border-slate-700/40 rounded-md px-3 py-2">
-                  <HardDrive size={12} className="text-red-400 mt-0.5 shrink-0" />
-                  <div>
-                    <p className="text-[11px] text-slate-300">Docker volumes removed</p>
-                    <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-                      {namedVolumes.map((v) => v.volume_name).join(', ')}
-                    </p>
-                  </div>
-                </div>
-              )}
+              {namedVolumes.map((v) => (
+                <VolumeRow
+                  key={v.volume_name}
+                  label={specLabel(v)}
+                  sub={`named volume: ${v.volume_name}`}
+                  checked={selected.has(v.volume_name)}
+                  onToggle={() => toggleVolume(v.volume_name)}
+                />
+              ))}
 
-              {relativeBinds.length > 0 && (
-                <div className="flex items-start gap-2 bg-slate-900/60 border border-slate-700/40 rounded-md px-3 py-2">
-                  <FolderTree size={12} className="text-red-400 mt-0.5 shrink-0" />
-                  <div>
-                    <p className="text-[11px] text-slate-300">Relative bind mounts removed</p>
-                    <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-                      {relativeBinds.map((v) => v.volume_name).join(', ')}
-                    </p>
-                  </div>
-                </div>
-              )}
+              {relativeBinds.map((v) => (
+                <VolumeRow key={v.volume_name} label={specLabel(v)} sub={`bind mount (relative): ${v.volume_name}`} />
+              ))}
 
-              {absoluteBinds.length > 0 && (
-                <div className="flex items-start gap-2 bg-slate-900/60 border border-amber-500/20 rounded-md px-3 py-2">
-                  <Folder size={12} className="text-amber-400 mt-0.5 shrink-0" />
-                  <div>
-                    <p className="text-[11px] text-slate-300">Absolute bind mounts — not removed</p>
-                    <p className="text-[10px] text-amber-400/80 mt-0.5">
-                      Clean up manually if needed:{' '}
-                      <span className="font-mono">
-                        {absoluteBinds.map((v) => v.volume_name || v.container_path).join(', ')}
-                      </span>
-                    </p>
-                  </div>
-                </div>
-              )}
+              {adoptedVolumes.map((v) => (
+                <VolumeRow
+                  key={v.volume_name}
+                  label={specLabel(v)}
+                  sub={isAnonymous(v.volume_name) ? 'anonymous volume (imported)' : 'named volume (imported)'}
+                  checked={selected.has(v.volume_name)}
+                  onToggle={() => toggleVolume(v.volume_name)}
+                />
+              ))}
 
-              {adoptedVolumes.length > 0 && (
-                <div className="flex items-start gap-2 bg-slate-900/60 border border-emerald-500/20 rounded-md px-3 py-2">
-                  <HardDrive size={12} className="text-emerald-400 mt-0.5 shrink-0" />
-                  <div>
-                    <p className="text-[11px] text-slate-300">Adopted volumes — kept</p>
-                    <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-                      {adoptedVolumes.map((v) => v.volume_name).join(', ')}
-                    </p>
-                    <p className="text-[10px] text-emerald-400/80 mt-0.5">
-                      Imported from existing containers — left in place so <code>docker compose up</code> reattaches
-                      them.
-                    </p>
-                  </div>
-                </div>
-              )}
+              {absoluteBinds.map((v) => (
+                <VolumeRow
+                  key={v.volume_name || v.container_path}
+                  label={v.volume_name ? `${v.volume_name}:${v.container_path}` : v.container_path}
+                  sub={v.volume_name ? `bind mount (absolute): ${v.volume_name}` : 'bind mount (absolute)'}
+                />
+              ))}
             </div>
           )}
 
@@ -149,7 +196,8 @@ export default function DeleteConfirmModal({
           </button>
           <button
             type="button"
-            onClick={onConfirm}
+            // No volume info loaded → undefined keeps the server default.
+            onClick={() => onConfirm(volumes.length > 0 ? selectedList : undefined)}
             disabled={!confirmed || isDeleting}
             className="flex-1 py-2 rounded-md text-xs font-medium bg-red-600 text-white hover:bg-red-500 transition-colors disabled:opacity-50 cursor-pointer"
           >

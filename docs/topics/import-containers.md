@@ -10,7 +10,7 @@ Typical use: you already run things with `docker compose` on a box and want Lite
 
 Containers are grouped by their Compose project label (`com.docker.compose.project`); containers without one each form their own single-container group. For every group the scan reports:
 
-- the containers (service name, image, state, published ports, volumes — with resolved absolute bind paths)
+- the containers (service name, image, state, published ports, volumes — named Docker volumes by name, binds with resolved absolute host paths)
 - whether the original `compose.yaml`/`docker-compose.yml` and a `.env` can be read on that host — directly, or through a read-only helper container when LiteBin itself runs in a container that can't see the path
 - whether images look **local** (built, not from a registry) — importable, but a future redeploy can't re-pull them
 - a suggested project id (sanitized group name) and a suggested public service (the container with the lowest internal port that has a host binding)
@@ -64,8 +64,8 @@ Adopted containers keep running exactly as they were — LiteBin's create-time p
 
 - All policies take effect, and **undo ends** (the adopted containers no longer exist to rename back).
 - The import review's **"What changes on the first redeploy"** card (`POST /scan/preview`) shows the full compatibility findings beforehand — same report a compose deploy produces.
-- **Adopted volumes keep their original names and data**: the stored compose references each volume by its real Docker name (compose scopes spec sources — `pgdata` in the original file is the volume `demo-multi_pgdata` on the node) and carries `x-litebin: { adopted-volumes: [...] }`, so named volumes mount verbatim across recreates and redeploys instead of being re-scoped to empty `litebin_{project}_*` volumes. Redeploys submitted without the block (from the CLI repo or a dashboard paste) inherit it from the previously stored compose — renaming a volume to a brand-new name in a redeploy intentionally starts a fresh scoped volume (the original data stays in the untouched adopted volume).
-- Deleting an imported project removes only LiteBin-scoped volumes — adopted volumes (original names) and absolute binds are left in place, so `docker compose up` on the original directory reattaches them.
+- **Adopted volumes keep their original names and data**: the stored compose references each volume by its real Docker name (compose scopes spec sources — `pgdata` in the original file is the volume `{project}_pgdata` on the node) and carries `x-litebin: { adopted-volumes: [...] }`, so named volumes mount verbatim across recreates and redeploys instead of being re-scoped to empty `litebin_{project}_*` volumes. Redeploys submitted without the block (from the CLI repo or a dashboard paste) inherit it from the previously stored compose — renaming a volume to a brand-new name in a redeploy intentionally starts a fresh scoped volume (the original data stays in the untouched adopted volume).
+- **Deleting an imported project keeps your data by default**: the delete modal lists every volume with a checkbox — LiteBin-managed volumes pre-checked, adopted volumes (original names) and anonymous imported volumes unchecked, absolute binds shown as never removed. Only the checked list is deleted, so `docker compose up` on the original directory reattaches whatever you kept.
 
 ## Idle sleep after import
 
@@ -85,9 +85,9 @@ Every adoption is recorded (`import_history` table, one row per project id, surv
 
 - **Undo available** — the adopted containers are still the live ones; one click reverts (see below).
 - **Redeployed — undo unavailable** — a redeploy recreated the containers, so renaming back is no longer possible (the button disappears; deleting the project is the removal path).
-- **Undone / Project deleted** — terminal states, kept for the record.
+- **Undone / Project deleted** — terminal states, kept for the record; a project-deleted entry can be removed from the list with the trash icon.
 
-`GET /scan/imports` (admin scope) returns the same list for API consumers.
+`GET /scan/imports` (admin scope) returns the same list for API consumers; `DELETE /scan/imports/{project_id}` removes one entry (allowed only when its project was deleted).
 
 ## Dashboard flow
 
