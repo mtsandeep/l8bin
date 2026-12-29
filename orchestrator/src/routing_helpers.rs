@@ -24,13 +24,16 @@ pub(crate) fn build_routing_provider(
     config: Arc<Config>,
 ) -> Arc<dyn RoutingProvider> {
     let caddy_client = CaddyClient::new(caddy_admin_url);
+    let secret = crate::rate_limit::proxy_secret();
     match routing_mode {
         litebin_common::types::RoutingMode::CloudflareDns => {
             tracing::info!(zone_id = %cf_zone, "using cloudflare_dns routing mode");
             let cloudflare = CloudflareClient::new(cf_token, cf_zone);
-            Arc::new(CloudflareDnsRouter::new(cloudflare, caddy_client, node_clients, db, config))
+            Arc::new(
+                CloudflareDnsRouter::new(cloudflare, caddy_client, node_clients, db, config).with_proxy_secret(secret),
+            )
         }
-        _ => Arc::new(MasterProxyRouter::new(caddy_client, config.ca_cert_path.clone())),
+        _ => Arc::new(MasterProxyRouter::new(caddy_client, config.ca_cert_path.clone()).with_proxy_secret(secret)),
     }
 }
 

@@ -157,7 +157,14 @@ async fn change_password_works() {
         .post("/auth/register")
         .json(&json!({"username": "grace", "password": "oldpass", "setup_code": TEST_SETUP_CODE}))
         .await;
-    server.post("/auth/login").json(&json!({"username": "grace", "password": "oldpass"})).await;
+    let ip = super::helpers::next_test_ip();
+    let secret = crate::rate_limit::proxy_secret();
+    server
+        .post("/auth/login")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, secret)
+        .add_header("x-forwarded-for", ip.clone())
+        .json(&json!({"username": "grace", "password": "oldpass"}))
+        .await;
 
     server
         .post("/auth/change-password")
@@ -168,6 +175,8 @@ async fn change_password_works() {
     // Old password no longer works
     server
         .post("/auth/login")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, secret)
+        .add_header("x-forwarded-for", ip.clone())
         .json(&json!({"username": "grace", "password": "oldpass"}))
         .await
         .assert_status(StatusCode::UNAUTHORIZED);
@@ -175,6 +184,8 @@ async fn change_password_works() {
     // New password works
     server
         .post("/auth/login")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, secret)
+        .add_header("x-forwarded-for", ip)
         .json(&json!({"username": "grace", "password": "newpass"}))
         .await
         .assert_status(StatusCode::OK);

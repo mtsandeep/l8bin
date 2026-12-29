@@ -400,6 +400,9 @@ async fn main() -> anyhow::Result<()> {
     // Ensure the app network exists
     docker.ensure_network().await?;
 
+    // Load or persist the Caddy proxy secret so restarts keep Caddy working.
+    rate_limit::init_proxy_secret(&db).await?;
+
     // Init routing provider (routing_mode + CF from DB)
     let router = Arc::new(RwLock::new(routing_helpers::build_routing_provider(
         &routing_mode,
@@ -639,7 +642,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut server_shutdown_rx = shutdown_rx.clone();
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {
             let _ = server_shutdown_rx.changed().await;
         })

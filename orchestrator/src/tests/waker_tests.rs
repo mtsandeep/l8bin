@@ -1,6 +1,11 @@
 use axum::http::StatusCode;
+use litebin_common::routing::PROXY_SECRET_HEADER;
 
 use super::helpers::test_server_with_db;
+
+fn proxy_secret() -> &'static str {
+    crate::rate_limit::proxy_secret()
+}
 
 /// Insert a project directly into the DB with explicit status and auto_start_enabled.
 async fn insert_project_with_status(
@@ -73,7 +78,11 @@ async fn waker_returns_503_when_auto_start_disabled_and_stopped() {
     seed_user(&db).await;
     insert_project_with_status(&db, "my-proj", "stopped", false, None).await;
 
-    let resp = server.get("/").add_header(axum::http::header::HOST, "my-proj.localhost").await;
+    let resp = server
+        .get("/")
+        .add_header(axum::http::header::HOST, "my-proj.localhost")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
+        .await;
 
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
 
@@ -94,6 +103,7 @@ async fn waker_does_not_return_503_when_auto_start_enabled_and_stopped() {
         .get("/")
         .add_header(axum::http::header::HOST, "auto-proj.localhost")
         .add_header(axum::http::header::ACCEPT, "text/html")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
         .await;
 
     // Auto-start gate passed: NOT the offline 503 (its body is the offline page).
@@ -116,6 +126,7 @@ async fn waker_returns_200_for_running_project_with_auto_start_disabled() {
         .get("/")
         .add_header(axum::http::header::HOST, "run-proj.localhost")
         .add_header(axum::http::header::ACCEPT, "text/html")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
         .await;
 
     let body = resp.text();
@@ -133,6 +144,7 @@ async fn wake_wait_endpoint_answers_ready_without_guard() {
         .get("/__l8b_wake_wait")
         .add_header(axum::http::header::HOST, "wait-proj.localhost")
         .add_header(axum::http::header::ACCEPT, "application/json")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
         .await;
 
     resp.assert_status(StatusCode::OK);
@@ -159,6 +171,7 @@ async fn wake_wait_endpoint_reports_guard_outcome() {
         .get("/__l8b_wake_wait")
         .add_header(axum::http::header::HOST, "guarded-proj.localhost")
         .add_header(axum::http::header::ACCEPT, "application/json")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
         .await;
 
     resp.assert_status(StatusCode::OK);
@@ -173,7 +186,11 @@ async fn offline_json_has_no_retry_after() {
     seed_user(&db).await;
     insert_project_with_status(&db, "off-proj", "stopped", false, None).await;
 
-    let resp = server.get("/").add_header(axum::http::header::HOST, "off-proj.localhost").await;
+    let resp = server
+        .get("/")
+        .add_header(axum::http::header::HOST, "off-proj.localhost")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
+        .await;
 
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     assert!(resp.headers().get("retry-after").is_none(), "offline must not promise a retry window");
@@ -192,6 +209,7 @@ async fn offline_page_is_served_as_utf8_html() {
         .get("/")
         .add_header(axum::http::header::HOST, "off-page-proj.localhost")
         .add_header(axum::http::header::ACCEPT, "text/html")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
         .await;
 
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
@@ -207,7 +225,11 @@ async fn api_clients_get_the_json_503_contract() {
     seed_user(&db).await;
     insert_project_with_status(&db, "api-proj", "stopped", true, None).await;
 
-    let resp = server.get("/").add_header(axum::http::header::HOST, "api-proj.localhost").await;
+    let resp = server
+        .get("/")
+        .add_header(axum::http::header::HOST, "api-proj.localhost")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
+        .await;
 
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("application/json"));
@@ -226,6 +248,7 @@ async fn waker_refuses_auto_start_when_unconfigured() {
         .get("/")
         .add_header(axum::http::header::HOST, "staged-proj.localhost")
         .add_header(axum::http::header::ACCEPT, "text/html")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
         .await;
 
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
@@ -246,6 +269,7 @@ async fn waker_refuses_auto_start_when_pending() {
         .get("/")
         .add_header(axum::http::header::HOST, "pending-proj.localhost")
         .add_header(axum::http::header::ACCEPT, "text/html")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
         .await;
 
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
@@ -279,6 +303,7 @@ async fn background_project_hostname_returns_generic_404_without_state_change() 
         .get("/")
         .add_header(axum::http::header::HOST, "worker-only.localhost")
         .add_header(axum::http::header::ACCEPT, "text/html")
+        .add_header(PROXY_SECRET_HEADER, proxy_secret())
         .await;
     resp.assert_status(StatusCode::NOT_FOUND);
     assert!(!resp.text().to_lowercase().contains("background project"));
@@ -317,6 +342,7 @@ mod prop_tests {
                 let resp = server
                     .get("/")
                     .add_header(axum::http::header::HOST, host.as_str())
+                    .add_header(super::PROXY_SECRET_HEADER, super::proxy_secret())
                     .await;
 
                 prop_assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);

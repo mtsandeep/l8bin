@@ -770,6 +770,10 @@ pub async fn wake(State(state): State<AppState>, req: axum::http::Request<axum::
         .await;
     }
 
+    if !crate::rate_limit::is_trusted_proxy(&headers) {
+        return (StatusCode::FORBIDDEN, "direct waker access requires Caddy proxy").into_response();
+    }
+
     wake_for_host(state, host, client, method, &uri, &headers, body).await
 }
 
@@ -809,7 +813,10 @@ pub async fn waker_intercept(
         return next.run(req).await;
     }
 
-    // Everything else is an app request (subdomain or custom domain) — handle via waker
+    // Non-platform requests go through the waker and must come from Caddy.
+    if !crate::rate_limit::is_trusted_proxy(req.headers()) {
+        return (StatusCode::FORBIDDEN, "direct waker access requires Caddy proxy").into_response();
+    }
     let client = classify_wake_client(req.headers());
     let (parts, body) = req.into_parts();
     let method = parts.method.clone();

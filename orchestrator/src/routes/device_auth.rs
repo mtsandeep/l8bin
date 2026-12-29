@@ -72,9 +72,10 @@ pub struct DeviceStartResponse {
 pub async fn start_device_flow(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(payload): Json<DeviceStartRequest>,
 ) -> Result<Json<DeviceStartResponse>, ApiError> {
-    if !crate::rate_limit::allow(&headers, crate::rate_limit::Policy::DeviceStart) {
+    if !crate::rate_limit::allow(&headers, peer.map(|p| p.0.0), crate::rate_limit::Policy::DeviceStart) {
         return Err(ApiError::too_many_requests("too many pairing requests; retry in a minute"));
     }
     purge_expired(&state.db).await;
@@ -271,9 +272,10 @@ pub struct DeviceTokenResponse {
 pub async fn poll_device_token(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(payload): Json<DeviceTokenRequest>,
 ) -> Result<Json<DeviceTokenResponse>, ApiError> {
-    if !crate::rate_limit::allow(&headers, crate::rate_limit::Policy::DeviceToken) {
+    if !crate::rate_limit::allow(&headers, peer.map(|p| p.0.0), crate::rate_limit::Policy::DeviceToken) {
         return Err(ApiError::too_many_requests("polling too fast; retry in a minute"));
     }
     purge_expired(&state.db).await;

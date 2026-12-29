@@ -85,6 +85,30 @@ Caddy's admin API has no authentication: whoever reaches it controls every route
 
 If the admin URL is ever set to an `http://` address, LiteBin logs a warning at startup, because app containers can then reach the API.
 
+### Orchestrator proxy trust (`X-LiteBin-Proxy`)
+
+Because the orchestrator joins app networks to wake and proxy sleeping containers, app containers can technically reach `litebin-orchestrator:5080`. To prevent direct callers from bypassing rate limits or spoofing `Host:` headers into the waker:
+
+- At first startup, the orchestrator generates a random 32-byte secret, stores it in the `settings` table (`proxy_secret`) so orchestrator restarts keep Caddy working, and configures Caddy to overwrite the `X-LiteBin-Proxy` header on every `reverse_proxy` route pointing to `litebin-orchestrator:<port>`. `proxy_url()` strips `X-LiteBin-Proxy` before forwarding any request upstream, so app containers never receive it.
+- Because Caddy's admin API is on a private Unix socket, app containers cannot read the secret.
+- **Rate limiting** (`POST /auth/login`, `/auth/device/start`, `/auth/device/token`) trusts the last `X-Forwarded-For` entry **only** when `X-LiteBin-Proxy` matches (constant-time). Otherwise, `X-Forwarded-For` is ignored and attempts are limited by the TCP peer IP.
+- **Waker routing** (`waker_intercept` and fallback wake handling) rejects non-platform `Host:` requests without a valid `X-LiteBin-Proxy` header (`403 Forbidden`), so containers cannot wake or proxy into other projects (including isolated multi-service compose networks) via the orchestrator.
+
+**Rotating the secret.** It never changes on its own. If it may have leaked (database backups contain it), delete it and restart the orchestrator, which creates a new one:
+
+```bash
+docker stop litebin-orchestrator
+docker run --rm --volumes-from litebin-orchestrator alpine sh -c \
+  "apk add -q sqlite && sqlite3 /app/data/litebin.db \"DELETE FROM settings WHERE key='proxy_secret'\""
+docker start litebin-orchestrator
+```
+
+The rotation is done once the orchestrator logs `startup route sync complete`. Do not restart Caddy: it would lose its app routes until the next sync.
+
+Note that this protects the **orchestrator**, not single-service app-to-app traffic:
+- **Multi-service compose projects** each run on their own `litebin-{project_id}` bridge network and cannot reach each other directly.
+- **Single-service apps** share `litebin-network` (so `http://litebin-<project_id>:<port>` works directly between them). For strict tenant-to-tenant isolation on a Linux host, pair this with `DOCKER-USER` firewall rules.
+
 ---
 
 ## mTLS (Master ↔ Agent)

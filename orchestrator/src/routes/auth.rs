@@ -47,9 +47,10 @@ impl From<User> for UserResponse {
 pub async fn login(
     auth_session: AuthSession<PasswordBackend>,
     headers: axum::http::HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(creds): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
-    if !crate::rate_limit::allow(&headers, crate::rate_limit::Policy::Login) {
+    if !crate::rate_limit::allow(&headers, peer.map(|p| p.0.0), crate::rate_limit::Policy::Login) {
         tracing::warn!("login rate-limited");
         return Err(ApiError::too_many_requests("too many login attempts; retry shortly"));
     }

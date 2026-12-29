@@ -26,6 +26,7 @@ pub struct CloudflareDnsRouter {
     pub(super) node_clients: Arc<DashMap<String, Arc<reqwest::Client>>>,
     pub(super) db: SqlitePool,
     pub(super) config: Arc<Config>,
+    pub(super) proxy_secret: Option<String>,
 }
 
 impl CloudflareDnsRouter {
@@ -36,7 +37,12 @@ impl CloudflareDnsRouter {
         db: SqlitePool,
         config: Arc<Config>,
     ) -> Self {
-        Self { cloudflare, master_caddy, node_clients, db, config }
+        Self { cloudflare, master_caddy, node_clients, db, config, proxy_secret: None }
+    }
+
+    pub fn with_proxy_secret(mut self, secret: impl Into<String>) -> Self {
+        self.proxy_secret = Some(secret.into());
+        self
     }
 }
 
@@ -78,7 +84,7 @@ impl RoutingProvider for CloudflareDnsRouter {
 
         // Master Caddy — local projects + dashboard/API
         let local_projects = by_node.get("local").cloned().unwrap_or_default();
-        let master_config = Self::build_master_caddy_config(
+        let mut master_config = Self::build_master_caddy_config(
             &local_projects,
             domain,
             previous_domain,
@@ -86,6 +92,9 @@ impl RoutingProvider for CloudflareDnsRouter {
             dashboard_subdomain,
             poke_subdomain,
         );
+        if let Some(secret) = &self.proxy_secret {
+            litebin_common::routing::inject_proxy_secret_header(&mut master_config, orchestrator_upstream, secret);
+        }
 
         let resp = self.master_caddy.load(&master_config).await?;
 

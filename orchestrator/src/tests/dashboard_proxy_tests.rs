@@ -147,7 +147,11 @@ async fn bare_host_serves_landing_page_and_loopback_is_not_dashboard() {
     let (server, _db) = test_server_with_db_config(config_with_upstream(&stub.addr)).await;
 
     // The apex (platform domain is "localhost" in tests) serves the landing page.
-    let resp = server.get("/").add_header(HOST, "localhost").await;
+    let resp = server
+        .get("/")
+        .add_header(HOST, "localhost")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, crate::rate_limit::proxy_secret())
+        .await;
     resp.assert_status(StatusCode::OK);
     assert!(resp.text().contains("L8Bin"));
 
@@ -185,7 +189,11 @@ async fn bare_host_claimed_as_custom_domain_skips_landing_page() {
 
     // Stopped + auto-start disabled → the waker's 503 offline page, never the
     // "up and running" landing page.
-    let resp = server.get("/").add_header(HOST, "localhost").await;
+    let resp = server
+        .get("/")
+        .add_header(HOST, "localhost")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, crate::rate_limit::proxy_secret())
+        .await;
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
     assert!(!resp.text().contains("L8Bin"), "claimed apex must not serve the landing page");
 }
@@ -218,7 +226,11 @@ async fn app_subdomain_still_wakes() {
     .await
     .unwrap();
 
-    let resp = server.get("/").add_header(HOST, "my-proj.localhost").await;
+    let resp = server
+        .get("/")
+        .add_header(HOST, "my-proj.localhost")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, crate::rate_limit::proxy_secret())
+        .await;
 
     resp.assert_status(StatusCode::SERVICE_UNAVAILABLE);
 }

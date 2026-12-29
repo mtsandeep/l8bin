@@ -146,6 +146,40 @@ pub trait RoutingProvider: Send + Sync {
 
 // ── Master Proxy Router (Mode A) ──────────────────────────────────────────────
 
+/// Header set by Caddy on routes targeting the orchestrator.
+pub const PROXY_SECRET_HEADER: &str = "X-LiteBin-Proxy";
+
+/// Overwrite [`PROXY_SECRET_HEADER`] on every `reverse_proxy` handler dialing `orchestrator_upstream`.
+pub fn inject_proxy_secret_header(config: &mut Value, orchestrator_upstream: &str, secret: &str) {
+    match config {
+        Value::Object(map) => {
+            let is_orch_proxy = map.get("handler").and_then(Value::as_str) == Some("reverse_proxy")
+                && map.get("upstreams").and_then(Value::as_array).is_some_and(|upstreams| {
+                    upstreams.iter().any(|u| u.get("dial").and_then(Value::as_str) == Some(orchestrator_upstream))
+                });
+            if is_orch_proxy {
+                let headers = map.entry("headers").or_insert_with(|| json!({}));
+                let req = headers.as_object_mut().map(|h| h.entry("request").or_insert_with(|| json!({})));
+                if let Some(set) =
+                    req.and_then(Value::as_object_mut).map(|r| r.entry("set").or_insert_with(|| json!({})))
+                    && let Some(set_obj) = set.as_object_mut()
+                {
+                    set_obj.insert(PROXY_SECRET_HEADER.to_string(), json!([secret]));
+                }
+            }
+            for value in map.values_mut() {
+                inject_proxy_secret_header(value, orchestrator_upstream, secret);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                inject_proxy_secret_header(item, orchestrator_upstream, secret);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Routes all traffic through the master node's Caddy.
 /// Handles TLS termination, On-Demand TLS, custom domains, and www redirects.
 pub struct MasterProxyRouter {
@@ -153,11 +187,17 @@ pub struct MasterProxyRouter {
     /// Path to CA cert inside the Caddy container (e.g. "/certs/ca.pem").
     /// Used to verify TLS connections to remote agent Caddys.
     ca_cert_path: String,
+    proxy_secret: Option<String>,
 }
 
 impl MasterProxyRouter {
     pub fn new(caddy: CaddyClient, ca_cert_path: String) -> Self {
-        Self { caddy, ca_cert_path }
+        Self { caddy, ca_cert_path, proxy_secret: None }
+    }
+
+    pub fn with_proxy_secret(mut self, secret: impl Into<String>) -> Self {
+        self.proxy_secret = Some(secret.into());
+        self
     }
 
     fn build_config(
@@ -497,7 +537,7 @@ impl RoutingProvider for MasterProxyRouter {
         poke_subdomain: &str,
         _sync_dns: bool,
     ) -> anyhow::Result<()> {
-        let config = self.build_config(
+        let mut config = self.build_config(
             projects,
             domain,
             previous_domain,
@@ -508,6 +548,10 @@ impl RoutingProvider for MasterProxyRouter {
 
         tracing::info!(route_count = projects.len(), "syncing caddy config (master proxy)");
         tracing::debug!(config = %serde_json::to_string_pretty(&config).unwrap_or_default(), "caddy config payload");
+
+        if let Some(secret) = &self.proxy_secret {
+            inject_proxy_secret_header(&mut config, orchestrator_upstream, secret);
+        }
 
         let resp = self.caddy.load(&config).await?;
 
@@ -645,5 +689,45 @@ mod tests {
 
         assert_eq!(dial("plain-app.example.com"), "litebin-plain-app.web:80");
         assert_eq!(dial("myapp-edit-1a2b.example.com"), "litebin-orchestrator:5080");
+    }
+
+    #[test]
+    fn injects_proxy_secret_only_on_orchestrator_upstreams() {
+        let router = MasterProxyRouter::new(CaddyClient::new("http://127.0.0.1:2019"), String::new());
+        let project = ProjectRoute {
+            project_id: "plain-app".into(),
+            upstream: "litebin-orchestrator:5080".into(),
+            subdomain_host: "plain-app.example.com".into(),
+            custom_domain: None,
+            node_id: Some("local".into()),
+            node_public_ip: None,
+            host_rewrite: None,
+            upstream_tls: false,
+            container_upstream: Some("litebin-plain-app:80".into()),
+            gatekeeper: false,
+            custom_routes: vec![],
+        };
+        let mut config =
+            router.build_config(&[project], "example.com", None, "litebin-orchestrator:5080", "l8bin", "poke");
+        inject_proxy_secret_header(&mut config, "litebin-orchestrator:5080", "secret-123");
+
+        let routes = config["apps"]["http"]["servers"]["srv0"]["routes"].as_array().unwrap();
+        let proxy_for = |host: &str| {
+            routes.iter().find(|r| r["match"][0]["host"] == json!([host])).unwrap()["handle"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["handler"] == "reverse_proxy")
+                .unwrap()
+        };
+
+        assert_eq!(
+            proxy_for("l8bin.example.com")["headers"]["request"]["set"][PROXY_SECRET_HEADER],
+            json!(["secret-123"])
+        );
+        assert!(
+            proxy_for("plain-app.example.com").get("headers").is_none(),
+            "app upstreams must never receive the orchestrator proxy secret"
+        );
     }
 }

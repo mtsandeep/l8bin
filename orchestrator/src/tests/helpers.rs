@@ -70,6 +70,13 @@ pub async fn test_server() -> TestServer {
     test_server_with_db_config(test_config()).await.0
 }
 
+/// Unique synthetic client IP so parallel tests never share a rate-limit bucket.
+pub fn next_test_ip() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("10.250.{}.{}", (n / 250) % 250, n % 250 + 1)
+}
+
 /// Register `username` (the first account becomes the admin) and log in, so the
 /// server keeps a session cookie.
 pub async fn login(server: &TestServer, username: &str) {
@@ -77,7 +84,12 @@ pub async fn login(server: &TestServer, username: &str) {
         .post("/auth/register")
         .json(&serde_json::json!({"username": username, "password": "pass", "setup_code": TEST_SETUP_CODE}))
         .await;
-    server.post("/auth/login").json(&serde_json::json!({"username": username, "password": "pass"})).await;
+    server
+        .post("/auth/login")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, crate::rate_limit::proxy_secret())
+        .add_header("x-forwarded-for", next_test_ip())
+        .json(&serde_json::json!({"username": username, "password": "pass"}))
+        .await;
 }
 
 /// test_server() with a session for `username`.

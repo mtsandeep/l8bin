@@ -60,7 +60,12 @@ async fn bootstrap_admin_credentials_work_against_the_api() {
         panic!("a server with no users must get an admin");
     };
 
-    let resp = server.post("/auth/login").json(&json!({"username": "admin", "password": created.password})).await;
+    let resp = server
+        .post("/auth/login")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, crate::rate_limit::proxy_secret())
+        .add_header("x-forwarded-for", super::helpers::next_test_ip())
+        .json(&json!({"username": "admin", "password": created.password}))
+        .await;
     resp.assert_status(StatusCode::OK);
     let body: serde_json::Value = resp.json();
     assert_eq!(body["user"]["is_admin"], true);

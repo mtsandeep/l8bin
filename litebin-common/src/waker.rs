@@ -152,7 +152,7 @@ pub async fn proxy_request(
 async fn proxy_url(client: &reqwest::Client, method: Method, url: &str, headers: &HeaderMap, body: Bytes) -> Response {
     let mut req = client.request(method, url);
     for (name, value) in headers.iter() {
-        if is_hop_by_hop(name.as_str()) {
+        if is_hop_by_hop(name.as_str()) || name.as_str().eq_ignore_ascii_case(crate::routing::PROXY_SECRET_HEADER) {
             continue;
         }
         req = req.header(name, value);
@@ -560,6 +560,7 @@ mod tests {
         let (addr, served) = stub_upstream(&[200]).await;
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        headers.insert(crate::routing::PROXY_SECRET_HEADER, "secret-value".parse().unwrap());
         headers.insert(header::UPGRADE, "websocket".parse().unwrap());
 
         let resp = proxy_request(
@@ -578,6 +579,8 @@ mod tests {
         assert!(echoed.starts_with("post /api/items?page=2 http/1.1"), "{echoed}");
         assert!(echoed.contains("x-forwarded-for: 203.0.113.7"), "{echoed}");
         assert!(!echoed.contains("upgrade:"), "{echoed}");
+        assert!(!echoed.contains("x-litebin-proxy"), "{echoed}");
+        assert!(!echoed.contains("secret-value"), "{echoed}");
         assert!(echoed.ends_with("payload"), "{echoed}");
         assert_eq!(served.load(Ordering::Relaxed), 1);
     }

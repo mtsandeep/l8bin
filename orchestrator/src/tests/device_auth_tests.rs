@@ -162,10 +162,12 @@ async fn unknown_codes_are_not_pending_and_not_claimable() {
 #[tokio::test]
 async fn device_start_is_rate_limited_per_ip() {
     let server = test_server().await;
+    let secret = crate::rate_limit::proxy_secret();
     let ip = format!("198.51.100.{}", std::process::id() % 200 + 1);
     for i in 0..5 {
         let resp = server
             .post("/auth/device/start")
+            .add_header(litebin_common::routing::PROXY_SECRET_HEADER, secret)
             .add_header("x-forwarded-for", ip.clone())
             .json(&json!({"scope": "read"}))
             .await;
@@ -174,6 +176,7 @@ async fn device_start_is_rate_limited_per_ip() {
     }
     server
         .post("/auth/device/start")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, secret)
         .add_header("x-forwarded-for", ip.clone())
         .json(&json!({"scope": "read"}))
         .await
@@ -181,6 +184,7 @@ async fn device_start_is_rate_limited_per_ip() {
     // a different IP is unaffected
     server
         .post("/auth/device/start")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, secret)
         .add_header("x-forwarded-for", "198.51.100.222")
         .json(&json!({"scope": "read"}))
         .await
@@ -190,16 +194,19 @@ async fn device_start_is_rate_limited_per_ip() {
 #[tokio::test]
 async fn login_is_rate_limited_per_ip() {
     let server = test_server().await;
+    let secret = crate::rate_limit::proxy_secret();
     let ip = format!("203.0.113.{}", std::process::id() % 200 + 1);
     for _ in 0..10 {
         server
             .post("/auth/login")
+            .add_header(litebin_common::routing::PROXY_SECRET_HEADER, secret)
             .add_header("x-forwarded-for", ip.clone())
             .json(&json!({"username": "nobody", "password": "wrong"}))
             .await;
     }
     let resp = server
         .post("/auth/login")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, secret)
         .add_header("x-forwarded-for", ip.clone())
         .json(&json!({"username": "nobody", "password": "wrong"}))
         .await;
@@ -208,11 +215,23 @@ async fn login_is_rate_limited_per_ip() {
 }
 
 #[tokio::test]
+async fn direct_waker_request_without_proxy_secret_is_forbidden() {
+    let server = test_server().await;
+    let resp = server.get("/").add_header(axum::http::header::HOST, "other-app.localhost").await;
+    resp.assert_status(StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn login_failures_carry_a_json_reason() {
     let mut server = test_server().await;
     login(&server, "login-reason").await;
     server.clear_cookies();
-    let resp = server.post("/auth/login").json(&json!({"username": "login-reason", "password": "wrong"})).await;
+    let resp = server
+        .post("/auth/login")
+        .add_header(litebin_common::routing::PROXY_SECRET_HEADER, crate::rate_limit::proxy_secret())
+        .add_header("x-forwarded-for", super::helpers::next_test_ip())
+        .json(&json!({"username": "login-reason", "password": "wrong"}))
+        .await;
     resp.assert_status(StatusCode::UNAUTHORIZED);
     // Never says which half was wrong.
     assert_eq!(resp.json::<Value>(), json!({"error": "invalid username or password"}));
