@@ -29,6 +29,7 @@ import {
   stripProjectHostPorts,
   updateProjectSettings,
 } from '../../api';
+import ConfirmModal from '../ConfirmModal';
 import GithubMark from '../GithubMark';
 import { useToast } from '../ToastContext';
 
@@ -102,6 +103,15 @@ export default function SettingsPopover({
   const [capabilities, setCapabilities] = useState<ProjectCapabilityStatus[]>([]);
   const [capabilitiesLoading, setCapabilitiesLoading] = useState(false);
   const [capabilityActionId, setCapabilityActionId] = useState<string | null>(null);
+  // Confirm-dialog payload replacing the native confirm() calls: the action
+  // runs only after the styled modal is confirmed.
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    body: string;
+    confirmLabel: string;
+    danger?: boolean;
+    action: () => Promise<void>;
+  } | null>(null);
   const [capabilityCatalogOpen, setCapabilityCatalogOpen] = useState(false);
   const [capabilitySearch, setCapabilitySearch] = useState('');
 
@@ -208,55 +218,69 @@ export default function SettingsPopover({
     }
   };
 
-  const handleGrantCapability = async (cap: ProjectCapabilityStatus) => {
-    const recreateNote = cap.requires_recreate ? ' It applies after the next restart.' : '';
-    if (!confirm(`Grant "${cap.label}" to this project?${recreateNote}`)) return;
-    setCapabilityActionId(cap.id);
-    try {
-      const updated = await grantProjectCapabilities(project.id, [cap.id]);
-      setCapabilities(updated);
-      showToast(`Granted ${cap.label}`, 'success');
-      onRefresh();
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : 'Failed to grant capability');
-    } finally {
-      setCapabilityActionId(null);
-    }
+  const handleGrantCapability = (cap: ProjectCapabilityStatus) => {
+    setPendingConfirm({
+      title: `Grant "${cap.label}"?`,
+      body: cap.requires_recreate ? 'It applies after the next restart.' : '',
+      confirmLabel: 'Grant',
+      action: async () => {
+        setCapabilityActionId(cap.id);
+        try {
+          const updated = await grantProjectCapabilities(project.id, [cap.id]);
+          setCapabilities(updated);
+          showToast(`Granted ${cap.label}`, 'success');
+          onRefresh();
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : 'Failed to grant capability');
+        } finally {
+          setCapabilityActionId(null);
+        }
+      },
+    });
   };
 
-  const handleRevokeCapability = async (cap: ProjectCapabilityStatus) => {
-    if (!confirm(`Revoke "${cap.label}" from this project?`)) return;
-    setCapabilityActionId(cap.id);
-    try {
-      const updated = await revokeProjectCapability(project.id, cap.id);
-      setCapabilities(updated);
-      showToast(`Revoked ${cap.label}`, 'success');
-      onRefresh();
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : 'Failed to revoke capability');
-    } finally {
-      setCapabilityActionId(null);
-    }
+  const handleRevokeCapability = (cap: ProjectCapabilityStatus) => {
+    setPendingConfirm({
+      title: `Revoke "${cap.label}"?`,
+      body: `The capability is removed from this project immediately.`,
+      confirmLabel: 'Revoke',
+      danger: true,
+      action: async () => {
+        setCapabilityActionId(cap.id);
+        try {
+          const updated = await revokeProjectCapability(project.id, cap.id);
+          setCapabilities(updated);
+          showToast(`Revoked ${cap.label}`, 'success');
+          onRefresh();
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : 'Failed to revoke capability');
+        } finally {
+          setCapabilityActionId(null);
+        }
+      },
+    });
   };
 
-  const handleStripHostPorts = async () => {
-    if (
-      !confirm(
-        'Remove all host port bindings from this compose? Services stay reachable inside the project — nothing outside the stack connects to those ports anyway.',
-      )
-    )
-      return;
-    setCapabilityActionId('raw-ports');
-    try {
-      const updated = await stripProjectHostPorts(project.id);
-      setCapabilities(updated);
-      showToast('Host port bindings removed', 'success');
-      onRefresh();
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : 'Failed to remove host ports');
-    } finally {
-      setCapabilityActionId(null);
-    }
+  const handleStripHostPorts = () => {
+    setPendingConfirm({
+      title: 'Remove all host port bindings?',
+      body: 'Services stay reachable inside the project — nothing outside the stack connects to those ports anyway.',
+      confirmLabel: 'Remove host ports',
+      danger: true,
+      action: async () => {
+        setCapabilityActionId('raw-ports');
+        try {
+          const updated = await stripProjectHostPorts(project.id);
+          setCapabilities(updated);
+          showToast('Host port bindings removed', 'success');
+          onRefresh();
+        } catch (e) {
+          showToast(e instanceof Error ? e.message : 'Failed to remove host ports');
+        } finally {
+          setCapabilityActionId(null);
+        }
+      },
+    });
   };
 
   // Load routes when switching to routes tab
@@ -964,6 +988,21 @@ export default function SettingsPopover({
               })()
             )}
           </div>
+        )}
+        {pendingConfirm && (
+          <ConfirmModal
+            title={pendingConfirm.title}
+            body={pendingConfirm.body}
+            confirmLabel={pendingConfirm.confirmLabel}
+            danger={pendingConfirm.danger}
+            busy={capabilityActionId !== null}
+            onConfirm={() => {
+              const action = pendingConfirm.action;
+              setPendingConfirm(null);
+              action();
+            }}
+            onCancel={() => setPendingConfirm(null)}
+          />
         )}
       </div>
     </div>

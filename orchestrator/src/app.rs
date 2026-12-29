@@ -172,6 +172,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/scan", get(crate::routes::scan::scan_containers))
         .route("/scan/import", post(crate::routes::scan::import_containers))
         .route("/scan/imports", get(crate::routes::scan::import_history))
+        .route("/scan/imports/{project_id}", delete(crate::routes::scan::delete_import_history))
         .route("/scan/preview", post(crate::routes::scan::preview_import))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), auth::guard::require_admin));
 

@@ -42,6 +42,7 @@ import {
   timeAgo,
   undoImport,
 } from '../../api';
+import ConfirmModal from '../ConfirmModal';
 import GitHubRepoBrowser from '../GitHubRepoBrowser';
 import LogViewer from '../LogViewer';
 import StatusBadge from '../StatusBadge';
@@ -229,21 +230,8 @@ export default function ProjectCard({
 
   // Undo a container import: rename back, drop managed network + rows. Only
   // offered while the adopted containers are still the live ones (pre-redeploy).
-  const handleUndoImport = () => {
-    if (
-      !confirm(
-        `Undo the import of "${project.name || project.id}"?
-
-Containers are renamed back to their original names (they keep running), the managed network and the LiteBin project rows are removed. Changes made in LiteBin after the import are discarded.`,
-      )
-    )
-      return;
-    handleAction('delete', async () => {
-      const summary = await undoImport(project.id);
-      if (summary.warnings.length > 0) return summary.warnings;
-      return undefined;
-    });
-  };
+  const [showUndoConfirm, setShowUndoConfirm] = useState(false);
+  const handleUndoImport = () => setShowUndoConfirm(true);
 
   const handleActionsRedeploy = (forcePull: boolean) => {
     setShowRedeployModal(false);
@@ -946,6 +934,25 @@ Containers are renamed back to their original names (they keep running), the man
             handleAction('delete', () => deleteProject(project.id)).then(() => setShowDeleteConfirm(false))
           }
           onCancel={() => setShowDeleteConfirm(false)}
+        />
+      )}
+
+      {/* Undo-import confirm */}
+      {showUndoConfirm && (
+        <ConfirmModal
+          title={`Undo the import of "${project.name || project.id}"?`}
+          body={`Containers are renamed back to their original names (they keep running), the managed network and the LiteBin project rows are removed. Changes made in LiteBin after the import are discarded.`}
+          confirmLabel="Undo import"
+          busy={loading === 'delete'}
+          onConfirm={() => {
+            setShowUndoConfirm(false);
+            handleAction('delete', async () => {
+              const summary = await undoImport(project.id);
+              if (summary.warnings.length > 0) return summary.warnings;
+              return undefined;
+            });
+          }}
+          onCancel={() => setShowUndoConfirm(false)}
         />
       )}
 

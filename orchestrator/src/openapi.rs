@@ -171,6 +171,7 @@ use utoipa::OpenApi;
         crate::routes::scan::scan_containers,
         crate::routes::scan::import_containers,
         crate::routes::scan::import_history,
+        crate::routes::scan::delete_import_history,
         crate::routes::scan::preview_import,
         crate::routes::scan::undo_import,
         // Health
