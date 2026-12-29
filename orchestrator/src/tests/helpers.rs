@@ -150,7 +150,7 @@ pub(crate) async fn build_test_state(config: Config) -> (AppState, SqlitePool) {
         docker,
         router,
         node_clients: Arc::new(DashMap::new()),
-        disk_cache: Arc::new(DashMap::new()),
+        local_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         project_locks: Arc::new(DashMap::new()),
         wake_failures: Arc::new(DashMap::new()),
         wake_guards: Arc::new(DashMap::new()),

@@ -6,7 +6,7 @@ use futures_util::future::join_all;
 use super::super::manage::{get_node_from_db, node_is_online, sync_caddy};
 use super::helpers::{
     batch_load_services, compose_service_ports, enrich_services, inactive_project_status, make_stats_response,
-    project_container_ids,
+    select_disk_usage_container_ids, spawn_local_du_refresh, store_container_disk,
 };
 use super::types::{BatchStatsResponse, LiveStats, ServiceInfo, StatsResponse};
 use crate::AppState;
@@ -66,6 +66,28 @@ pub async fn all_project_stats(State(state): State<AppState>) -> Result<Json<Bat
     Ok(Json(resp))
 }
 
+/// Warm `stats_cache` (and trigger the initial background local `du` pass)
+/// after startup so the first browser hit skips the cold compute.
+pub fn spawn_stats_warmup(state: AppState) {
+    tokio::spawn(async move {
+        let Ok(guard) = state.stats_lock.clone().try_lock_owned() else {
+            return;
+        };
+        let _guard = guard;
+        if cached_stats(&state).is_some() {
+            return;
+        }
+        match compute_all_project_stats(&state).await {
+            Ok(fresh) => {
+                *sync::write(&state.stats_cache) = Some((Instant::now(), fresh));
+            }
+            Err(e) => {
+                tracing::warn!(status = %e.status(), error = %e, "stats: startup warmup failed");
+            }
+        }
+    });
+}
+
 fn cached_stats(state: &AppState) -> Option<(Instant, BatchStatsResponse)> {
     sync::read(&state.stats_cache).clone()
 }
@@ -112,12 +134,16 @@ async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsRespons
         std::collections::HashMap::new();
     // Stopped local projects that need per-service disk lookups: (project_id, services_raw)
     let mut disk_lookups: Vec<(String, ServicesRaw)> = Vec::new();
-    let mut local_du_budget = super::helpers::local_du_budget_per_poll(projects.len());
+    // Stopped remote projects grouped by node so they share the single batch-volume-usage call.
+    let mut stopped_remote_by_node: std::collections::HashMap<String, Vec<(String, ServicesRaw)>> =
+        std::collections::HashMap::new();
+    // Collect missing/stale local volume names and refresh them in one background worker.
+    let mut pending_local_du: Vec<String> = Vec::new();
 
     for project in &projects {
         // Error projects join the live poll — the sync below heals their stale row.
         if !matches!(project.status, ProjectStatus::Running | ProjectStatus::Degraded | ProjectStatus::Error) {
-            let mut services_raw = services_map.get(&project.id).cloned().unwrap_or_default();
+            let services_raw = services_map.get(&project.id).cloned().unwrap_or_default();
 
             // Check if any service has a container_id for disk lookup
             let has_any_cid = services_raw.iter().any(|(_, cid)| cid.is_some());
@@ -135,28 +161,19 @@ async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsRespons
             if node_id == "local" {
                 disk_lookups.push((project.id.clone(), services_raw));
             } else {
-                super::helpers::apply_data_usage(
-                    state,
-                    &project.id,
-                    Some(node_id),
-                    &mut services_raw,
-                    Some(STATS_POLL_TIMEOUT),
-                    None,
-                )
-                .await;
-                results.push(make_stats_response(
-                    project.id.clone(),
-                    project.status.clone(),
-                    project.last_active_at,
-                    services_raw.into_iter().map(|(s, _)| s).collect(),
-                ));
+                stopped_remote_by_node.entry(node_id.to_string()).or_default().push((project.id.clone(), services_raw));
             }
             continue;
         }
 
-        // Running project — get all container IDs (multi-service aware)
-        let (container_ids, _is_multi) = project_container_ids(&state.db, project).await;
+        // Running project — reuse already batch-loaded service container IDs (no extra DB query).
         let services_raw = services_map.get(&project.id).cloned().unwrap_or_default();
+        let service_cids: Vec<Option<String>> = services_raw.iter().map(|(_, cid)| cid.clone()).collect();
+        let container_ids = select_disk_usage_container_ids(
+            project.deploy_type.as_ref(),
+            project.container_id.as_deref(),
+            &service_cids,
+        );
 
         if container_ids.is_empty() {
             results.push(make_stats_response(
@@ -176,142 +193,173 @@ async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsRespons
         }
     }
 
-    // Handle per-service disk lookups for stopped local containers
     let stopped_count = disk_lookups.len();
-    for (project_id, mut services_raw) in disk_lookups {
-        super::helpers::apply_data_usage(state, &project_id, None, &mut services_raw, None, Some(&mut local_du_budget))
-            .await;
-        let services: Vec<ServiceInfo> = services_raw.into_iter().map(|(svc, _)| svc).collect();
-        // Use the actual project status — preserve transient/setup states
-        // and only derive stopped/degraded when the project is in a stable terminal state
-        let project_status =
-            projects.iter().find(|p| p.id == project_id).map(|p| p.status.clone()).unwrap_or(ProjectStatus::Stopped);
-        let status = inactive_project_status(project_status, &services);
-        results.push(make_stats_response(
-            project_id.clone(),
-            status,
-            last_active_map.get(&project_id).copied().flatten(),
-            services,
-        ));
-    }
+    let local_count = local_projects.len();
+    let remote_node_ids: std::collections::HashSet<String> =
+        remote_by_node.keys().chain(stopped_remote_by_node.keys()).cloned().collect();
+    let remote_count = remote_node_ids.len();
 
-    // Fetch local stats — all Docker API calls across all containers at once
-    let t2 = Instant::now();
+    // Run local Docker stats + disk lookups in parallel with remote node batch calls.
+    let t_io = Instant::now();
+    let local_fut = async {
+        let mut local_results = Vec::new();
+        let mut local_pending: Vec<String> = Vec::new();
 
-    /// (container_id, live cpu/mem triple) — None when stats collection failed.
-    type ContainerStatsEntry = (String, Option<(f64, u64, u64)>);
-
-    // Flatten all container IDs with their project context
-    let mut all_local_containers: Vec<(String, String)> = Vec::new(); // (project_id, container_id)
-    for (project_id, container_ids) in &local_projects {
-        for cid in container_ids {
-            all_local_containers.push((project_id.clone(), cid.clone()));
-        }
-    }
-
-    let container_results: Vec<ContainerStatsEntry> = join_all(all_local_containers.iter().map(|(_pid, cid)| {
-        let docker = state.docker.clone();
-        let cid = cid.clone();
-        async move {
-            let stats_res = docker.container_stats(&cid).await;
-            (cid, stats_res)
-        }
-    }))
-    .await
-    .into_iter()
-    .map(|(cid, stats_res)| match stats_res {
-        Ok(s) => (cid, Some((s.cpu_percent, s.memory_usage, s.memory_limit))),
-        Err(_) => (cid, None),
-    })
-    .collect();
-
-    // Build per-project results from container data
-    let container_running: std::collections::HashSet<String> =
-        container_results.iter().filter(|(_, r)| r.is_some()).map(|(cid, _)| cid.clone()).collect();
-
-    for (project_id, container_ids) in &local_projects {
-        let mut services_raw = services_map.get(project_id).cloned().unwrap_or_default();
-        super::helpers::apply_data_usage(state, project_id, None, &mut services_raw, None, Some(&mut local_du_budget))
-            .await;
-        let mut per_container: std::collections::HashMap<String, LiveStats> = std::collections::HashMap::new();
-        let mut stopped_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut any_running = false;
-
-        for cid in container_ids {
-            if container_running.contains(cid) {
-                any_running = true;
-                // Disk cache: use cached value or fetch in background
-                let (disk, cpu_limit) = if let Some(bytes) = state.disk_cache.get(cid) {
-                    (*bytes as f64 / (1024.0 * 1024.0 * 1024.0), None)
-                } else {
-                    // No cached disk — fetch (only on first encounter per container)
-                    match state.docker.disk_usage(cid).await {
-                        Ok(d) => {
-                            state.disk_cache.insert(cid.clone(), d.size_root_fs as i64);
-                            (d.size_root_fs as f64 / (1024.0 * 1024.0 * 1024.0), d.cpu_limit)
-                        }
-                        Err(_) => (0.0, None),
-                    }
-                };
-                // Find matching stats result
-                let (cpu, mem_usage, mem_limit) =
-                    container_results.iter().find(|(c, _)| c == cid).and_then(|(_, r)| *r).unwrap_or((0.0, 0, 0));
-                per_container.insert(cid.clone(), (cpu, mem_usage, mem_limit, disk, cpu_limit));
-            } else {
-                stopped_cids.insert(cid.clone());
-                // Cache disk for stopped containers
-                if !state.disk_cache.contains_key(cid)
-                    && let Ok(d) = state.docker.disk_usage(cid).await
-                {
-                    state.disk_cache.insert(cid.clone(), d.size_root_fs as i64);
-                }
+        // Flatten all local container IDs (running + stopped) for concurrent Docker stats/disk calls.
+        let mut running_cids: Vec<String> = Vec::new();
+        for (_, container_ids) in &local_projects {
+            for cid in container_ids {
+                running_cids.push(cid.clone());
             }
         }
+        running_cids.sort();
+        running_cids.dedup();
 
-        if !any_running {
-            let services: Vec<ServiceInfo> = services_raw
-                .into_iter()
-                .map(|(mut svc, cid)| {
-                    if let Some(container_id) = cid
-                        && let Some(bytes) = state.disk_cache.get(&container_id)
-                    {
-                        svc.disk_gb = Some(*bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        // Fetch live CPU/mem stats and (only on usage_cache miss/expiry) disk_usage concurrently.
+        let container_samples = join_all(running_cids.iter().map(|cid| {
+            let state = state.clone();
+            let cid = cid.clone();
+            async move {
+                let stats_fut = state.docker.container_stats(&cid);
+                let disk_fut = async {
+                    let rw_key = format!("local|rw|{cid}");
+                    let fs_key = format!("local|fs|{cid}");
+                    let cached = state.usage_cache.get(&rw_key).is_some_and(|e| e.at.elapsed().as_secs() < 600)
+                        && state.usage_cache.get(&fs_key).is_some_and(|e| e.at.elapsed().as_secs() < 600);
+                    if cached { None } else { state.docker.disk_usage(&cid).await.ok() }
+                };
+                let (stats_res, disk_res) = tokio::join!(stats_fut, disk_fut);
+                if let Some(ref d) = disk_res {
+                    store_container_disk(&state, "local", &cid, d.size_rw as i64, d.size_root_fs as i64);
+                }
+                (cid, stats_res.ok().map(|s| (s.cpu_percent, s.memory_usage, s.memory_limit)), disk_res)
+            }
+        }))
+        .await;
+
+        type ContainerSample = (Option<(f64, u64, u64)>, Option<litebin_common::docker::DiskUsage>);
+        let mut sample_map: std::collections::HashMap<String, ContainerSample> =
+            std::collections::HashMap::with_capacity(container_samples.len());
+        for (cid, stats_opt, disk_opt) in container_samples {
+            sample_map.insert(cid, (stats_opt, disk_opt));
+        }
+
+        // Stopped local containers: warm disk cache concurrently before apply_data_usage reads it.
+        let stopped_cids_to_inspect: Vec<String> = disk_lookups
+            .iter()
+            .flat_map(|(_, svcs)| svcs.iter().filter_map(|(_, cid)| cid.clone()))
+            .filter(|cid| {
+                let rw_key = format!("local|rw|{cid}");
+                let fs_key = format!("local|fs|{cid}");
+                !(state.usage_cache.get(&rw_key).is_some_and(|e| e.at.elapsed().as_secs() < 600)
+                    && state.usage_cache.get(&fs_key).is_some_and(|e| e.at.elapsed().as_secs() < 600))
+            })
+            .collect();
+        if !stopped_cids_to_inspect.is_empty() {
+            join_all(stopped_cids_to_inspect.into_iter().map(|cid| {
+                let state = state.clone();
+                async move {
+                    if let Ok(d) = state.docker.disk_usage(&cid).await {
+                        store_container_disk(&state, "local", &cid, d.size_rw as i64, d.size_root_fs as i64);
                     }
-                    svc
-                })
-                .collect();
-            results.push(make_stats_response(
+                }
+            }))
+            .await;
+        }
+
+        for (project_id, mut services_raw) in disk_lookups {
+            super::helpers::apply_data_usage(
+                state,
+                &project_id,
+                None,
+                &mut services_raw,
+                None,
+                Some(&mut local_pending),
+            )
+            .await;
+            let services: Vec<ServiceInfo> = services_raw.into_iter().map(|(svc, _)| svc).collect();
+            let project_status = projects
+                .iter()
+                .find(|p| p.id == project_id)
+                .map(|p| p.status.clone())
+                .unwrap_or(ProjectStatus::Stopped);
+            let status = inactive_project_status(project_status, &services);
+            local_results.push(make_stats_response(
                 project_id.clone(),
-                ProjectStatus::Stopped,
+                status,
+                last_active_map.get(&project_id).copied().flatten(),
+                services,
+            ));
+        }
+
+        for (project_id, container_ids) in &local_projects {
+            let mut services_raw = services_map.get(project_id).cloned().unwrap_or_default();
+            super::helpers::apply_data_usage(
+                state,
+                project_id,
+                None,
+                &mut services_raw,
+                None,
+                Some(&mut local_pending),
+            )
+            .await;
+            let mut per_container: std::collections::HashMap<String, LiveStats> = std::collections::HashMap::new();
+            let mut stopped_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut any_running = false;
+
+            for cid in container_ids {
+                if let Some((Some((cpu, mem_usage, mem_limit)), disk_opt)) = sample_map.get(cid) {
+                    any_running = true;
+                    let fs_bytes = state.usage_cache.get(&format!("local|fs|{cid}")).map(|e| e.bytes).unwrap_or(0);
+                    let disk = fs_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let cpu_limit = disk_opt.as_ref().and_then(|d| d.cpu_limit);
+                    per_container.insert(cid.clone(), (*cpu, *mem_usage, *mem_limit, disk, cpu_limit));
+                } else {
+                    stopped_cids.insert(cid.clone());
+                }
+            }
+
+            if !any_running {
+                let services: Vec<ServiceInfo> = services_raw.into_iter().map(|(svc, _)| svc).collect();
+                local_results.push(make_stats_response(
+                    project_id.clone(),
+                    ProjectStatus::Stopped,
+                    last_active_map.get(project_id).copied().flatten(),
+                    services,
+                ));
+                continue;
+            }
+
+            let services = enrich_services(&services_raw, &per_container, &stopped_cids);
+            local_results.push(make_stats_response(
+                project_id.clone(),
+                ProjectStatus::Running,
                 last_active_map.get(project_id).copied().flatten(),
                 services,
             ));
-            continue;
         }
 
-        let services = enrich_services(&services_raw, &per_container, &stopped_cids);
-        results.push(make_stats_response(
-            project_id.clone(),
-            ProjectStatus::Running,
-            last_active_map.get(project_id).copied().flatten(),
-            services,
-        ));
-    }
+        (local_results, local_pending)
+    };
 
-    tracing::info!(elapsed_ms = t2.elapsed().as_millis(), "stats: local docker stats");
+    let remote_fut = join_all(remote_node_ids.iter().map(|node_id| {
+        let running = remote_by_node.get(node_id).map(|v| v.as_slice()).unwrap_or(&[]);
+        let stopped = stopped_remote_by_node.get(node_id).map(|v| v.as_slice()).unwrap_or(&[]);
+        fetch_node_stats(state, node_id, running, stopped, &projects, &services_map, &last_active_map)
+    }));
 
-    // Fetch remote stats — one POST per node, in parallel. Offline nodes are
-    // skipped and their projects served from DB state.
-    let t3 = Instant::now();
-    let node_results = join_all(remote_by_node.iter().map(|(node_id, projects_containers)| {
-        fetch_node_stats(state, node_id, projects_containers, &services_map, &last_active_map)
-    }))
-    .await;
+    let ((local_results, local_pending), node_results) = tokio::join!(local_fut, remote_fut);
+    results.extend(local_results);
+    pending_local_du.extend(local_pending);
     for (node_stats, node_caddy_dirty) in node_results {
         results.extend(node_stats);
         caddy_dirty |= node_caddy_dirty;
     }
-    tracing::info!(elapsed_ms = t3.elapsed().as_millis(), "stats: remote node stats");
+
+    tracing::info!(elapsed_ms = t_io.elapsed().as_millis(), "stats: local + remote stats");
+
+    // Trigger at most one background local `du` worker for any missing/stale volumes.
+    spawn_local_du_refresh(state, pending_local_du);
 
     if caddy_dirty {
         sync_caddy(state).await;
@@ -320,8 +368,8 @@ async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsRespons
     tracing::info!(
         elapsed_ms = t_total.elapsed().as_millis(),
         projects = results.len(),
-        local = local_projects.len(),
-        remote = remote_by_node.len(),
+        local = local_count,
+        remote = remote_count,
         stopped = stopped_count,
         "stats: total"
     );
@@ -331,10 +379,13 @@ async fn compute_all_project_stats(state: &AppState) -> Result<BatchStatsRespons
 
 /// Batched stats for one remote node; offline nodes fall back to DB-only rows.
 /// Returns (responses, caddy_dirty).
+#[allow(clippy::too_many_arguments)]
 async fn fetch_node_stats(
     state: &AppState,
     node_id: &str,
     projects_containers: &[(String, Vec<String>)],
+    stopped_projects: &[(String, ServicesRaw)],
+    all_projects: &[crate::db::models::Project],
     services_map: &std::collections::HashMap<String, ServicesRaw>,
     last_active_map: &std::collections::HashMap<String, Option<i64>>,
 ) -> (Vec<StatsResponse>, bool) {
@@ -350,10 +401,26 @@ async fn fetch_node_stats(
             services_raw.into_iter().map(|(s, _)| s).collect(),
         )
     };
+    let stopped_db_only = |project_id: &str, services_raw: &ServicesRaw| {
+        let project_status = all_projects
+            .iter()
+            .find(|p| p.id == *project_id)
+            .map(|p| p.status.clone())
+            .unwrap_or(ProjectStatus::Stopped);
+        make_stats_response(
+            project_id.to_string(),
+            project_status,
+            last_active_map.get(project_id).copied().flatten(),
+            services_raw.iter().map(|(s, _)| s.clone()).collect(),
+        )
+    };
 
     if !node_is_online(&state.db, node_id).await {
         for (project_id, _) in projects_containers {
             results.push(db_only(project_id));
+        }
+        for (project_id, services_raw) in stopped_projects {
+            results.push(stopped_db_only(project_id, services_raw));
         }
         return (results, false);
     }
@@ -375,6 +442,9 @@ async fn fetch_node_stats(
             for (project_id, _) in projects_containers {
                 results.push(db_only(project_id));
             }
+            for (project_id, services_raw) in stopped_projects {
+                results.push(stopped_db_only(project_id, services_raw));
+            }
             return (results, false);
         }
     };
@@ -386,14 +456,17 @@ async fn fetch_node_stats(
             for (project_id, _) in projects_containers {
                 results.push(db_only(project_id));
             }
+            for (project_id, services_raw) in stopped_projects {
+                results.push(stopped_db_only(project_id, services_raw));
+            }
             return (results, false);
         }
     };
 
     let agent = nodes::client::AgentClient::new(client, &node, &state.config);
 
-    // Collect all scoped volume names on this node so we can fetch their cached `du`
-    // sizes in a single parallel batch call (zero per-volume HTTP round-trips).
+    // Collect all scoped volume names on this node (running + stopped) so we can fetch
+    // their cached `du` sizes in a single parallel batch call (zero per-volume HTTP round-trips).
     let mut node_volumes: Vec<String> = Vec::new();
     for (project_id, _) in projects_containers {
         let services_raw = services_map.get(project_id).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -404,17 +477,34 @@ async fn fetch_node_stats(
             }
         }
     }
+    for (project_id, services_raw) in stopped_projects {
+        let fallback = services_raw.first().map(|(s, _)| s.service_name.as_str());
+        for (scoped, _) in super::helpers::scoped_volume_list(&state.db, project_id, fallback).await {
+            if litebin_common::types::classify_volume(&scoped) != litebin_common::types::VolumeKind::AbsoluteBindMount {
+                node_volumes.push(scoped);
+            }
+        }
+    }
     node_volumes.sort();
     node_volumes.dedup();
 
-    let batch_req = litebin_common::agent_api::BatchStatsRequest { container_ids: all_container_ids };
-    let (stats_res, vol_res) = tokio::join!(agent.stats_within(&batch_req, STATS_POLL_TIMEOUT), async {
-        if node_volumes.is_empty() {
-            Ok(std::collections::HashMap::new())
-        } else {
-            agent.batch_volume_usage_within(&node_volumes, STATS_POLL_TIMEOUT).await
+    let batch_req = litebin_common::agent_api::BatchStatsRequest { container_ids: all_container_ids.clone() };
+    let (stats_res, vol_res) = tokio::join!(
+        async {
+            if all_container_ids.is_empty() {
+                Ok(Vec::new())
+            } else {
+                agent.stats_within(&batch_req, STATS_POLL_TIMEOUT).await
+            }
+        },
+        async {
+            if node_volumes.is_empty() {
+                Ok(std::collections::HashMap::new())
+            } else {
+                agent.batch_volume_usage_within(&node_volumes, STATS_POLL_TIMEOUT).await
+            }
         }
-    });
+    );
 
     if let Ok(sizes) = vol_res {
         let now = Instant::now();
@@ -438,6 +528,9 @@ async fn fetch_node_stats(
             for (project_id, _) in projects_containers {
                 results.push(db_only(project_id));
             }
+            for (project_id, services_raw) in stopped_projects {
+                results.push(stopped_db_only(project_id, services_raw));
+            }
             return (results, false);
         }
     };
@@ -460,10 +553,12 @@ async fn fetch_node_stats(
 
             container_states_by_project.entry(project_id.clone()).or_default().push((cid.to_string(), is_running));
 
-            if disk_gb > 0.0 {
+            if disk_gb > 0.0 || item.rw_bytes.is_some() {
                 // `as` saturates; disk sizes are far below i64::MAX bytes.
                 #[allow(clippy::cast_possible_truncation)]
-                state.disk_cache.insert(cid.to_string(), (disk_gb * 1024.0 * 1024.0 * 1024.0) as i64);
+                let fs_bytes = (disk_gb * 1024.0 * 1024.0 * 1024.0) as i64;
+                let rw_bytes = item.rw_bytes.unwrap_or(0) as i64;
+                store_container_disk(state, node_id, cid, rw_bytes, fs_bytes);
             }
 
             if !is_running {
@@ -495,7 +590,35 @@ async fn fetch_node_stats(
         }
     }
 
-    // Build results for each project on this node
+    let mut unused_local_pending = Vec::new();
+    // Build results for stopped remote projects using cached batch volumes.
+    for (project_id, services_raw) in stopped_projects {
+        let mut services_raw = services_raw.clone();
+        super::helpers::apply_data_usage(
+            state,
+            project_id,
+            Some(node_id),
+            &mut services_raw,
+            Some(STATS_POLL_TIMEOUT),
+            Some(&mut unused_local_pending),
+        )
+        .await;
+        let services: Vec<ServiceInfo> = services_raw.into_iter().map(|(svc, _)| svc).collect();
+        let project_status = all_projects
+            .iter()
+            .find(|p| p.id == *project_id)
+            .map(|p| p.status.clone())
+            .unwrap_or(ProjectStatus::Stopped);
+        let status = inactive_project_status(project_status, &services);
+        results.push(make_stats_response(
+            project_id.clone(),
+            status,
+            last_active_map.get(project_id).copied().flatten(),
+            services,
+        ));
+    }
+
+    // Build results for each running project on this node
     for (project_id, _) in projects_containers {
         let mut services_raw = services_map.get(project_id).cloned().unwrap_or_default();
         super::helpers::apply_data_usage(
@@ -504,7 +627,7 @@ async fn fetch_node_stats(
             Some(node_id),
             &mut services_raw,
             Some(STATS_POLL_TIMEOUT),
-            None,
+            Some(&mut unused_local_pending),
         )
         .await;
         if project_stats.contains_key(project_id) {

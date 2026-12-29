@@ -74,6 +74,7 @@ async fn live_state() -> anyhow::Result<AgentState> {
         )?),
         volume_usage_cache: Arc::new(DashMap::new()),
         volume_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        container_disk_cache: Arc::new(DashMap::new()),
     })
 }
 

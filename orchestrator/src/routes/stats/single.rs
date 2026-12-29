@@ -52,15 +52,17 @@ pub async fn project_stats(
     // Load services for this project (after sync so services are fresh)
     let mut services_raw =
         batch_load_services(&state.db, std::slice::from_ref(&project_id)).await.remove(&project_id).unwrap_or_default();
+    let mut pending_local_du = Vec::new();
     super::helpers::apply_data_usage(
         &state,
         &project_id,
         if node_id == "local" { None } else { Some(&node_id) },
         &mut services_raw,
         None,
-        None,
+        Some(&mut pending_local_du),
     )
     .await;
+    super::helpers::spawn_local_du_refresh(&state, pending_local_du);
 
     if project.status != ProjectStatus::Running {
         return Ok(Json(make_stats_response(
@@ -162,13 +164,13 @@ pub async fn project_disk_usage(
     let mut total: i64 = 0;
     for (scoped, _) in volumes {
         if litebin_common::types::classify_volume(&scoped) != litebin_common::types::VolumeKind::AbsoluteBindMount
-            && let Some(bytes) = super::helpers::volume_bytes(&state, node, &scoped, None, None).await
+            && let Some(bytes) = super::helpers::volume_bytes(&state, node, &scoped, None).await
         {
             total += bytes;
         }
     }
     for cid in load_project_container_ids(&state.db, &project).await.unwrap_or_default() {
-        if let Some((_, root_fs)) = super::helpers::container_disk(&state, node, &cid, None).await {
+        if let Some((_, root_fs)) = super::helpers::container_disk(&state, node, &cid, None, true).await {
             total += root_fs;
         }
     }

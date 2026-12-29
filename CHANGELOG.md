@@ -27,6 +27,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Faster cold `/projects/stats`** — volume `du` checks now run in the background (matching the agent), duplicate disk and DB lookups are removed, local and remote stats run in parallel, the agent caches container disk usage, and `stats_cache` warms on startup so the initial call doesn't stall for several seconds.
 - **Import review shows what you're getting into** — a kept / converted / consent split: every group stored as a reconstruction is labeled "converted to compose" with the per-container `docker run` settings LiteBin cannot carry listed (`--privileged`, `--sysctls`, `--user`, custom networks…), the confirm step shows them before import, and the docs promise only the verified carry set.
 - **Faster project lists** — `GET /projects` and `GET /project-backup/projects` load the per-project lookups in one batch of queries per request instead of per project.
 - **Cached `/system/stats`** — serves a stale-while-revalidate cache with 10-minute disk sampling; the dashboard polls it every 12 s.

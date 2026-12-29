@@ -123,6 +123,7 @@ async fn main() -> Result<()> {
         upload_store: upload_store.clone(),
         volume_usage_cache: Arc::new(DashMap::new()),
         volume_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        container_disk_cache: Arc::new(DashMap::new()),
     };
 
     // Push persisted Caddy config on startup (so routes exist immediately)

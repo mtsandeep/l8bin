@@ -84,20 +84,33 @@ pub async fn batch_container_stats(
     State(state): State<AgentState>,
     Json(req): Json<BatchStatsRequest>,
 ) -> impl IntoResponse {
+    const DISK_TTL_SECS: u64 = 600;
     let handles: Vec<_> = req
         .container_ids
         .into_iter()
         .map(|id| {
             let docker = state.docker.clone();
+            let disk_cache = state.container_disk_cache.clone();
             tokio::spawn(async move {
-                // Check running state
-                let is_running = docker.is_container_running(&id).await.unwrap_or(false);
-                if !is_running {
-                    let disk = docker.disk_usage(&id).await.unwrap_or(litebin_common::docker::DiskUsage {
+                let disk_fut = async {
+                    if let Some(entry) = disk_cache.get(&id)
+                        && entry.1.elapsed().as_secs() < DISK_TTL_SECS
+                    {
+                        return entry.0.clone();
+                    }
+                    let disk = docker.disk_usage(&id).await.unwrap_or(DiskUsage {
                         size_rw: 0,
                         size_root_fs: 0,
                         cpu_limit: None,
                     });
+                    disk_cache.insert(id.clone(), (disk.clone(), std::time::Instant::now()));
+                    disk
+                };
+
+                // Check running state
+                let is_running = docker.is_container_running(&id).await.unwrap_or(false);
+                if !is_running {
+                    let disk = disk_fut.await;
                     return ContainerStatsResponse {
                         container_id: id,
                         state: "stopped".to_string(),
@@ -112,19 +125,12 @@ pub async fn batch_container_stats(
 
                 // Fetch stats + disk in parallel
                 let stats_fut = docker.container_stats(&id);
-                let disk_fut = docker.disk_usage(&id);
-                let (stats_res, disk_res) = tokio::join!(stats_fut, disk_fut);
+                let (stats_res, disk) = tokio::join!(stats_fut, disk_fut);
 
                 let stats = stats_res.unwrap_or(litebin_common::docker::ContainerStats {
                     cpu_percent: 0.0,
                     memory_usage: 0,
                     memory_limit: 0,
-                });
-
-                let disk = disk_res.unwrap_or(litebin_common::docker::DiskUsage {
-                    size_rw: 0,
-                    size_root_fs: 0,
-                    cpu_limit: None,
                 });
 
                 ContainerStatsResponse {

@@ -81,7 +81,7 @@ async fn live_orchestrator_state() -> anyhow::Result<AppState> {
         docker: Arc::new(docker),
         router,
         node_clients: Arc::new(DashMap::new()),
-        disk_cache: Arc::new(DashMap::new()),
+        local_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         project_locks: Arc::new(DashMap::new()),
         wake_failures: Arc::new(DashMap::new()),
         wake_guards: Arc::new(DashMap::new()),
@@ -312,6 +312,7 @@ async fn live_agent_state() -> anyhow::Result<litebin_agent::AgentState> {
         )?),
         volume_usage_cache: Arc::new(DashMap::new()),
         volume_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        container_disk_cache: Arc::new(DashMap::new()),
     })
 }
 

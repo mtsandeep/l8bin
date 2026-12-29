@@ -635,6 +635,7 @@ mod wake_guard_tests {
             ),
             volume_usage_cache: Arc::new(dashmap::DashMap::new()),
             volume_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            container_disk_cache: Arc::new(dashmap::DashMap::new()),
         })
     }
 

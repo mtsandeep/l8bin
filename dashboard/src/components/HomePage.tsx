@@ -45,8 +45,38 @@ export default function HomePage() {
 
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshTimerRef = useRef<number | null>(null);
   const userMenuRefMobile = useRef<HTMLDivElement>(null);
   const userMenuRefDesktop = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    const startedAt = Date.now();
+    try {
+      await loadProjectsAndStats();
+    } finally {
+      // Tailwind's `animate-spin` is 1s per rotation; keep spinning at least 1 full turn.
+      const remaining = 1000 - (Date.now() - startedAt);
+      if (remaining > 0) {
+        refreshTimerRef.current = window.setTimeout(() => {
+          refreshTimerRef.current = null;
+          setRefreshing(false);
+        }, remaining);
+      } else {
+        setRefreshing(false);
+      }
+    }
+  };
 
   // Close user menu on outside click
   useEffect(() => {
@@ -403,11 +433,12 @@ export default function HomePage() {
             </div>
             <button
               type="button"
-              onClick={loadProjectsAndStats}
-              className="p-1.5 rounded-md text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer"
+              onClick={() => void handleRefresh()}
+              disabled={refreshing}
+              className="p-1.5 rounded-md text-slate-500 hover:text-slate-300 hover:bg-slate-800 transition-colors disabled:opacity-60 cursor-pointer"
               title="Refresh"
             >
-              <RefreshCw size={14} />
+              <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
             </button>
           </div>
         </div>

@@ -532,11 +532,24 @@ pub struct ContainerStats {
     pub memory_limit: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskUsage {
     pub size_rw: u64,           // Writable layer size (bytes written by container)
     pub size_root_fs: u64,      // Total image + writable layer
     pub cpu_limit: Option<f64>, // CPU limit from HostConfig.NanoCpus (e.g. 1.5 = 1.5 cores)
+}
+
+/// Pause between sequential background `busybox` `du` probes, scaled by host RAM
+/// (500ms on `< 1 GB` hosts, 100ms on `>= 1 GB` hosts) so cold scans never
+/// starve small VPSes of CPU or disk I/O.
+pub fn du_probe_pause() -> Duration {
+    static PAUSE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *PAUSE.get_or_init(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let total_mem_mb = sys.total_memory() / (1024 * 1024);
+        if total_mem_mb > 0 && total_mem_mb < 1024 { Duration::from_millis(500) } else { Duration::from_millis(100) }
+    })
 }
 
 pub fn is_port_ready(port: u16) -> bool {

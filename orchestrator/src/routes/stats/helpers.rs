@@ -4,23 +4,72 @@ use super::UsageEntry;
 use super::types::{LiveStats, ServiceInfo, ServiceVolumeInfo, StatsResponse};
 
 const USAGE_TTL_SECS: u64 = 600;
-/// Spread cold/expired `du` refreshes across ~10 polls.
-const DU_SPREAD_POLLS: usize = 10;
-/// Hard per-poll `du` cap on low-RAM (< 1 GB) hosts.
-const LOW_RAM_DU_MAX: usize = 3;
-/// Hard per-poll `du` cap on >= 1 GB RAM hosts.
-const DEFAULT_DU_MAX: usize = 12;
 
-/// Per-poll local `du` probe budget scaled by project count and capped by host RAM (< 1 GB vs >= 1 GB).
-pub(super) fn local_du_budget_per_poll(project_count: usize) -> usize {
-    static MAX_BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let max_budget = *MAX_BUDGET.get_or_init(|| {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_memory();
-        let total_mem_mb = sys.total_memory() / (1024 * 1024);
-        if total_mem_mb > 0 && total_mem_mb < 1024 { LOW_RAM_DU_MAX } else { DEFAULT_DU_MAX }
+/// Guard that clears an `AtomicBool` flag when dropped (even if the task panics).
+struct ResetFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for ResetFlag {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Resolve a scoped volume name to a local Docker mount argument.
+/// Relative binds (`projects/…`) must be mounted by HOST path for `du`.
+fn resolve_local_mount(state: &crate::AppState, scoped: &str) -> Option<String> {
+    match scoped.strip_prefix("projects/") {
+        Some(rest) => {
+            let host = state.docker.projects_host_dir()?;
+            Some(format!("{host}/{rest}"))
+        }
+        None => Some(scoped.to_string()),
+    }
+}
+
+/// Spawn at most one background task to refresh missing/stale local volume `du`
+/// sizes sequentially, matching the agent's `POST /volumes/batch-usage` worker.
+pub(super) fn spawn_local_du_refresh(state: &crate::AppState, mut volumes: Vec<String>) {
+    if volumes.is_empty() {
+        return;
+    }
+    if state
+        .local_du_refreshing
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    volumes.sort();
+    volumes.dedup();
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        let _reset = ResetFlag(bg_state.local_du_refreshing.clone());
+        let pause = litebin_common::docker::du_probe_pause();
+        let mut ran_any = false;
+        for scoped in volumes {
+            let key = format!("local|{scoped}");
+            if let Some(entry) = bg_state.usage_cache.get(&key)
+                && entry.at.elapsed().as_secs() < USAGE_TTL_SECS
+            {
+                continue;
+            }
+            if ran_any {
+                tokio::time::sleep(pause).await;
+            }
+            ran_any = true;
+            let fetch_res: anyhow::Result<i64> = match resolve_local_mount(&bg_state, &scoped) {
+                Some(mount) => bg_state.docker.volume_usage_bytes(&mount).await.map(|b| b as i64),
+                None => Err(anyhow::anyhow!("projects_host_dir unavailable for relative bind")),
+            };
+            let bytes = match fetch_res {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(node = "local", scoped = %scoped, error = %e, "stats: background volume_usage_bytes failed");
+                    0
+                }
+            };
+            bg_state.usage_cache.insert(key, UsageEntry { bytes, at: std::time::Instant::now(), names: None });
+        }
     });
-    project_count.div_ceil(DU_SPREAD_POLLS).clamp(1, max_budget)
 }
 
 /// Given a map of container_id -> live stats,
@@ -111,14 +160,16 @@ async fn resolved_online_agent(state: &crate::AppState, node: &str) -> Option<cr
 
 /// Per-service disk: `data_gb` = volumes + writable layer, `disk_gb` = that
 /// plus image layers (size_root_fs). Cached for 10 minutes.
-/// `timeout` bounds remote probes on the poll path; None uses method defaults.
+/// When `pending_local_du` is `Some`, volume `du` never blocks: missing/stale
+/// local volumes are queued for the background worker and remote volumes rely
+/// on the agent's `POST /volumes/batch-usage` cache.
 pub(super) async fn apply_data_usage(
     state: &crate::AppState,
     project_id: &str,
     node_id: Option<&str>,
     services: &mut [(ServiceInfo, Option<String>)],
     timeout: Option<std::time::Duration>,
-    mut du_budget: Option<&mut usize>,
+    mut pending_local_du: Option<&mut Vec<String>>,
 ) {
     let node = node_id.unwrap_or("local");
     let fallback_service = services.first().map(|(svc, _)| svc.service_name.clone());
@@ -129,7 +180,11 @@ pub(super) async fn apply_data_usage(
         if classify_volume(&scoped) == VolumeKind::AbsoluteBindMount {
             continue;
         }
-        if let Some(bytes) = volume_bytes(state, node, &scoped, timeout, du_budget.as_deref_mut()).await {
+        let bytes = match pending_local_du.as_deref_mut() {
+            Some(pending) => volume_bytes_cached(state, node, &scoped, pending),
+            None => volume_bytes(state, node, &scoped, timeout).await,
+        };
+        if let Some(bytes) = bytes {
             *per_service.entry(service_name).or_default() += bytes;
         }
     }
@@ -137,12 +192,12 @@ pub(super) async fn apply_data_usage(
     for (svc, cid) in services.iter_mut() {
         let vol = per_service.get(&svc.service_name).copied().unwrap_or(0);
         let ephemeral = match cid {
-            Some(c) => ephemeral_bytes(state, node, c, timeout).await.unwrap_or(0),
+            Some(c) => ephemeral_bytes(state, node, c, timeout, pending_local_du.as_deref_mut()).await.unwrap_or(0),
             None => 0,
         };
         svc.ephemeral_gb = Some(ephemeral as f64 / (1024.0 * 1024.0 * 1024.0));
         if let Some(cid) = cid
-            && let Some((rw, root_fs)) = container_disk(state, node, cid, timeout).await
+            && let Some((rw, root_fs)) = container_disk(state, node, cid, timeout, pending_local_du.is_none()).await
         {
             svc.data_gb = Some((vol + rw) as f64 / (1024.0 * 1024.0 * 1024.0));
             svc.disk_gb = Some((vol + root_fs + ephemeral) as f64 / (1024.0 * 1024.0 * 1024.0));
@@ -154,18 +209,23 @@ pub(super) async fn apply_data_usage(
 }
 
 /// Total bytes of a container's anonymous volumes (names cached with the same
-/// TTL as the sizes; each volume is du'd through volume_bytes).
+/// TTL as the sizes). When `pending_local_du` is `Some`, volume `du` is queued
+/// instead of blocking, and remote uncached `anonnames` are skipped to keep
+/// poll traffic strictly batched.
 async fn ephemeral_bytes(
     state: &crate::AppState,
     node: &str,
     container_id: &str,
     timeout: Option<std::time::Duration>,
+    mut pending_local_du: Option<&mut Vec<String>>,
 ) -> Option<i64> {
     let key = format!("{node}|anonnames|{container_id}");
     let names: Vec<String> = if let Some(entry) = state.usage_cache.get(&key)
         && entry.at.elapsed().as_secs() < USAGE_TTL_SECS
     {
         entry.names.clone()?
+    } else if pending_local_du.is_some() && node != "local" {
+        return None;
     } else {
         let names = fetch_anon_names(state, node, container_id, timeout).await?;
         state
@@ -176,7 +236,11 @@ async fn ephemeral_bytes(
 
     let mut total = 0;
     for name in &names {
-        total += volume_bytes(state, node, name, timeout, None).await.unwrap_or(0);
+        let bytes = match pending_local_du.as_deref_mut() {
+            Some(pending) => volume_bytes_cached(state, node, name, pending),
+            None => volume_bytes(state, node, name, timeout).await,
+        };
+        total += bytes.unwrap_or(0);
     }
     Some(total)
 }
@@ -198,37 +262,41 @@ async fn fetch_anon_names(
     }
 }
 
+/// Non-blocking cache lookup for volume bytes. For local misses/expiries,
+/// queues `scoped` for the background `du` worker and returns stale (if any).
+fn volume_bytes_cached(
+    state: &crate::AppState,
+    node: &str,
+    scoped: &str,
+    pending_local_du: &mut Vec<String>,
+) -> Option<i64> {
+    let key = format!("{node}|{scoped}");
+    if let Some(entry) = state.usage_cache.get(&key) {
+        if entry.at.elapsed().as_secs() >= USAGE_TTL_SECS && node == "local" {
+            pending_local_du.push(scoped.to_string());
+        }
+        return Some(entry.bytes);
+    }
+    if node == "local" {
+        pending_local_du.push(scoped.to_string());
+    }
+    None
+}
+
 pub(super) async fn volume_bytes(
     state: &crate::AppState,
     node: &str,
     scoped: &str,
     timeout: Option<std::time::Duration>,
-    du_budget: Option<&mut usize>,
 ) -> Option<i64> {
     let key = format!("{node}|{scoped}");
-    let stale_bytes = if let Some(entry) = state.usage_cache.get(&key) {
-        if entry.at.elapsed().as_secs() < USAGE_TTL_SECS {
-            return Some(entry.bytes);
-        }
-        Some(entry.bytes)
-    } else {
-        None
-    };
-    if let Some(budget) = du_budget {
-        if *budget == 0 {
-            return stale_bytes;
-        }
-        *budget -= 1;
+    if let Some(entry) = state.usage_cache.get(&key)
+        && entry.at.elapsed().as_secs() < USAGE_TTL_SECS
+    {
+        return Some(entry.bytes);
     }
-    // Local: relative binds (`projects/…`) must be mounted by HOST path for du.
     let mount = if node == "local" {
-        match scoped.strip_prefix("projects/") {
-            Some(rest) => {
-                let host = state.docker.projects_host_dir()?;
-                format!("{host}/{rest}")
-            }
-            None => scoped.to_string(),
-        }
+        resolve_local_mount(state, scoped)?
     } else {
         // Agents resolve `projects/…` scoped names against their own host dir.
         scoped.to_string()
@@ -255,12 +323,22 @@ pub(super) async fn volume_bytes(
     Some(bytes)
 }
 
+/// Store container writable-layer and rootfs byte sizes in `usage_cache`.
+pub(super) fn store_container_disk(state: &crate::AppState, node: &str, container_id: &str, rw: i64, root_fs: i64) {
+    let now = std::time::Instant::now();
+    state.usage_cache.insert(format!("{node}|rw|{container_id}"), UsageEntry { bytes: rw, at: now, names: None });
+    state.usage_cache.insert(format!("{node}|fs|{container_id}"), UsageEntry { bytes: root_fs, at: now, names: None });
+}
+
 /// (writable layer, rootfs incl. image layers) for a container's host node.
+/// When `allow_remote_fetch` is false (poll path), remote cache misses return
+/// `None` instead of issuing a per-container HTTP request.
 pub(super) async fn container_disk(
     state: &crate::AppState,
     node: &str,
     container_id: &str,
     timeout: Option<std::time::Duration>,
+    allow_remote_fetch: bool,
 ) -> Option<(i64, i64)> {
     let rw_key = format!("{node}|rw|{container_id}");
     let fs_key = format!("{node}|fs|{container_id}");
@@ -272,18 +350,18 @@ pub(super) async fn container_disk(
     }
     let usage = if node == "local" {
         state.docker.disk_usage(container_id).await.ok()?
-    } else {
+    } else if allow_remote_fetch {
         let agent = resolved_online_agent(state, node).await?;
         match timeout {
             Some(t) => agent.disk_usage_within(container_id, t).await.ok()?,
             None => agent.disk_usage(container_id).await.ok()?,
         }
+    } else {
+        return None;
     };
-    let now = std::time::Instant::now();
     let rw = usage.size_rw as i64;
     let fs = usage.size_root_fs as i64;
-    state.usage_cache.insert(rw_key, UsageEntry { bytes: rw, at: now, names: None });
-    state.usage_cache.insert(fs_key, UsageEntry { bytes: fs, at: now, names: None });
+    store_container_disk(state, node, container_id, rw, fs);
     Some((rw, fs))
 }
 

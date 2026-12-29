@@ -54,7 +54,8 @@ pub struct AppState {
     pub docker: Arc<DockerManager>,
     pub router: Arc<RwLock<Arc<dyn RoutingProvider>>>,
     pub node_clients: Arc<DashMap<String, Arc<reqwest::Client>>>,
-    pub disk_cache: Arc<DashMap<String, i64>>,
+    /// Guards background local volume `du` refresh so at most one runs at a time.
+    pub local_du_refreshing: Arc<std::sync::atomic::AtomicBool>,
     pub project_locks: Arc<DashMap<String, Arc<Semaphore>>>,
     pub wake_failures: Arc<DashMap<String, std::time::Instant>>,
     /// Single-flight wake completion guards — concurrent requests await these
@@ -394,7 +395,7 @@ async fn main() -> anyhow::Result<()> {
         docker: Arc::new(docker),
         router: router.clone(),
         node_clients,
-        disk_cache: Arc::new(DashMap::new()),
+        local_du_refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         project_locks,
         wake_failures,
         wake_guards: Arc::new(DashMap::new()),
@@ -440,6 +441,7 @@ async fn main() -> anyhow::Result<()> {
         state.docker.clone(),
         state.destination_health.clone(),
     );
+    routes::stats::spawn_stats_warmup(state.clone());
 
     // Export/import folders + copy-engine spool dir (host-bind mounted in prod).
     for dir in [copy_engine::exports_dir(), copy_engine::imports_dir(), copy_engine::spool_dir(&state)] {

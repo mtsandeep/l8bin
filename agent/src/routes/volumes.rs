@@ -175,7 +175,20 @@ pub async fn batch_volume_usage(
     {
         let bg_state = state.clone();
         tokio::spawn(async move {
+            struct ResetFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ResetFlag {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _reset = ResetFlag(bg_state.volume_du_refreshing.clone());
+            let pause = litebin_common::docker::du_probe_pause();
+            let mut ran_any = false;
             for name in to_refresh {
+                if ran_any {
+                    tokio::time::sleep(pause).await;
+                }
+                ran_any = true;
                 let mount = resolve_mount(&bg_state, &name);
                 let bytes = match bg_state.docker.volume_usage_bytes(&mount).await {
                     Ok(b) => b,
@@ -186,7 +199,6 @@ pub async fn batch_volume_usage(
                 };
                 bg_state.volume_usage_cache.insert(name, (bytes, std::time::Instant::now()));
             }
-            bg_state.volume_du_refreshing.store(false, std::sync::atomic::Ordering::Release);
         });
     }
 

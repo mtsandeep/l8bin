@@ -42,6 +42,8 @@ pub struct AgentState {
     pub volume_usage_cache: Arc<DashMap<String, (u64, std::time::Instant)>>,
     /// Guards background volume `du` refresh so at most one runs at a time.
     pub volume_du_refreshing: Arc<std::sync::atomic::AtomicBool>,
+    /// Cached container `inspect(size: true)` results `(disk_usage, sampled_at)` keyed by container ID.
+    pub container_disk_cache: Arc<DashMap<String, (litebin_common::docker::DiskUsage, std::time::Instant)>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
