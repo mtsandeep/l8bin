@@ -1,0 +1,37 @@
+# demo-caddy — nested Caddy reverse proxy inside a compose stack.
+# Tests LiteBin's top-level Caddy -> inner Caddy -> backend:
+#   - inner `auto_https off` (LiteBin terminates TLS at the edge)
+#   - /compressed  : inner Caddy compresses (zstd/gzip); LiteBin should pass through untouched
+#   - /raw         : inner Caddy does NOT compress; LiteBin edge Caddy compresses it
+#   - /            : echoes X-Forwarded-* headers so you can inspect proxy forwarding
+services:
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "8105:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - backend
+
+  backend:
+    image: node:22-alpine
+    restart: unless-stopped
+    expose:
+      - "3000"
+    command:
+      - node
+      - -e
+      - |
+        const http = require('http');
+        const filler = 'demo-caddy nested proxy payload '.repeat(60); // >1KB so compression triggers
+        http.createServer((req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            proxy: 'demo-caddy',
+            path: req.url,
+            headers: req.headers,
+            filler,
+          }, null, 2));
+        }).listen(3000);

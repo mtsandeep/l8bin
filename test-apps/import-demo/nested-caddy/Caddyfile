@@ -1,0 +1,21 @@
+{
+	auto_https off
+}
+
+:80 {
+	header X-Inner-Proxy caddy
+
+	handle /compressed* {
+		encode zstd gzip
+		reverse_proxy backend:3000
+	}
+
+	handle /raw* {
+		reverse_proxy backend:3000
+	}
+
+	handle {
+		encode gzip
+		reverse_proxy backend:3000
+	}
+}

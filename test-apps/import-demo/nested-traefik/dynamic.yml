@@ -1,0 +1,44 @@
+http:
+  routers:
+    compressed:
+      rule: "PathPrefix(`/compressed`)"
+      entryPoints:
+        - web
+      middlewares:
+        - inner-compress
+        - inner-header
+      service: backend
+      priority: 20
+
+    raw:
+      rule: "PathPrefix(`/raw`)"
+      entryPoints:
+        - web
+      middlewares:
+        - inner-header
+      service: backend
+      priority: 20
+
+    default:
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - web
+      middlewares:
+        - inner-compress
+        - inner-header
+      service: backend
+      priority: 1
+
+  middlewares:
+    inner-compress:
+      compress: {}
+    inner-header:
+      headers:
+        customResponseHeaders:
+          X-Inner-Proxy: "traefik"
+
+  services:
+    backend:
+      loadBalancer:
+        servers:
+          - url: "http://backend:3000"

@@ -1,0 +1,167 @@
+# demo-complex — a richer 5-service compose stack that LiteBin imports LIVE
+# (no recreate triggers: no docker.sock, no privileged, no host networking).
+#
+# Exercises:
+#   - 2 custom bridge networks (frontend, backend)
+#   - 3 named volumes (short-form pgdata + redisdata, long-form worker_state)
+#   - 2 relative bind mounts (short-form ./site, long-form ./config/nginx.conf)
+#   - env_file (.env) + ${VAR} interpolation
+#   - depends_on with service_healthy chains (db + cache -> api -> proxy)
+#   - healthcheck, expose, tmpfs, restart, labels, logging, stop_grace_period
+services:
+  proxy:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8104}:80"
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+      - type: bind
+        source: ./config/nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    labels:
+      com.example.tier: edge
+      com.example.stack: demo-complex
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - frontend
+      - backend
+
+  api:
+    image: node:22-alpine
+    restart: unless-stopped
+    stop_grace_period: 15s
+    env_file:
+      - .env
+    environment:
+      PORT: "3000"
+      DB_HOST: db
+      CACHE_HOST: cache
+    expose:
+      - "3000"
+    command:
+      - node
+      - -e
+      - |
+        const http = require('http');
+        const msg = process.env.APP_GREETING || 'demo-complex api ok';
+        http.createServer((req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            message: msg,
+            db: process.env.DB_NAME,
+            logLevel: process.env.LOG_LEVEL,
+          }));
+        }).listen(3000);
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    labels:
+      com.example.tier: app
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - backend
+
+  worker:
+    image: alpine:3.20
+    restart: unless-stopped
+    tmpfs:
+      - /tmp
+    volumes:
+      - type: volume
+        source: worker_state
+        target: /var/lib/worker
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - WORKER_NAME=complex-worker
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          date -u +"%Y-%m-%dT%H:%M:%SZ" >> /var/lib/worker/heartbeat.log
+          echo "[worker] level=$LOG_LEVEL heartbeat recorded"
+          sleep 30
+        done
+    depends_on:
+      cache:
+        condition: service_healthy
+    labels:
+      com.example.tier: worker
+    networks:
+      - backend
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-demo}
+      POSTGRES_PASSWORD: ${DB_PASS:-demo}
+      POSTGRES_DB: ${DB_NAME:-complex_demo}
+    expose:
+      - "5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-demo} -d ${DB_NAME:-complex_demo}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    labels:
+      com.example.tier: data
+    networks:
+      - backend
+
+  cache:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    expose:
+      - "6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    labels:
+      com.example.tier: data
+    networks:
+      - backend
+
+volumes:
+  pgdata:
+  redisdata:
+  worker_state:
+
+networks:
+  frontend:
+    driver: bridge
+  backend:
+    driver: bridge

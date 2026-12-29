@@ -1,0 +1,42 @@
+# demo-traefik — nested Traefik reverse proxy inside a compose stack.
+# Uses the file provider (no /var/run/docker.sock) so LiteBin live-adopts it
+# without triggering recreate.
+#   - HTTP entrypoint only on :80 (LiteBin terminates TLS at the edge)
+#   - /compressed  : inner Traefik applies compress middleware; LiteBin should pass through untouched
+#   - /raw         : inner Traefik does NOT compress; LiteBin edge Caddy compresses it
+#   - /            : echoes X-Forwarded-* headers so you can inspect proxy forwarding
+services:
+  traefik:
+    image: traefik:v3.2
+    restart: unless-stopped
+    command:
+      - "--entrypoints.web.address=:80"
+      - "--providers.file.filename=/etc/traefik/dynamic.yml"
+      - "--log.level=INFO"
+    ports:
+      - "8106:80"
+    volumes:
+      - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
+    depends_on:
+      - backend
+
+  backend:
+    image: node:22-alpine
+    restart: unless-stopped
+    expose:
+      - "3000"
+    command:
+      - node
+      - -e
+      - |
+        const http = require('http');
+        const filler = 'demo-traefik nested proxy payload '.repeat(60); // >1KB so compression triggers
+        http.createServer((req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            proxy: 'demo-traefik',
+            path: req.url,
+            headers: req.headers,
+            filler,
+          }, null, 2));
+        }).listen(3000);
