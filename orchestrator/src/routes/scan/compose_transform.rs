@@ -2,13 +2,17 @@
 /// actual image from each running container — the same transformation `l8b ship` does.
 ///
 /// For services that have `build:` but no `image:`, we look up the container's
-/// current image (from Docker inspect) and inject it. The `build:` key is removed.
+/// current image (from docker inspect) and inject it. The `build:` key is removed.
 /// Services that already have `image:` are left untouched.
+///
+/// Returns `(yaml, warning)` — the warning is set when the original file could
+/// not be parsed: it is stored verbatim (the adoption never needed to parse
+/// it), but the first redeploy will fail on it, and the user must know.
 pub(super) fn resolve_compose_yaml(
     raw: String,
     containers: &[litebin_common::scan::ScanContainer],
     env_map: &std::collections::HashMap<String, Vec<String>>,
-) -> String {
+) -> (String, Option<String>) {
     // Build lookup maps from scan data
     let image_map: std::collections::HashMap<&str, &str> =
         containers.iter().map(|c| (c.service_name.as_str(), c.image.as_str())).collect();
@@ -57,8 +61,14 @@ pub(super) fn resolve_compose_yaml(
             match serde_yaml::from_str(&normalized) {
                 Ok(v) => v,
                 Err(e2) => {
-                    tracing::warn!(error = %e, retry_error = %e2, "resolve: failed to parse compose YAML, returning as-is");
-                    return raw;
+                    tracing::warn!(error = %e, retry_error = %e2, "resolve: failed to parse compose YAML, storing as-is");
+                    return (
+                        raw,
+                        Some(
+                            "the original compose.yaml could not be parsed — it is stored as-is and the first redeploy will fail until it is fixed"
+                                .to_string(),
+                        ),
+                    );
                 }
             }
         }
@@ -66,7 +76,7 @@ pub(super) fn resolve_compose_yaml(
 
     let services = match compose.get_mut("services").and_then(|s| s.as_mapping_mut()) {
         Some(m) => m,
-        None => return serde_yaml::to_string(&compose).unwrap_or(raw),
+        None => return (serde_yaml::to_string(&compose).unwrap_or(raw), None),
     };
 
     for (svc_key, svc_val) in services.iter_mut() {
@@ -201,7 +211,7 @@ pub(super) fn resolve_compose_yaml(
 
     record_adopted_volumes(&mut compose, containers);
 
-    serde_yaml::to_string(&compose).unwrap_or(raw)
+    (serde_yaml::to_string(&compose).unwrap_or(raw), None)
 }
 
 /// Original named Docker volumes used by the adopted containers, recorded as
@@ -445,7 +455,7 @@ mod tests {
             network_mode: None,
             labels: std::collections::BTreeMap::new(),
             recreate_reasons: vec![],
-            best_effort: vec![],
+            conversion_notes: vec![],
         }
     }
 
@@ -565,7 +575,8 @@ services:
 volumes:
   pgdata:
 "#;
-        let yaml = resolve_compose_yaml(raw.to_string(), &[c], &Default::default());
+        let (yaml, warning) = resolve_compose_yaml(raw.to_string(), &[c], &Default::default());
+        assert!(warning.is_none(), "parseable compose must not warn: {warning:?}");
         let parsed = compose_bollard::ComposeParser::parse(&yaml).expect("resolved yaml parses");
         let svc = parsed.services.get("web").expect("service present");
         let vols = svc.volumes.as_deref().expect("volumes survived");
@@ -575,5 +586,16 @@ volumes:
         // The adopted-volume block records the real names — and now the spec
         // source matches one of them.
         assert!(parsed.adopted_volume_names().contains("demo-multi_pgdata"));
+    }
+
+    /// An unparsable original compose is stored verbatim (the adoption never
+    /// needed to parse it) — but with a warning, because the first redeploy
+    /// fails on it and the user must see that up front.
+    #[test]
+    fn resolve_warns_when_the_original_compose_is_unparsable() {
+        let raw = "services:\n  web:\n    image: [broken\n".to_string();
+        let (yaml, warning) = resolve_compose_yaml(raw.clone(), &[watch_container()], &Default::default());
+        assert_eq!(yaml, raw, "unparsable compose is stored verbatim");
+        assert!(warning.is_some(), "the parse failure must surface to the user");
     }
 }

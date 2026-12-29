@@ -65,14 +65,12 @@ pub struct ScanContainer {
     /// requires consent to stop + recreate it (sanitized). Empty = adoptable.
     #[serde(default)]
     pub recreate_reasons: Vec<String>,
-    /// `docker run` settings the import does not carry — short flag notes
-    /// ("--privileged", "--sysctls (2)"). They recreate with LiteBin defaults;
-    /// the import review lists them per service. Empty = the carry set
-    /// covers everything the container uses. Display-only data: the notes
-    /// apply to the reconstructed compose (single containers, or a compose
-    /// group whose file is unreachable), not to adopt-in-place.
+    /// `docker run` settings the reconstructed compose does not carry — short
+    /// flag notes ("--privileged", "--sysctls (2)"); they recreate with
+    /// LiteBin defaults and the import review lists them per service.
+    /// Display-only: applies to the reconstructed compose, not adopt-in-place.
     #[serde(default)]
-    pub best_effort: Vec<String>,
+    pub conversion_notes: Vec<String>,
 }
 
 /// A port binding on a scanned container.

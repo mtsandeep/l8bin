@@ -193,9 +193,13 @@ pub async fn import_containers(
     let mut imported = Vec::new();
     let mut global_errors = Vec::new();
 
-    // Pre-validate: no duplicate project_ids in the batch
+    // Pre-validate the batch before any group runs: empty groups, duplicate or
+    // invalid project ids, unknown capabilities.
     let mut seen_ids = std::collections::HashSet::new();
     for group in &req.groups {
+        if group.containers.is_empty() {
+            global_errors.push(format!("group '{}' has no containers to import", group.project_id));
+        }
         if !seen_ids.insert(group.project_id.clone()) {
             global_errors.push(format!("duplicate project_id '{}' in import request", group.project_id));
         }
@@ -306,4 +310,52 @@ pub async fn import_history(
             })
             .collect(),
     ))
+}
+
+/// Remove one import-history row. Only entries whose project was deleted (and
+/// not undone) can be cleaned — undone and redeployed entries are kept for the
+/// record.
+#[utoipa::path(
+    delete,
+    path = "/scan/imports/{project_id}",
+    description = "Remove an import-history entry; only entries whose project was deleted can be removed.",
+    params(("project_id" = String, Path, description = "Project id of the history entry")),
+    responses(
+        (status = 200, description = "Entry removed"),
+        (status = 404, description = "No history entry for this project"),
+        (status = 409, description = "Entry is not deletable — the project still exists or the import was undone"),
+        (status = 401, description = "Unauthorized"),
+    ),
+    tag = "scan",
+    security(("session_auth" = []))
+)]
+pub async fn delete_import_history(
+    State(state): State<AppState>,
+    auth_session: AuthSession<PasswordBackend>,
+    axum::extract::Path(project_id): axum::extract::Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if auth_session.user().await.is_none() {
+        return Err(ApiError::unauthorized("not authenticated"));
+    }
+
+    let result = sqlx::query(
+        "DELETE FROM import_history \
+         WHERE project_id = ? AND undone_at IS NULL \
+           AND NOT EXISTS(SELECT 1 FROM projects WHERE id = ?)",
+    )
+    .bind(&project_id)
+    .bind(&project_id)
+    .execute(&state.db)
+    .await?;
+    if result.rows_affected() == 0 {
+        let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM import_history WHERE project_id = ?")
+            .bind(&project_id)
+            .fetch_optional(&state.db)
+            .await?;
+        return match exists {
+            Some(_) => Err(ApiError::conflict("only history entries whose project was deleted can be removed")),
+            None => Err(ApiError::not_found("no import history entry for this project")),
+        };
+    }
+    Ok(StatusCode::OK)
 }

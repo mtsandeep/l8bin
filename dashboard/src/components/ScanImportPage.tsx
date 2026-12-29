@@ -16,6 +16,7 @@ import {
   Search,
   Server,
   Square,
+  Trash2,
   Undo2,
   X,
   XCircle,
@@ -24,6 +25,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   DeployType,
+  deleteImportHistoryEntry,
   fetchImportHistory,
   type ImportedGroup,
   type ImportGroupPayload,
@@ -39,6 +41,7 @@ import {
 import { useNodes } from '../hooks/useNodes';
 import { useAuth } from './AuthContext';
 import CompatFindings from './CompatFindings';
+import ConfirmModal from './ConfirmModal';
 
 type Step = 'scan' | 'select' | 'review' | 'result';
 
@@ -54,22 +57,34 @@ function isBackgroundGroup(g: ScanGroup): boolean {
 }
 
 /** The import stores a reconstructed compose (docker run container, or a
- * compose group whose file is unreachable) — best-effort notes apply only
- * there; file-backed compose groups keep their own compose.yaml as-is. */
+ * compose group whose file is unreachable) — the converted-to-compose label
+ * applies to every such group; file-backed compose groups keep their own
+ * compose.yaml as-is (a plain LiteBin deploy, no import-specific caveats). */
 function isReconstructedGroup(g: ScanGroup): boolean {
   return g.deploy_type === DeployType.Image || !g.compose_file_found;
 }
 
 /** Per-container docker run settings the reconstruction does not carry. */
-function bestEffortOf(g: ScanGroup): { service: string; notes: string[] }[] {
+function conversionNotesOf(g: ScanGroup): { service: string; notes: string[] }[] {
   return g.containers
-    .filter((c) => (c.best_effort?.length ?? 0) > 0)
-    .map((c) => ({ service: c.service_name, notes: c.best_effort ?? [] }));
+    .filter((c) => (c.conversion_notes?.length ?? 0) > 0)
+    .map((c) => ({ service: c.service_name, notes: c.conversion_notes ?? [] }));
 }
+
+const CONVERTED_EXPLAINER =
+  'compose generated from the running containers — settings it does not carry fall back to LiteBin defaults on recreate';
 
 /** Preview cache key per group. */
 function previewKey(g: EditableGroup): string {
   return `${g.nodeId}:${g.originalGroup.group_key}`;
+}
+
+/** Repeated identical error texts (e.g. two groups failing on the same node)
+ * collapse to one line with an occurrence count — unique keys, less noise. */
+function errorLines(errors: string[]): [string, number][] {
+  const counts = new Map<string, number>();
+  for (const e of errors) counts.set(e, (counts.get(e) ?? 0) + 1);
+  return [...counts.entries()];
 }
 
 interface EditableGroup {
@@ -148,12 +163,19 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
   // Bumped on every rescan so a response from a previous scan can never
   // repopulate a cleared preview (stale-write guard).
   const previewGenRef = useRef(0);
-  const [historyBusy, setHistoryBusy] = useState<string | null>(null);
+  // Undo-in-progress ids — a Set so concurrent undos on different rows
+  // don't clobber each other's spinner.
+  const [historyBusy, setHistoryBusy] = useState<Set<string>>(new Set());
   const [historyError, setHistoryError] = useState('');
+  // History entry pending deletion (project was deleted) — modal confirm.
+  const [historyDelete, setHistoryDelete] = useState<string | null>(null);
 
   const loadHistory = useCallback(() => {
     fetchImportHistory()
-      .then(setHistory)
+      .then((h) => {
+        setHistory(h);
+        setHistoryError('');
+      })
       .catch((e: unknown) => setHistoryError(e instanceof Error ? e.message : 'Failed to load history'));
   }, []);
 
@@ -289,6 +311,8 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
   const selectedCount = groups.filter((g) => g.selected).length;
   // Single-container groups are imported as reconstructed Compose projects.
   const convertsSingleToCompose = groups.some((g) => g.selected && g.originalGroup.deploy_type === DeployType.Image);
+  // Selected groups whose marked services were consented to stop + recreate.
+  const anyRecreate = groups.some((g) => g.selected && g.recreateServices.length > 0);
 
   // ── Step 3: Review / Edit ──────────────────────────────────────────────────
   const startEdit = (idx: number) => {
@@ -361,15 +385,36 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
   };
 
   const undoFromHistory = async (projectId: string) => {
-    setHistoryBusy(`${projectId}:undoing`);
     setHistoryError('');
+    setHistoryBusy((s) => new Set(s).add(projectId));
     try {
       await undoImport(projectId);
     } catch (e: unknown) {
       setHistoryError(e instanceof Error ? e.message : 'Undo failed');
     } finally {
-      setHistoryBusy(null);
+      setHistoryBusy((s) => {
+        const next = new Set(s);
+        next.delete(projectId);
+        return next;
+      });
       loadHistory(); // state flips to "undone" (or stays with the error shown)
+    }
+  };
+
+  const deleteHistoryEntry = async (projectId: string) => {
+    setHistoryError('');
+    setHistoryBusy((s) => new Set(s).add(projectId));
+    try {
+      await deleteImportHistoryEntry(projectId);
+    } catch (e: unknown) {
+      setHistoryError(e instanceof Error ? e.message : 'Failed to remove history entry');
+    } finally {
+      setHistoryBusy((s) => {
+        const next = new Set(s);
+        next.delete(projectId);
+        return next;
+      });
+      loadHistory();
     }
   };
 
@@ -452,7 +497,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
               </p>
             )}
 
-            {history.length > 0 && (
+            {(history.length > 0 || historyError) && (
               <div className="w-full max-w-2xl rounded-xl border border-slate-700/60 bg-slate-900/50 text-left">
                 <div className="px-4 py-3 border-b border-slate-700/60">
                   <h3 className="text-xs font-semibold text-slate-200">Previous imports</h3>
@@ -462,7 +507,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                 </div>
                 <div className="divide-y divide-slate-800/60">
                   {history.map((h) => {
-                    const busy = historyBusy === `${h.project_id}:undoing`;
+                    const busy = historyBusy.has(h.project_id);
                     const state = !h.live
                       ? h.undone_at
                         ? {
@@ -495,6 +540,17 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                           >
                             {busy ? <Loader2 size={11} className="animate-spin" /> : <Undo2 size={11} />}
                             {busy ? 'Undoing…' : 'Undo'}
+                          </button>
+                        )}
+                        {!h.live && !h.undone_at && (
+                          <button
+                            type="button"
+                            onClick={() => setHistoryDelete(h.project_id)}
+                            disabled={busy}
+                            title="Remove this entry from Previous imports"
+                            className="p-1.5 rounded-md text-slate-500 hover:text-red-400 hover:bg-red-400/10 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            {busy ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={11} />}
                           </button>
                         )}
                       </div>
@@ -619,6 +675,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                       <code className="text-slate-300">
                         litebin-{'{project}'}.{'{service}'}
                       </code>
+                      {anyRecreate && ' — except consented groups, whose marked services are stopped and recreated'}
                     </li>
                     <li>
                       • An extra Docker network <code className="text-slate-300">litebin-{'{project}'}</code> is
@@ -642,8 +699,9 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                         <code className="text-slate-300">docker run</code> container is converted into a proper{' '}
                         <code className="text-slate-300">compose.yaml</code> built from its existing flags (image,
                         command, entrypoint, env, ports, volumes, restart, host network, labels). Anything else it uses
-                        (--privileged, --sysctls, --user, custom networks…) recreates with LiteBin&apos;s defaults —
-                        listed per service below
+                        (--privileged, --sysctls, --user, custom networks…) is not carried — those containers come back
+                        with LiteBin&apos;s defaults on recreate, marked &quot;converted to compose&quot; and listed per
+                        service below
                       </li>
                     )}
                   </ul>
@@ -688,6 +746,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                         <EditForm
                           draft={editDraft}
                           services={g.originalGroup.containers.map((c) => c.service_name)}
+                          isBackground={isBackgroundGroup(g.originalGroup)}
                           onChange={(d) => setEditDraft((prev) => ({ ...prev, ...d }))}
                           onSave={saveEdit}
                           onCancel={() => setEditingIdx(null)}
@@ -699,11 +758,6 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                               <div className="flex items-center gap-2 flex-wrap">
                                 <NodeBadge name={g.nodeName} isLocal={g.nodeId === 'local'} />
                                 <TypeChip type={g.originalGroup.deploy_type} />
-                                {g.originalGroup.compose_file_found && (
-                                  <span className="text-xs px-1.5 py-0.5 rounded bg-emerald-400/10 text-emerald-400 border border-emerald-400/20">
-                                    compose.yaml found
-                                  </span>
-                                )}
                               </div>
                               <div className="flex items-baseline gap-2">
                                 <span className="text-sm font-mono font-semibold text-slate-100">{g.projectId}</span>
@@ -728,12 +782,6 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                                 {g.originalGroup.containers.length} service
                                 {g.originalGroup.containers.length !== 1 ? 's' : ''}
                               </p>
-                              {g.originalGroup.deploy_type === DeployType.Image && (
-                                <p className="text-xs text-amber-300/80">
-                                  docker run → Compose: a compose.yaml is generated from this container&apos;s existing
-                                  flags on import, and LiteBin manages it as Compose from then on
-                                </p>
-                              )}
                               {(g.allowRawPorts || g.allowHostNetwork || g.recreateServices.length > 0) && (
                                 <div className="flex items-center gap-2 flex-wrap">
                                   {g.allowRawPorts && (
@@ -754,21 +802,26 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                                   )}
                                 </div>
                               )}
-                              {isReconstructedGroup(g.originalGroup) && bestEffortOf(g.originalGroup).length > 0 && (
+                              {isReconstructedGroup(g.originalGroup) && (
                                 <div className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5">
-                                  <p className="text-xs font-medium text-amber-400 mb-1">
-                                    Best effort — recreates with LiteBin defaults
+                                  <p className="text-xs font-medium text-amber-400 mb-1">Converted to compose</p>
+                                  <p className="text-xs leading-relaxed text-amber-300/80 mb-1">
+                                    The stored compose.yaml is generated from the running containers; settings it
+                                    doesn&apos;t carry don&apos;t survive a recreate — LiteBin&apos;s defaults apply
+                                    instead.
                                   </p>
-                                  <ul className="space-y-0.5">
-                                    {bestEffortOf(g.originalGroup).map(({ service, notes }) => (
-                                      <li
-                                        key={service}
-                                        className="text-xs leading-relaxed pl-2 border-l border-amber-500/25 text-amber-300/90"
-                                      >
-                                        {service}: {notes.join(', ')}
-                                      </li>
-                                    ))}
-                                  </ul>
+                                  {conversionNotesOf(g.originalGroup).length > 0 && (
+                                    <ul className="space-y-0.5">
+                                      {conversionNotesOf(g.originalGroup).map(({ service, notes }) => (
+                                        <li
+                                          key={service}
+                                          className="text-xs leading-relaxed pl-2 border-l border-amber-500/25 text-amber-300/90"
+                                        >
+                                          {service}: {notes.join(', ')}
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -787,7 +840,7 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                           )}
                           <ContainerTable
                             containers={g.originalGroup.containers}
-                            bestEffort={isReconstructedGroup(g.originalGroup)}
+                            converted={isReconstructedGroup(g.originalGroup)}
                           />
                           {(() => {
                             const preview = previews[previewKey(g)];
@@ -862,8 +915,10 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
                   <span className="block text-xs text-slate-500 mt-0.5">
                     An &quot;Undo import&quot; (rename back, drop the managed network and rows) stays available until
                     the first redeploy — from then on LiteBin policies (capabilities, networking, logging) apply;
-                    adopted volumes keep their original names and data, and anything not listed as kept recreates with
-                    LiteBin&apos;s defaults
+                    adopted volumes keep their original names and data, and in groups marked &quot;converted to
+                    compose&quot; the flagged settings are not in the stored compose — when those containers recreate,
+                    LiteBin&apos;s defaults apply instead
+                    {anyRecreate && ' — groups imported with restart & recreate have no undo; delete is the exit'}
                   </span>
                 </span>
               </label>
@@ -996,10 +1051,11 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
               </div>
             ))}
 
-            {importResult.errors.map((err) => (
+            {errorLines(importResult.errors).map(([err, count]) => (
               <div key={err} className="rounded-xl border border-red-500/20 bg-red-500/5 p-4">
                 <div className="flex items-start gap-2 text-sm text-red-300">
                   <XCircle size={14} className="mt-0.5 shrink-0" /> {err}
+                  {count > 1 && <span className="text-xs text-red-400/50 shrink-0">×{count}</span>}
                 </div>
               </div>
             ))}
@@ -1016,6 +1072,20 @@ export default function ScanImportPage({ onBack, onDone }: Props) {
           </div>
         )}
       </main>
+      {historyDelete && (
+        <ConfirmModal
+          title="Remove history entry?"
+          body={`Removes "${historyDelete}" from Previous imports. The project was already deleted — this only cleans the record.`}
+          confirmLabel="Remove"
+          danger
+          onConfirm={() => {
+            const id = historyDelete;
+            setHistoryDelete(null);
+            deleteHistoryEntry(id);
+          }}
+          onCancel={() => setHistoryDelete(null)}
+        />
+      )}
     </div>
   );
 }
@@ -1036,7 +1106,7 @@ function TypeChip({ type }: { type: string }) {
   );
 }
 
-function ContainerTable({ containers, bestEffort = false }: { containers: ScanContainer[]; bestEffort?: boolean }) {
+function ContainerTable({ containers, converted = false }: { containers: ScanContainer[]; converted?: boolean }) {
   return (
     <div className="border-t border-slate-700/40 px-4 py-2">
       <div className="grid grid-cols-[minmax(100px,0.15fr)_minmax(140px,1fr)_minmax(60px,0.1fr)_minmax(100px,0.2fr)_minmax(60px,0.1fr)] gap-2 px-2 pb-1.5 text-xs text-slate-600 font-medium uppercase tracking-wider">
@@ -1070,12 +1140,12 @@ function ContainerTable({ containers, bestEffort = false }: { containers: ScanCo
                   <AlertTriangle size={8} /> local
                 </span>
               )}
-              {bestEffort && (c.best_effort?.length ?? 0) > 0 && (
+              {converted && (c.conversion_notes?.length ?? 0) > 0 && (
                 <span
                   className="shrink-0 text-xs px-1 py-0.5 rounded bg-amber-400/10 text-amber-400 border border-amber-400/20"
-                  title={c.best_effort?.join(', ')}
+                  title={c.conversion_notes?.join(', ')}
                 >
-                  best effort
+                  not carried
                 </span>
               )}
             </div>
@@ -1179,24 +1249,23 @@ function GroupCard({
                 background
               </span>
             )}
-            {g.compose_file_found && (
-              <span className="text-xs px-1.5 py-0.5 rounded bg-emerald-400/10 text-emerald-400 border border-emerald-400/20">
-                compose.yaml
-              </span>
-            )}
             {g.env_file_found && (
               <span className="text-xs px-1.5 py-0.5 rounded bg-sky-400/10 text-sky-400 border border-sky-400/20">
                 .env
               </span>
             )}
-            {isReconstructedGroup(g) && bestEffortOf(g).length > 0 && (
+            {isReconstructedGroup(g) && (
               <span
                 className="text-xs px-1.5 py-0.5 rounded bg-amber-400/10 text-amber-400 border border-amber-400/20"
-                title={`${bestEffortOf(g)
-                  .map(({ service, notes }) => `${service}: ${notes.join(', ')}`)
-                  .join('\n')}`}
+                title={
+                  conversionNotesOf(g).length > 0
+                    ? conversionNotesOf(g)
+                        .map(({ service, notes }) => `${service}: ${notes.join(', ')}`)
+                        .join('\n')
+                    : CONVERTED_EXPLAINER
+                }
               >
-                best effort
+                converted to compose
               </span>
             )}
             {group.recreateServices.length > 0 && (
@@ -1206,10 +1275,10 @@ function GroupCard({
                   e.stopPropagation();
                   setExpanded(!expanded);
                 }}
-                className="text-xs px-1.5 py-0.5 rounded bg-amber-400/10 text-amber-300 border border-amber-400/20 hover:bg-amber-400/20 hover:border-amber-400/40 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 text-xs px-1.5 py-0.5 rounded bg-amber-400/10 text-amber-300 border border-amber-400/20 hover:bg-amber-400/20 hover:border-amber-400/40 transition-colors cursor-pointer"
                 title="Show what needs confirmation"
               >
-                needs confirmation
+                <AlertTriangle size={9} /> needs confirmation
               </button>
             )}
           </div>
@@ -1293,7 +1362,7 @@ function GroupCard({
           )}
 
           {/* Containers — collapsed by default */}
-          <ContainerTable containers={g.containers} bestEffort={isReconstructedGroup(g)} />
+          <ContainerTable containers={g.containers} converted={isReconstructedGroup(g)} />
         </>
       )}
     </div>
@@ -1303,12 +1372,15 @@ function GroupCard({
 function EditForm({
   draft,
   services,
+  isBackground = false,
   onChange,
   onSave,
   onCancel,
 }: {
   draft: Partial<EditableGroup>;
   services: string[];
+  /** Background projects never sleep — the backend ignores auto_stop for them. */
+  isBackground?: boolean;
   onChange: (d: Partial<EditableGroup>) => void;
   onSave: () => void;
   onCancel: () => void;
@@ -1416,25 +1488,27 @@ function EditForm({
             />
           </button>
         </label>
-        <label className="flex items-center justify-between gap-2 cursor-pointer">
-          <div>
-            <span className="text-xs text-slate-300">Sleep when idle</span>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Stop the project after 15 idle minutes and wake it on the next visit (turn off for always-on services)
-            </p>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={draft.autoStop ?? true}
-            onClick={() => onChange({ autoStop: !(draft.autoStop ?? true) })}
-            className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors cursor-pointer ${(draft.autoStop ?? true) ? 'bg-violet-500' : 'bg-slate-600'}`}
-          >
-            <span
-              className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${(draft.autoStop ?? true) ? 'translate-x-3.5' : 'translate-x-0.5'}`}
-            />
-          </button>
-        </label>
+        {!isBackground && (
+          <label className="flex items-center justify-between gap-2 cursor-pointer">
+            <div>
+              <span className="text-xs text-slate-300">Sleep when idle</span>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Stop the project after 15 idle minutes and wake it on the next visit (turn off for always-on services)
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={draft.autoStop ?? true}
+              onClick={() => onChange({ autoStop: !(draft.autoStop ?? true) })}
+              className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors cursor-pointer ${(draft.autoStop ?? true) ? 'bg-violet-500' : 'bg-slate-600'}`}
+            >
+              <span
+                className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${(draft.autoStop ?? true) ? 'translate-x-3.5' : 'translate-x-0.5'}`}
+              />
+            </button>
+          </label>
+        )}
       </div>
       <div className="flex gap-2 pt-1 justify-end">
         <button

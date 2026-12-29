@@ -28,11 +28,11 @@ export interface ScanContainer {
   image_is_local: boolean;
   /** Conditions that require stop + recreate (with consent) instead of live adoption. */
   recreate_reasons?: string[];
-  /** docker run settings the reconstruction does not carry — they recreate
-   * with LiteBin defaults (shown on the import review). Applies to
+  /** docker run settings the reconstructed compose does not carry — they
+   * recreate with LiteBin defaults (shown on the import review). Applies to
    * reconstructed groups only (docker run containers, or a compose group
    * whose file is unreachable). */
-  best_effort?: string[];
+  conversion_notes?: string[];
 }
 
 export interface ScanGroup {
@@ -135,6 +135,19 @@ export async function fetchImportHistory(): Promise<ImportHistoryEntry[]> {
   return res.json();
 }
 
+/** Remove one import-history entry — the server only allows entries whose
+ * project was deleted (409 otherwise). */
+export async function deleteImportHistoryEntry(projectId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/scan/imports/${encodeURIComponent(projectId)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(parseErrorMessage(text, 'Failed to remove history entry'));
+  }
+}
+
 export interface ImportPreviewPayload {
   node_id: string;
   project_id: string;
@@ -177,6 +190,17 @@ export async function importContainers(groups: ImportGroupPayload[]): Promise<Im
   });
   if (!res.ok) {
     const text = await res.text();
+    // Batch pre-validation failures (duplicate/invalid ids, empty groups)
+    // return 400 with an ImportResponse body instead of the usual
+    // { error } shape — surface its errors, not the raw JSON.
+    let batchErrors: string[] | null = null;
+    try {
+      const body = JSON.parse(text) as { errors?: string[] };
+      if (Array.isArray(body.errors) && body.errors.length > 0) batchErrors = body.errors;
+    } catch {
+      // Not the batch shape — fall through to the standard { error } parsing.
+    }
+    if (batchErrors) throw new Error(batchErrors.join('; '));
     throw new Error(parseErrorMessage(text, 'Import failed'));
   }
   return res.json();

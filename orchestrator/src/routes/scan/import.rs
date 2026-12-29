@@ -11,18 +11,11 @@ use super::ImportedGroup;
 use super::compose_transform::{reconstruct_compose_yaml, resolve_compose_yaml};
 
 /// Parse capability ids from an import request ("raw-ports", "host-network", …).
+/// The rule lives in litebin-common, shared with the deploy paths.
 pub(super) fn parse_capabilities(
     ids: Option<&[String]>,
 ) -> Result<Vec<litebin_common::capabilities::ProjectCapability>, String> {
-    let mut out = Vec::new();
-    for id in ids.unwrap_or_default() {
-        let cap = litebin_common::capabilities::ProjectCapability::parse(id)
-            .ok_or_else(|| format!("unknown capability '{id}'"))?;
-        if !out.contains(&cap) {
-            out.push(cap);
-        }
-    }
-    Ok(out)
+    litebin_common::capabilities::parse_capability_ids(ids.unwrap_or_default())
 }
 
 pub(super) async fn import_single_group(
@@ -391,7 +384,8 @@ pub(super) async fn import_single_group(
         remove_names.push(container_name(project_id, litebin_common::types::DOCKER_PROXY_SERVICE, None));
         if let Some(err) = recreate_error {
             warnings.push(format!(
-                "{err}; the recreated service's original container was removed and could not be replaced — start it manually"
+                "{err}; the recreated service's original container was removed and could not be replaced — \
+                 the rollback removed the stored compose and project rows with it"
             ));
         }
         match super::undo::perform_import_undo(state, project_id, node_id_for_db.as_deref(), specs, remove_names).await
@@ -578,10 +572,28 @@ pub(super) async fn capture_service_envs(
 
     let pairs: Vec<(String, Vec<String>)> = if node_id == "local" {
         let mut out = Vec::new();
+        // Image env fetched once per image: only env that differs from it is
+        // user-set — the rest re-applies from the image on recreate.
+        let mut image_envs: std::collections::HashMap<String, Option<Vec<String>>> = std::collections::HashMap::new();
         for c in services {
             match state.docker.inspect_container(&c.container_id).await {
                 Ok(inspect) => {
-                    let env = inspect.config.as_ref().and_then(|c| c.env.clone()).unwrap_or_default();
+                    let config = inspect.config.as_ref();
+                    let image = config.and_then(|cfg| cfg.image.clone()).unwrap_or_default();
+                    let image_env = match image_envs.entry(image.clone()) {
+                        std::collections::hash_map::Entry::Occupied(o) => o.get().clone(),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            let fetched =
+                                if image.is_empty() { None } else { state.docker.inspect_image_env(&image).await };
+                            v.insert(fetched.clone());
+                            fetched
+                        }
+                    };
+                    let env = litebin_common::docker::user_env_from_inspect(
+                        &config.and_then(|cfg| cfg.env.clone()).unwrap_or_default(),
+                        image_env.as_deref(),
+                        config.and_then(|cfg| cfg.hostname.as_deref()),
+                    );
                     out.push((c.service_name.clone(), env));
                 }
                 Err(e) => {
@@ -626,9 +638,10 @@ pub(super) async fn capture_service_envs(
 }
 
 /// Resolve the compose.yaml a group will be stored with: fetch the original
-/// (agent for remote nodes, host filesystem for local) when the group came from
-/// a compose file, rewrite `build:` → `image:` from the running containers and
-/// relative binds → absolute; otherwise reconstruct it from inspect data.
+/// (agent for remote nodes, filesystem or docker-socket helper for local)
+/// when the group came from a compose file, rewrite `build:` → `image:` from
+/// the running containers and relative binds → absolute; otherwise
+/// reconstruct it from inspect data.
 /// Shared by the import and the pre-import preview.
 /// Returns `(compose_yaml, env_content, warnings)`.
 pub(super) async fn resolve_group_compose(
@@ -642,9 +655,15 @@ pub(super) async fn resolve_group_compose(
     let mut warnings = Vec::new();
     if compose_file_found && let Some(dir) = compose_working_dir {
         match fetch_compose_file_from_agent(state, node_id, dir).await {
-            Ok((Some(raw), env)) => return (resolve_compose_yaml(raw, containers, env_map), env, warnings),
+            Ok((Some(raw), env)) => {
+                let (yaml, warning) = resolve_compose_yaml(raw, containers, env_map);
+                if let Some(w) = warning {
+                    warnings.push(w);
+                }
+                return (yaml, env, warnings);
+            }
             Ok((None, env)) => {
-                warnings.push("compose.yaml not readable on agent; reconstructing from inspect data".into());
+                warnings.push("compose.yaml not readable on the node; reconstructing from inspect data".into());
                 return (reconstruct_compose_yaml(containers, env_map), env, warnings);
             }
             Err(e) => {
@@ -744,11 +763,10 @@ async fn do_local_import(
     Ok((migrated, warnings))
 }
 
-/// Fetch compose.yaml and .env content for a node.
-///
-/// For **local** nodes, reads directly from the host filesystem (the orchestrator
-/// has access via the Docker socket mount). For **remote agent** nodes, asks the
-/// agent to read from its host filesystem via HTTP.
+/// Fetch compose.yaml and .env content for a node: direct filesystem read
+/// when the recorded dir is visible in this container, falling back to the
+/// docker-socket helper (local node reads here; remote nodes do the same
+/// inside their agent).
 ///
 /// Returns `(compose_yaml, env_content)` — either may be None if the file wasn't found.
 async fn fetch_compose_file_from_agent(
@@ -757,15 +775,21 @@ async fn fetch_compose_file_from_agent(
     working_dir: &str,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
     if node_id == "local" {
-        // Local node: read directly from the filesystem
+        // Local node: read directly when the recorded dir is visible in this
+        // namespace; otherwise read through a bind-mount helper over the
+        // docker socket (the daemon resolves the host path).
         let dir = std::path::Path::new(working_dir);
-        if !dir.is_absolute() || !dir.is_dir() {
-            anyhow::bail!("working dir '{}' is not an absolute path or does not exist", working_dir);
+        let compose_yaml = if dir.is_absolute() {
+            litebin_common::types::find_compose_file(dir).and_then(|name| std::fs::read_to_string(dir.join(name)).ok())
+        } else {
+            None
+        };
+        let env_content = if dir.is_absolute() { std::fs::read_to_string(dir.join(".env")).ok() } else { None };
+        if compose_yaml.is_some() {
+            return Ok((compose_yaml, env_content));
         }
-        let compose_yaml =
-            litebin_common::types::find_compose_file(dir).and_then(|name| std::fs::read_to_string(dir.join(name)).ok());
-        let env_content = std::fs::read_to_string(dir.join(".env")).ok();
-        return Ok((compose_yaml, env_content));
+        let (helper_compose, helper_env) = state.docker.read_host_compose_file(working_dir).await;
+        return Ok((helper_compose, helper_env.or(env_content)));
     }
 
     // Remote agent: fetch via HTTP

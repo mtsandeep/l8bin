@@ -682,6 +682,14 @@ impl DockerManager {
         info.config?.user
     }
 
+    /// Inspect an image and return its `ENV` (`KEY=VALUE` lines) — the base
+    /// for separating user-set container env from image-inherited. `None` on
+    /// any error or when the image has no env.
+    pub async fn inspect_image_env(&self, image_ref: &str) -> Option<Vec<String>> {
+        let info = self.docker.inspect_image(image_ref).await.ok()?;
+        info.config?.env
+    }
+
     /// Image ID and ordered layer diffIDs (`RootFS.Layers`, bottom → top).
     pub async fn inspect_image_layers(&self, image_ref: &str) -> anyhow::Result<(String, Vec<String>)> {
         let info =

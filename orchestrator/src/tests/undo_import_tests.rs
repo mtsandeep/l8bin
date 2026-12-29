@@ -240,3 +240,33 @@ async fn failed_remote_import_rollback_marks_project_degraded_not_stuck() {
     // The remote-import master copy lands under projects/{id} — drop it.
     let _ = std::fs::remove_dir_all(std::path::PathBuf::from("projects").join(project_id));
 }
+
+/// An empty group is rejected upfront with a proper 400 — not after rows,
+/// a Docker network, and a "rolled back" error.
+#[tokio::test]
+async fn empty_container_group_is_rejected_upfront() {
+    let (server, db) = logged_in_server_with_db("undo7").await;
+    let payload = serde_json::json!({
+        "groups": [{
+            "project_id": "empty-group",
+            "node_id": "local",
+            "group_key": "ghost",
+            "deploy_type": "image",
+            "compose_file_found": false,
+            "env_file_found": false,
+            "public_service": null,
+            "setup_routing": false,
+            "containers": []
+        }]
+    });
+
+    let resp = server.post("/scan/import").json(&payload).await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    let body: Value = resp.json();
+    let err = body["errors"][0].as_str().unwrap_or_default();
+    assert!(err.contains("no containers"), "error: {err}");
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = 'empty-group'").fetch_one(&db).await.unwrap();
+    assert_eq!(count, 0, "nothing may be created for an empty group");
+}

@@ -51,6 +51,9 @@ ensure_compose() {
 # 1. demo-single (standalone docker run, no compose labels)
 ensure_container "demo-single" bash "$ROOT/single/run.sh"
 
+# 1b. demo-flags (standalone docker run with typical user flags: env, labels, volume, restart)
+ensure_container "demo-flags" bash "$ROOT/single-flags/run.sh"
+
 # 2. demo-multi (3-service compose)
 ensure_compose "demo-multi" "$ROOT/multi/compose.yaml"
 

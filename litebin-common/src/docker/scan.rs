@@ -1,11 +1,27 @@
 use std::collections::{BTreeMap, HashMap};
 
-use bollard::models::{ContainerInspectResponse, MountPointTypeEnum, RestartPolicyNameEnum};
-use bollard::query_parameters::{ListContainersOptions, RenameContainerOptions};
+use bollard::models::{
+    ContainerCreateBody, ContainerInspectResponse, HostConfig, ImageConfig, MountPointTypeEnum, RestartPolicyNameEnum,
+};
+use bollard::query_parameters::{
+    CreateContainerOptions, ListContainersOptions, LogsOptions, RemoveContainerOptions, RenameContainerOptions,
+    StartContainerOptions,
+};
+use futures_util::StreamExt;
 
 use crate::types::COMPOSE_FILE_NAMES;
 
 use super::DockerManager;
+
+/// Marks transient scan helpers; the `l8b-` name prefix is what keeps them
+/// out of future scans.
+const SCAN_HELPER_LABEL: &str = "litebin.scan_helper";
+/// Output markers the read script emits before each file's content.
+const COMPOSE_MARKER: &str = "\n__L8B_COMPOSE__\n";
+const ENV_MARKER: &str = "\n__L8B_ENV__\n";
+/// Override for the helper image (defaults to this process's own image — the
+/// runtime images ship a shell, so no dedicated helper image is pulled).
+const SCAN_HELPER_IMAGE_ENV: &str = "LITEBIN_SCAN_HELPER_IMAGE";
 
 /// The container's restart policy in compose form — carried into the
 /// reconstructed compose so a recreate keeps it. Docker's default ("no") is
@@ -36,12 +52,23 @@ fn network_mode_from_inspect(inspect: &ContainerInspectResponse) -> Option<Strin
     }
 }
 
-/// `docker run` settings the reconstructed compose does not carry — the
-/// import review lists them so the user knows they recreate with LiteBin's
-/// defaults. Deliberately excludes what LiteBin overrides for every service
-/// anyway (pids limit, log rotation, capability policy): the preview's
-/// project-level Overridden finding already declares those.
-fn uncaptured_settings_from_inspect(inspect: &ContainerInspectResponse) -> Vec<String> {
+/// `docker run` settings the reconstructed compose does not carry — listed
+/// per service on the import review. Deliberately excludes what LiteBin
+/// overrides for every service anyway (pids limit, log rotation, capability
+/// policy): the preview's project-level Overridden finding already declares
+/// those.
+///
+/// Flags only genuine settings: daemon-populated defaults (Memory: 0,
+/// ShmSize: 64 MiB, IpcMode: "private"…) produce no notes; image-inherited
+/// config is suppressed by comparing against the image's own config
+/// (`image`); compose's auto-created `{project}_default` bridge is skipped
+/// (LiteBin's managed network replaces it). When the image config is
+/// unavailable the image-inherited fields stay silent rather than guessing.
+fn uncaptured_settings_from_inspect(
+    inspect: &ContainerInspectResponse,
+    image: Option<&ImageConfig>,
+    compose_project: Option<&str>,
+) -> Vec<String> {
     let mut notes = Vec::new();
     let host = inspect.host_config.as_ref();
     let config = inspect.config.as_ref();
@@ -87,22 +114,27 @@ fn uncaptured_settings_from_inspect(inspect: &ContainerInspectResponse) -> Vec<S
     {
         notes.push("--pid".to_string());
     }
+    // "" and "private" are the daemon's no-IPC-sharing defaults.
     if let Some(mode) = host.and_then(|h| h.ipc_mode.as_deref())
-        && !mode.is_empty()
+        && !matches!(mode, "" | "private")
     {
         notes.push("--ipc".to_string());
     }
+    // "label=disable" is daemon-added (e.g. with --privileged on some hosts) —
+    // not a user setting.
     if let Some(list) = host.and_then(|h| h.security_opt.as_ref())
-        && !list.is_empty()
+        && list.iter().any(|opt| opt != "label=disable")
     {
-        notes.push(format!("--security-opt ({})", list.len()));
+        let real = list.iter().filter(|opt| *opt != "label=disable").count();
+        notes.push(format!("--security-opt ({real})"));
     }
     if let Some(list) = host.and_then(|h| h.ulimits.as_ref())
         && !list.is_empty()
     {
         notes.push(format!("--ulimit ({})", list.len()));
     }
-    if host.and_then(|h| h.shm_size).is_some() {
+    // 64 MiB is the daemon's built-in /dev/shm default.
+    if host.and_then(|h| h.shm_size).is_some_and(|s| s > 0 && s != 67_108_864) {
         notes.push("--shm-size".to_string());
     }
     if host.is_some_and(|h| h.auto_remove.unwrap_or(false)) {
@@ -121,46 +153,64 @@ fn uncaptured_settings_from_inspect(inspect: &ContainerInspectResponse) -> Vec<S
     if host.is_some_and(|h| h.readonly_rootfs.unwrap_or(false)) {
         notes.push("--read-only".to_string());
     }
-    if host.and_then(|h| h.memory).is_some() {
+    if host.and_then(|h| h.memory).is_some_and(|m| m > 0) {
         notes.push("--memory".to_string());
     }
-    if host.and_then(|h| h.nano_cpus).is_some() {
+    if host.and_then(|h| h.nano_cpus).is_some_and(|n| n > 0) {
         notes.push("--cpus".to_string());
     }
-    // Custom network modes (host is carried; bridge/default are no-ops).
+    // Custom network modes. No-ops: the daemon defaults, host (carried), and
+    // compose's auto-created `{project}_default` bridge (replaced by the
+    // managed network). Docker sometimes stores a raw network id instead of
+    // a name — unrenderable noise, skipped.
+    let compose_default = compose_project.map(|p| format!("{p}_default"));
     match host.and_then(|h| h.network_mode.as_deref()) {
-        Some(mode) if !mode.is_empty() && !matches!(mode, "bridge" | "default" | "host") => {
+        Some(mode)
+            if !mode.is_empty()
+                && !matches!(mode, "bridge" | "default" | "host")
+                && compose_default.as_deref() != Some(mode)
+                && !mode.chars().all(|c| c.is_ascii_hexdigit()) =>
+        {
             notes.push(format!("--network {mode}"));
         }
         _ => {}
     }
 
-    if let Some(user) = config.and_then(|c| c.user.as_deref())
-        && !user.is_empty()
-    {
-        notes.push(format!("--user {user}"));
+    // Image-inherited config (USER, WORKDIR, HEALTHCHECK, STOPSIGNAL) applies
+    // again on recreate — only flag values that override the image's own.
+    if let Some(img) = image {
+        if overrides_image(config.and_then(|c| c.user.as_deref()), img.user.as_deref()) {
+            notes.push(format!("--user {}", config.and_then(|c| c.user.as_deref()).unwrap_or_default()));
+        }
+        if overrides_image(config.and_then(|c| c.working_dir.as_deref()), img.working_dir.as_deref()) {
+            notes.push("-w".to_string());
+        }
+        if let Some(health) = config.and_then(|c| c.healthcheck.as_ref())
+            && health.test.as_ref().is_some_and(|t| t.first().is_none_or(|first| first != "NONE"))
+            && img.healthcheck.as_ref() != Some(health)
+        {
+            notes.push("--healthcheck".to_string());
+        }
+        if overrides_image(config.and_then(|c| c.stop_signal.as_deref()), img.stop_signal.as_deref()) {
+            notes.push("--stop-signal".to_string());
+        }
     }
-    if let Some(dir) = config.and_then(|c| c.working_dir.as_deref())
-        && !dir.is_empty()
-    {
-        notes.push("-w".to_string());
-    }
-    // A declared healthcheck (["NONE"] means the image's is disabled) is not
-    // carried into the stored compose.
-    if let Some(health) = config.and_then(|c| c.healthcheck.as_ref())
-        && health.test.as_ref().is_some_and(|t| t.first().is_none_or(|first| first != "NONE"))
-    {
-        notes.push("--healthcheck".to_string());
-    }
-    if let Some(signal) = config.and_then(|c| c.stop_signal.as_deref())
-        && !signal.is_empty()
-    {
-        notes.push("--stop-signal".to_string());
-    }
+    // Stop timeout is runtime-only (--stop-timeout): the image cannot set it.
     if config.and_then(|c| c.stop_timeout).is_some() {
         notes.push("--stop-timeout".to_string());
     }
     notes
+}
+
+/// A container-level setting that overrides the image's own value — docker
+/// applies image defaults on recreate, so only genuine overrides are a loss.
+/// Empty (and "/" for directories) counts as unset on both sides.
+fn overrides_image(container: Option<&str>, image: Option<&str>) -> bool {
+    fn norm(v: Option<&str>) -> &str {
+        v.unwrap_or("").trim_end_matches('/')
+    }
+    let c = norm(container);
+    !c.is_empty() && c != norm(image)
 }
 
 /// True when a container is managed by LiteBin (project workload, stack container,
@@ -173,6 +223,97 @@ fn is_litebin_managed_container(names: &[String], labels: Option<&HashMap<String
     let is_litebin_label =
         labels.is_some_and(|l| l.contains_key("litebin.project_id") || l.contains_key("litebin.sidecar"));
     is_litebin_name || is_litebin_label
+}
+
+/// The fixed shell script the scan helper runs inside the mounted dir. Built
+/// from `COMPOSE_FILE_NAMES` so the checked names can never drift from the
+/// direct-read path. The host dir only ever appears as the mount target
+/// (`/l8b-src`) — the path itself never enters the script text.
+fn compose_read_script() -> String {
+    format!(
+        "for f in {}; do if [ -f \"/l8b-src/$f\" ]; then printf \"{}\"; cat \"/l8b-src/$f\"; break; fi; done; \
+         if [ -f /l8b-src/.env ]; then printf \"{}\"; cat /l8b-src/.env; fi",
+        COMPOSE_FILE_NAMES.join(" "),
+        COMPOSE_MARKER,
+        ENV_MARKER,
+    )
+}
+
+/// Split helper output at the markers back into `(compose_yaml, env_content)`.
+/// Content is kept verbatim — `cat` emits the file bytes exactly. A missing
+/// marker simply yields `None` for that file.
+fn parse_helper_compose_output(output: &str) -> (Option<String>, Option<String>) {
+    let Some((_, after_compose)) = output.split_once(COMPOSE_MARKER) else {
+        // No compose marker: search the whole output for the env marker only.
+        let env = output.split_once(ENV_MARKER).map(|(_, content)| content.to_string());
+        return (None, env);
+    };
+    match after_compose.split_once(ENV_MARKER) {
+        Some((compose_content, env_content)) => (Some(compose_content.to_string()), Some(env_content.to_string())),
+        None => (Some(after_compose.to_string()), None),
+    }
+}
+
+/// Keep only user-set values in the stored compose: image-inherited
+/// LABEL/CMD/ENTRYPOINT re-applies from the image, and pinning it would
+/// override newer images on recreate.
+fn strip_image_inherited(
+    cmd: Vec<String>,
+    entrypoint: Vec<String>,
+    labels: HashMap<String, String>,
+    image: Option<&ImageConfig>,
+) -> (Vec<String>, Vec<String>, BTreeMap<String, String>) {
+    let Some(image) = image else {
+        return (cmd, entrypoint, labels.into_iter().collect());
+    };
+    let cmd = if cmd == image.cmd.clone().unwrap_or_default() { Vec::new() } else { cmd };
+    let entrypoint = if entrypoint == image.entrypoint.clone().unwrap_or_default() { Vec::new() } else { entrypoint };
+    let mut labels = labels;
+    if let Some(image_labels) = image.labels.as_ref() {
+        labels.retain(|key, value| image_labels.get(key) != Some(value));
+    }
+    (cmd, entrypoint, labels.into_iter().collect())
+}
+
+/// Env a recreated service should carry: drop vars the image provides (it
+/// re-applies them; a pinned copy would override newer images) and docker's
+/// injected `HOSTNAME` (equals the runtime hostname — pinning it would embed
+/// the old container id). User-added vars and overrides stay.
+pub fn user_env_from_inspect(
+    container_env: &[String],
+    image_env: Option<&[String]>,
+    runtime_hostname: Option<&str>,
+) -> Vec<String> {
+    container_env
+        .iter()
+        .filter(|kv| {
+            let Some((key, value)) = kv.split_once('=') else { return true };
+            if key == "HOSTNAME" && Some(value) == runtime_hostname {
+                return false;
+            }
+            !image_env.is_some_and(|image| image.contains(kv))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Volumes are recorded by Docker volume NAME, not the daemon host path
+/// (`source`) — the name is what adopted-volumes and re-scoping speak, and
+/// the path couples the compose to the daemon's storage layout.
+fn scanned_volume_from_mount(m: &bollard::models::MountPoint) -> Option<crate::scan::ScannedVolume> {
+    let destination = m.destination.clone()?;
+    let volume_type = match &m.typ {
+        Some(MountPointTypeEnum::BIND) => "bind",
+        Some(MountPointTypeEnum::VOLUME) => "volume",
+        _ => "other",
+    }
+    .to_string();
+    let source = if volume_type == "volume" {
+        m.name.clone().filter(|name| !name.is_empty()).or_else(|| m.source.clone())?
+    } else {
+        m.source.clone()?
+    };
+    Some(crate::scan::ScannedVolume { source, destination, volume_type })
 }
 
 impl DockerManager {
@@ -191,7 +332,7 @@ impl DockerManager {
     /// Remaining containers are grouped by the `com.docker.compose.project` label;
     /// standalone containers (no label) each form their own single-container group.
     pub async fn scan_foreign_containers(&self) -> anyhow::Result<Vec<crate::scan::ScanGroup>> {
-        use crate::scan::{ScanContainer, ScanGroup, ScannedPort, ScannedVolume, is_local_image, sanitize_project_id};
+        use crate::scan::{ScanContainer, ScanGroup, ScannedPort, is_local_image, sanitize_project_id};
         use crate::types::DeployType;
 
         // List ALL containers (running + stopped)
@@ -209,6 +350,9 @@ impl DockerManager {
         let mut groups: HashMap<String, Vec<ScanContainer>> = HashMap::new();
         let mut group_meta: HashMap<String, (Option<String>, bool, bool, bool)> = HashMap::new();
         // group_meta: group_key → (compose_working_dir, compose_file_found, env_file_found, is_compose)
+        // Image configs, fetched once per unique image: the conversion notes
+        // flag image-config overrides, which needs the image's own values.
+        let mut image_configs: HashMap<String, Option<ImageConfig>> = HashMap::new();
 
         for id in &foreign_ids {
             let inspect = match self.docker.inspect_container(id, None).await {
@@ -219,11 +363,23 @@ impl DockerManager {
                 }
             };
 
+            let image = inspect.config.as_ref().and_then(|c| c.image.clone()).unwrap_or_default();
+            let image_config = match image_configs.entry(image.clone()) {
+                std::collections::hash_map::Entry::Occupied(o) => o.get().clone(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let fetched = if image.is_empty() {
+                        None
+                    } else {
+                        self.docker.inspect_image(&image).await.ok().and_then(|i| i.config)
+                    };
+                    v.insert(fetched.clone());
+                    fetched
+                }
+            };
+
             let raw_name = inspect.name.as_deref().unwrap_or("unknown").trim_start_matches('/').to_string();
 
             let labels = inspect.config.as_ref().and_then(|c| c.labels.as_ref()).cloned().unwrap_or_default();
-
-            let image = inspect.config.as_ref().and_then(|c| c.image.clone()).unwrap_or_default();
 
             // Cmd/Entrypoint so a reconstructed compose (no compose file on
             // disk reachable from here) can reproduce the container's command.
@@ -285,25 +441,10 @@ impl DockerManager {
             ports.sort_by_key(|p| p.internal);
 
             // Build volumes from mounts
-            let volumes: Vec<ScannedVolume> = inspect
+            let volumes: Vec<crate::scan::ScannedVolume> = inspect
                 .mounts
                 .as_ref()
-                .map(|mounts| {
-                    mounts
-                        .iter()
-                        .filter_map(|m| {
-                            let source = m.source.clone()?;
-                            let destination = m.destination.clone()?;
-                            let volume_type = match &m.typ {
-                                Some(MountPointTypeEnum::BIND) => "bind",
-                                Some(MountPointTypeEnum::VOLUME) => "volume",
-                                _ => "other",
-                            }
-                            .to_string();
-                            Some(ScannedVolume { source, destination, volume_type })
-                        })
-                        .collect()
-                })
+                .map(|mounts| mounts.iter().filter_map(scanned_volume_from_mount).collect())
                 .unwrap_or_default();
 
             let has_external_port = ports.iter().any(|p| p.external.is_some());
@@ -333,9 +474,10 @@ impl DockerManager {
                 Vec::new()
             };
 
-            // Labels are carried verbatim; the compose emission filters the
-            // reserved prefixes. `labels` stays borrowed below for group_meta.
-            let scan_labels: BTreeMap<String, String> = labels.clone().into_iter().collect();
+            // Only user-set values travel into the stored compose; `labels`
+            // stays borrowed below for group_meta.
+            let (cmd, entrypoint, scan_labels) =
+                strip_image_inherited(cmd, entrypoint, labels.clone(), image_config.as_ref());
 
             groups.entry(group_key.clone()).or_default().push(ScanContainer {
                 container_id: id.clone(),
@@ -353,7 +495,11 @@ impl DockerManager {
                 network_mode: network_mode_from_inspect(&inspect),
                 labels: scan_labels,
                 recreate_reasons,
-                best_effort: uncaptured_settings_from_inspect(&inspect),
+                conversion_notes: uncaptured_settings_from_inspect(
+                    &inspect,
+                    image_config.as_ref(),
+                    compose_project.as_deref(),
+                ),
             });
 
             // Track group metadata (only needs to be set once per group)
@@ -370,6 +516,29 @@ impl DockerManager {
                 let is_compose = compose_project.is_some();
                 (working_dir, compose_found, env_found, is_compose)
             });
+        }
+
+        // Groups whose fs check missed the compose file: this process may be a
+        // container that cannot see the recorded host dir. Read through a
+        // transient bind-mount helper; failures keep the fs answer.
+        let helper_targets: Vec<(String, String)> = group_meta
+            .iter()
+            .filter_map(|(key, (dir, found, _, _))| (!found).then(|| dir.clone().map(|d| (key.clone(), d))).flatten())
+            .collect();
+        let reads = futures_util::future::join_all(helper_targets.into_iter().map(|(key, dir)| async move {
+            let result = self.read_host_compose_file(&dir).await;
+            (key, result)
+        }))
+        .await;
+        for (key, (compose, env)) in reads {
+            if let Some(meta) = group_meta.get_mut(&key) {
+                if compose.is_some() {
+                    meta.1 = true;
+                }
+                if env.is_some() {
+                    meta.2 = true;
+                }
+            }
         }
 
         // Build final ScanGroup list
@@ -419,6 +588,108 @@ impl DockerManager {
 
         Ok(scan_groups)
     }
+
+    /// Read a compose group's original `compose.yaml` (+ `.env`) from the HOST
+    /// filesystem via a one-shot helper container that bind-mounts the
+    /// recorded directory read-only — the daemon resolves the host path even
+    /// when this process (a container) cannot see it. Runs on this process's
+    /// own image (`LITEBIN_SCAN_HELPER_IMAGE` overrides).
+    ///
+    /// Never errors: every failure returns `(None, None)` — the caller falls
+    /// back to reconstruction. A directory deleted since the containers
+    /// started is auto-created empty by the daemon and simply yields no files.
+    pub async fn read_host_compose_file(&self, host_dir: &str) -> (Option<String>, Option<String>) {
+        let host_dir = host_dir.trim();
+        if host_dir.is_empty() {
+            return (None, None);
+        }
+        let image = match std::env::var(SCAN_HELPER_IMAGE_ENV) {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => match self.self_image_name().await {
+                Some(name) => name,
+                None => {
+                    // Not running inside a container (bare-metal/dev): the
+                    // direct filesystem read already covers this case.
+                    tracing::debug!("scan: helper image unavailable, host compose read skipped");
+                    return (None, None);
+                }
+            },
+        };
+        let helper_name = format!("l8b-scan-compose-{:x}", rand::random::<u64>());
+        let body = ContainerCreateBody {
+            image: Some(image),
+            entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
+            cmd: Some(vec![compose_read_script()]),
+            labels: Some(HashMap::from([(SCAN_HELPER_LABEL.to_string(), "1".to_string())])),
+            host_config: Some(HostConfig {
+                binds: Some(vec![format!("{host_dir}:/l8b-src:ro")]),
+                network_mode: Some("none".to_string()),
+                // Read-only job: drop everything, then just the read bits —
+                // compose files may be owned by the invoking user.
+                cap_drop: Some(vec!["ALL".to_string()]),
+                cap_add: Some(vec!["DAC_OVERRIDE".to_string(), "DAC_READ_SEARCH".to_string()]),
+                security_opt: Some(vec!["no-new-privileges".to_string()]),
+                memory: Some(128 * 1024 * 1024),
+                nano_cpus: Some(500_000_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let created = match self
+            .docker
+            .create_container(Some(CreateContainerOptions { name: Some(helper_name), platform: String::new() }), body)
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(dir = %host_dir, error = %e, "scan: helper container create failed");
+                return (None, None);
+            }
+        };
+        let helper_id = created.id;
+        const HELPER_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(15);
+        let outcome: anyhow::Result<String> = async {
+            self.docker.start_container(&helper_id, None::<StartContainerOptions>).await?;
+            let deadline = tokio::time::Instant::now() + HELPER_TIMEOUT;
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!("helper timed out");
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                let info = self.docker.inspect_container(&helper_id, None).await?;
+                if !info.state.as_ref().and_then(|s| s.running).unwrap_or(false) {
+                    break;
+                }
+            }
+            let options = LogsOptions { stdout: true, stderr: true, tail: "all".to_string(), ..Default::default() };
+            let mut stream = self.docker.logs(&helper_id, Some(options));
+            let mut out = String::new();
+            while let Some(item) = stream.next().await {
+                if let Ok(log) = item {
+                    out.push_str(&String::from_utf8_lossy(&log.into_bytes()));
+                }
+            }
+            Ok(out)
+        }
+        .await;
+        let _ = self
+            .docker
+            .remove_container(&helper_id, Some(RemoveContainerOptions { force: true, v: false, link: false }))
+            .await;
+        match outcome {
+            Ok(output) => {
+                let (compose, env) = parse_helper_compose_output(&output);
+                if compose.is_none() {
+                    tracing::debug!(dir = %host_dir, "scan: no compose file in helper output");
+                }
+                (compose, env)
+            }
+            Err(e) => {
+                tracing::warn!(dir = %host_dir, error = %e, "scan: helper compose read failed");
+                (None, None)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -426,9 +697,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        is_litebin_managed_container, network_mode_from_inspect, restart_policy_from_inspect,
-        uncaptured_settings_from_inspect,
+        DockerManager, compose_read_script, is_litebin_managed_container, network_mode_from_inspect,
+        parse_helper_compose_output, restart_policy_from_inspect, scanned_volume_from_mount, strip_image_inherited,
+        uncaptured_settings_from_inspect, user_env_from_inspect,
     };
+    use crate::types::COMPOSE_FILE_NAMES;
 
     fn inspect_with(
         restart_name: Option<&str>,
@@ -490,8 +763,11 @@ mod tests {
             }
         });
         let inspect: bollard::models::ContainerInspectResponse = serde_json::from_value(raw).unwrap();
+        // An image that declares none of these — user and healthcheck are
+        // genuine overrides.
+        let image: bollard::models::ImageConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(
-            uncaptured_settings_from_inspect(&inspect),
+            uncaptured_settings_from_inspect(&inspect, Some(&image), None),
             vec![
                 "--privileged".to_string(),
                 "--cap-add (2)".to_string(),
@@ -505,28 +781,99 @@ mod tests {
     }
 
     #[test]
-    fn uncaptured_settings_skip_defaults_and_overridden_policy() {
-        // Default bridge networking, no healthcheck, an image-disabled
-        // healthcheck ("NONE"), and an unset AutoRemove produce no notes —
-        // pids/log/capability policy is the preview's Overridden finding.
+    fn uncaptured_settings_skip_daemon_defaults() {
+        // The daemon populates these for every container: Memory 0, NanoCpus 0,
+        // ShmSize 64 MiB, IpcMode "private" — and adds "label=disable" to
+        // SecurityOpt for privileged ones. None are user settings, and none
+        // may earn notes on their own.
         let raw = serde_json::json!({
-            "HostConfig": {"NetworkMode": "bridge"},
-            "Config": {"Healthcheck": {"Test": ["NONE"]}}
+            "HostConfig": {
+                "NetworkMode": "bridge",
+                "Memory": 0,
+                "NanoCpus": 0,
+                "ShmSize": 67108864,
+                "IpcMode": "private",
+                "Privileged": true,
+                "SecurityOpt": ["label=disable"]
+            },
+            "Config": {"WorkingDir": "/"}
         });
         let inspect: bollard::models::ContainerInspectResponse = serde_json::from_value(raw).unwrap();
-        assert!(uncaptured_settings_from_inspect(&inspect).is_empty());
+        // Image config unknown → image-inherited fields stay silent; the
+        // daemon-added label=disable does not count as --security-opt.
+        assert_eq!(uncaptured_settings_from_inspect(&inspect, None, None), vec!["--privileged".to_string()]);
 
         let bare: bollard::models::ContainerInspectResponse = serde_json::from_str("{}").unwrap();
-        assert!(uncaptured_settings_from_inspect(&bare).is_empty());
+        assert!(uncaptured_settings_from_inspect(&bare, None, None).is_empty());
+    }
+
+    #[test]
+    fn uncaptured_settings_flag_overrides_not_image_defaults() {
+        // The image declares USER/WORKDIR/HEALTHCHECK/STOPSIGNAL — docker
+        // copies them into the container, and recreate applies them again
+        // via the image. No notes for a container that matches its image.
+        let image: bollard::models::ImageConfig = serde_json::from_value(serde_json::json!({
+            "User": "postgres",
+            "WorkingDir": "/var/lib/postgresql",
+            "Healthcheck": {"Test": ["CMD", "pg_isready"]},
+            "StopSignal": "SIGTERM"
+        }))
+        .unwrap();
+        let inherited = serde_json::json!({
+            "HostConfig": {"NetworkMode": "bridge"},
+            "Config": {
+                "User": "postgres",
+                "WorkingDir": "/var/lib/postgresql",
+                "Healthcheck": {"Test": ["CMD", "pg_isready"]},
+                "StopSignal": "SIGTERM"
+            }
+        });
+        let inspect: bollard::models::ContainerInspectResponse = serde_json::from_value(inherited).unwrap();
+        assert!(uncaptured_settings_from_inspect(&inspect, Some(&image), None).is_empty());
+
+        // Genuine overrides flag.
+        let overridden = serde_json::json!({
+            "HostConfig": {"NetworkMode": "bridge"},
+            "Config": {
+                "User": "1000:1000",
+                "WorkingDir": "/app",
+                "Healthcheck": {"Test": ["CMD-SHELL", "true"]},
+                "StopSignal": "SIGQUIT"
+            }
+        });
+        let inspect: bollard::models::ContainerInspectResponse = serde_json::from_value(overridden).unwrap();
+        assert_eq!(
+            uncaptured_settings_from_inspect(&inspect, Some(&image), None),
+            vec![
+                "--user 1000:1000".to_string(),
+                "-w".to_string(),
+                "--healthcheck".to_string(),
+                "--stop-signal".to_string(),
+            ]
+        );
     }
 
     #[test]
     fn uncaptured_settings_note_container_network_mode() {
         let inspect = inspect_with(None, None, "container:abc");
-        assert_eq!(uncaptured_settings_from_inspect(&inspect), vec!["--network container:abc".to_string()]);
+        assert_eq!(uncaptured_settings_from_inspect(&inspect, None, None), vec!["--network container:abc".to_string()]);
         // host is carried — no note for it.
         let host = inspect_with(None, None, "host");
-        assert!(uncaptured_settings_from_inspect(&host).is_empty());
+        assert!(uncaptured_settings_from_inspect(&host, None, None).is_empty());
+
+        // Compose's auto-created default bridge — the managed network replaces
+        // it; not a user setting.
+        let compose_default = inspect_with(None, None, "demo-multi_default");
+        assert!(uncaptured_settings_from_inspect(&compose_default, None, Some("demo-multi")).is_empty());
+        // A compose-declared custom network is real topology — flagged.
+        let compose_custom = inspect_with(None, None, "demo-multi_frontend");
+        assert_eq!(
+            uncaptured_settings_from_inspect(&compose_custom, None, Some("demo-multi")),
+            vec!["--network demo-multi_frontend".to_string()]
+        );
+        // A raw network id is unrenderable noise — skipped.
+        let raw_id = inspect_with(None, None, "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b");
+        assert!(uncaptured_settings_from_inspect(&raw_id, None, Some("demo-multi")).is_empty());
     }
 
     #[test]
@@ -545,5 +892,192 @@ mod tests {
 
         assert!(!is_litebin_managed_container(&["/postgres".into()], None));
         assert!(!is_litebin_managed_container(&["/zerobyte".into()], None));
+    }
+
+    #[test]
+    fn compose_read_script_lists_every_known_compose_name() {
+        let script = compose_read_script();
+        for name in COMPOSE_FILE_NAMES {
+            assert!(script.contains(name), "script must check {name}");
+        }
+        assert!(script.contains("/l8b-src/.env"));
+        // The mount target is fixed; the host path never enters the script.
+        assert!(!script.contains('\\'));
+    }
+
+    #[test]
+    fn helper_output_parses_back_into_files() {
+        // Compose only.
+        let (compose, env) = parse_helper_compose_output("\n__L8B_COMPOSE__\nservices: {}\n");
+        assert_eq!(compose.as_deref(), Some("services: {}\n"));
+        assert_eq!(env, None);
+
+        // Compose + env.
+        let (compose, env) = parse_helper_compose_output("\n__L8B_COMPOSE__\nservices: {}\n\n__L8B_ENV__\nFOO=bar\n");
+        assert_eq!(compose.as_deref(), Some("services: {}\n"));
+        assert_eq!(env.as_deref(), Some("FOO=bar\n"));
+
+        // Compose missing but .env present — env still travels to the
+        // reconstruction arm of resolve_group_compose.
+        let (compose, env) = parse_helper_compose_output("\n__L8B_ENV__\nFOO=bar\n");
+        assert_eq!(compose, None);
+        assert_eq!(env.as_deref(), Some("FOO=bar\n"));
+
+        // Nothing found — the reconstruction fallback signal.
+        let (compose, env) = parse_helper_compose_output("");
+        assert_eq!(compose, None);
+        assert_eq!(env, None);
+    }
+
+    /// Picks a helper image the local daemon already has — bare-metal tests
+    /// cannot resolve a self image.
+    async fn first_present_image(docker: &DockerManager, candidates: &[&str]) -> Option<String> {
+        for candidate in candidates {
+            if docker.docker.inspect_image(candidate).await.is_ok() {
+                return Some((*candidate).to_string());
+            }
+        }
+        None
+    }
+
+    // set_var is unsafe in edition 2024; this ignored test runs alone and no
+    // other test reads the variable.
+    #[allow(unsafe_code)]
+    #[tokio::test]
+    #[ignore = "requires a local Docker daemon"]
+    async fn helper_reads_host_compose_files() {
+        let manager = DockerManager::new("bridge".into(), 128 * 1024 * 1024, 0.25).unwrap();
+        let Some(image) = first_present_image(&manager, &["busybox:1.36", "alpine:3.20"]).await else {
+            eprintln!("skipping: no busybox/alpine image on the local daemon");
+            return;
+        };
+        unsafe { std::env::set_var("LITEBIN_SCAN_HELPER_IMAGE", &image) };
+
+        let dir = std::env::temp_dir().join(format!("l8b-scan-helper-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("compose.yaml"), "services:\n  web:\n    image: nginx:alpine\n").unwrap();
+        std::fs::write(dir.join(".env"), "FOO=bar\n").unwrap();
+        let dir_str = dir.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+
+        let (compose, env) = manager.read_host_compose_file(&dir_str).await;
+        assert_eq!(compose.as_deref(), Some("services:\n  web:\n    image: nginx:alpine\n"));
+        assert_eq!(env.as_deref(), Some("FOO=bar\n"));
+
+        // A directory the daemon auto-creates empty yields no files.
+        let missing = dir.parent().unwrap().join("l8b-scan-helper-missing-dir");
+        let (compose, env) = manager.read_host_compose_file(&missing.to_string_lossy()).await;
+        assert_eq!(compose, None);
+        assert_eq!(env, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn image_config(json: serde_json::Value) -> bollard::models::ImageConfig {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn strip_image_inherited_keeps_user_values_only() {
+        // Nothing user-set: cmd/entrypoint/labels equal to the image's own.
+        let image = image_config(serde_json::json!({
+            "Cmd": ["nginx", "-g", "daemon off;"],
+            "Entrypoint": ["/docker-entrypoint.sh"],
+            "Labels": {"maintainer": "nginx"},
+        }));
+        let (cmd, entrypoint, labels) = strip_image_inherited(
+            vec!["nginx".into(), "-g".into(), "daemon off;".into()],
+            vec!["/docker-entrypoint.sh".into()],
+            HashMap::from([("maintainer".to_string(), "nginx".to_string())]),
+            Some(&image),
+        );
+        assert_eq!((cmd.as_slice(), entrypoint.as_slice()), (&[] as &[String], &[] as &[String]));
+        assert!(labels.is_empty());
+
+        // Overrides and additions survive.
+        let (cmd, entrypoint, labels) = strip_image_inherited(
+            vec!["sh".into()],
+            vec!["/custom-init.sh".into()],
+            HashMap::from([("maintainer".to_string(), "me".to_string()), ("app.mode".to_string(), "live".to_string())]),
+            Some(&image),
+        );
+        assert_eq!(cmd, vec!["sh".to_string()]);
+        assert_eq!(entrypoint, vec!["/custom-init.sh".to_string()]);
+        assert_eq!(labels["maintainer"], "me");
+        assert_eq!(labels["app.mode"], "live");
+
+        // No image config (inspect failed): keep everything, unchanged.
+        let (cmd, entrypoint, labels) =
+            strip_image_inherited(vec!["sh".into()], vec![], HashMap::from([("a".to_string(), "b".to_string())]), None);
+        assert_eq!(cmd, vec!["sh".to_string()]);
+        assert_eq!(entrypoint, Vec::<String>::new());
+        assert_eq!(labels["a"], "b");
+    }
+
+    #[test]
+    fn user_env_from_inspect_filters_image_and_hostname() {
+        let image_env = vec!["PATH=/usr/bin".to_string(), "NGINX_VERSION=1.31".to_string()];
+        let env = user_env_from_inspect(
+            &[
+                // image-provided: dropped.
+                "PATH=/usr/bin".to_string(),
+                "NGINX_VERSION=1.31".to_string(),
+                // user override of an image var (newer value): kept.
+                "NGINX_VERSION=1.32".to_string(),
+                // user-added: kept.
+                "MY_FLAG=1".to_string(),
+                // docker-injected hostname: dropped.
+                "HOSTNAME=deadbeef01".to_string(),
+                // user-set hostname (differs from the runtime one): kept.
+                "HOSTNAME=web1".to_string(),
+            ],
+            Some(&image_env),
+            Some("deadbeef01"),
+        );
+        assert_eq!(env, vec!["NGINX_VERSION=1.32".to_string(), "MY_FLAG=1".to_string(), "HOSTNAME=web1".to_string()]);
+
+        // No image env available: everything but the injected HOSTNAME stays.
+        let env =
+            user_env_from_inspect(&["FOO=1".to_string(), "HOSTNAME=deadbeef01".to_string()], None, Some("deadbeef01"));
+        assert_eq!(env, vec!["FOO=1".to_string()]);
+    }
+
+    fn mount(json: serde_json::Value) -> bollard::models::MountPoint {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn volume_mounts_record_the_docker_volume_name() {
+        // Named volume: the name, not the daemon host path Docker reports as source.
+        let vol = mount(serde_json::json!({
+            "Type": "volume",
+            "Name": "demo-flags-data",
+            "Source": "/var/lib/docker/volumes/demo-flags-data/_data",
+            "Destination": "/usr/share/nginx/html",
+        }));
+        let v = scanned_volume_from_mount(&vol).expect("volume mount mapped");
+        assert_eq!(v.source, "demo-flags-data");
+        assert_eq!(v.volume_type, "volume");
+
+        // Bind: the absolute host path stays.
+        let bind = mount(serde_json::json!({
+            "Type": "bind",
+            "Source": "/srv/site",
+            "Destination": "/usr/share/nginx/html",
+        }));
+        let v = scanned_volume_from_mount(&bind).expect("bind mount mapped");
+        assert_eq!(v.source, "/srv/site");
+        assert_eq!(v.volume_type, "bind");
+
+        // A volume mount without a name falls back to the source path.
+        let unnamed = mount(serde_json::json!({
+            "Type": "volume",
+            "Source": "/var/lib/docker/volumes/abc123/_data",
+            "Destination": "/data",
+        }));
+        let v = scanned_volume_from_mount(&unnamed).expect("unnamed volume mapped");
+        assert_eq!(v.source, "/var/lib/docker/volumes/abc123/_data");
+
+        // Mounts without a destination are skipped.
+        assert!(scanned_volume_from_mount(&mount(serde_json::json!({"Type": "bind"}))).is_none());
     }
 }

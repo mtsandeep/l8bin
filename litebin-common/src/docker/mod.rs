@@ -22,6 +22,7 @@ pub use backup::*;
 pub use container::*;
 #[allow(unused_imports)]
 pub use image::*;
+pub use scan::user_env_from_inspect;
 pub use transfer::*;
 
 /// Returns true if `dir` looks like a Windows host path (backslash or drive prefix).

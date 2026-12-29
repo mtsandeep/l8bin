@@ -261,10 +261,10 @@ pub async fn undo_import(
     Ok(Json(UndoImportResponse { renamed, warnings }))
 }
 
-/// GET /containers/env?ids=a,b,c
-/// Returns each container's env (`KEY=VALUE` from docker inspect). Used by the
-/// orchestrator to bake runtime env into recreated services and reconstructed
-/// single-container composes. Never exposed to the dashboard.
+/// GET /containers/env?ids=a,b,c — each container's user-set env
+/// (`KEY=VALUE` from docker inspect; image-provided vars and docker's
+/// injected `HOSTNAME` are filtered out — they re-apply from the image on
+/// recreate). Never exposed to the dashboard.
 pub async fn container_env(
     State(state): State<AgentState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -272,11 +272,27 @@ pub async fn container_env(
     let Some(ids) = params.get("ids") else {
         return Err(ApiError::bad_request("missing `ids` query param"));
     };
+    let mut image_envs: std::collections::HashMap<String, Option<Vec<String>>> = std::collections::HashMap::new();
     let mut envs = Vec::new();
     for id in ids.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match state.docker.inspect_container(id).await {
             Ok(inspect) => {
-                let env = inspect.config.as_ref().and_then(|c| c.env.clone()).unwrap_or_default();
+                let config = inspect.config.as_ref();
+                let image = config.and_then(|cfg| cfg.image.clone()).unwrap_or_default();
+                let image_env = match image_envs.entry(image.clone()) {
+                    std::collections::hash_map::Entry::Occupied(o) => o.get().clone(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let fetched =
+                            if image.is_empty() { None } else { state.docker.inspect_image_env(&image).await };
+                        v.insert(fetched.clone());
+                        fetched
+                    }
+                };
+                let env = litebin_common::docker::user_env_from_inspect(
+                    &config.and_then(|cfg| cfg.env.clone()).unwrap_or_default(),
+                    image_env.as_deref(),
+                    config.and_then(|cfg| cfg.hostname.as_deref()),
+                );
                 envs.push((id.to_string(), env));
             }
             // Best-effort: a container removed mid-import must not drop
@@ -290,28 +306,37 @@ pub async fn container_env(
 }
 
 /// GET /containers/compose-file?dir=<path>
-/// Reads compose.yaml and .env from the given working directory on the host.
-/// Used by the orchestrator during import (it can't read host paths from inside Docker).
+/// Reads compose.yaml and .env from the given host working directory —
+/// directly when visible in this container, otherwise through a bind-mount
+/// helper over the docker socket (the daemon resolves the host path).
+/// Used by the orchestrator during import.
 pub async fn get_compose_file(
+    State(state): State<AgentState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<ComposeFileResponse>, ApiError> {
-    let dir = match params.get("dir") {
-        Some(d) => std::path::PathBuf::from(d),
+    let raw = match params.get("dir") {
+        Some(d) => d.clone(),
         None => return Err(ApiError::bad_request("missing `dir` query param")),
     };
-
-    // Validate: must be an absolute path pointing to an existing directory
-    if !dir.is_absolute() || !dir.is_dir() {
-        return Err(ApiError::bad_request("dir must be an absolute path to an existing directory"));
+    // Host compose dirs are absolute by contract; anything else is a caller bug.
+    if !std::path::Path::new(&raw).is_absolute() {
+        return Err(ApiError::bad_request("dir must be an absolute path"));
     }
 
-    // Canonicalize to resolve symlinks and .. components
-    let dir = dir.canonicalize().map_err(|_| ApiError::not_found("directory does not exist"))?;
+    // Direct read when the path resolves in this namespace.
+    let dir = std::path::PathBuf::from(&raw);
+    let visible = dir.is_dir();
+    let compose_yaml: Option<String> = if visible {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        find_compose_file(&dir).and_then(|name| std::fs::read_to_string(dir.join(name)).ok())
+    } else {
+        None
+    };
+    let env_content: Option<String> = if visible { std::fs::read_to_string(dir.join(".env")).ok() } else { None };
+    if compose_yaml.is_some() {
+        return Ok(Json(ComposeFileResponse { compose_yaml, env_content }));
+    }
 
-    let compose_yaml: Option<String> =
-        find_compose_file(&dir).and_then(|name| std::fs::read_to_string(dir.join(name)).ok());
-
-    let env_content: Option<String> = std::fs::read_to_string(dir.join(".env")).ok();
-
-    Ok(Json(ComposeFileResponse { compose_yaml, env_content }))
+    let (helper_compose, helper_env) = state.docker.read_host_compose_file(&raw).await;
+    Ok(Json(ComposeFileResponse { compose_yaml: helper_compose, env_content: helper_env.or(env_content) }))
 }
