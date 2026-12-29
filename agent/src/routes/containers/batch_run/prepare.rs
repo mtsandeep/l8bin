@@ -195,8 +195,8 @@ pub(super) async fn mutate_plan(
     Ok(PlanMutations { docker_observe, proxy_injected, target_set })
 }
 
-/// Remove existing project containers (targeted on partial redeploy), ensure
-/// networks, connect the agent Caddy, and pull images in parallel.
+/// Pull images, remove existing project containers (targeted on partial
+/// redeploy), ensure networks, and connect the agent Caddy.
 /// Returns the removed service names (for failure metadata).
 #[allow(clippy::result_large_err)] // the error is the ready-made axum response
 pub(super) async fn cleanup_and_prepare(
@@ -206,6 +206,17 @@ pub(super) async fn cleanup_and_prepare(
     mutations: &PlanMutations,
     proxy_injected: bool,
 ) -> Result<Vec<String>, axum::response::Response> {
+    // Pull before touching a running container: a failed pull must leave the old
+    // version serving.
+    if let Err(e) = pull_images(state, req, plan, mutations).await {
+        return Err(batch_run_error(
+            &req.project_id,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to pull images: {e}"),
+            &[],
+        ));
+    }
+
     // Clean up existing containers from a previous deploy (by project workload name)
     // On partial redeploy, only remove targeted service containers
     let all_containers = match state.docker.list_project_workload_containers(&req.project_id).await {
@@ -276,32 +287,34 @@ pub(super) async fn cleanup_and_prepare(
     let project_network = litebin_common::types::project_network_name(&req.project_id, None);
     let _ = state.docker.connect_container_to_network(&caddy_container, &project_network).await;
 
-    // Pull images in parallel (only for target services on partial redeploy)
-    // Skip sha256: images — they were pre-loaded via /images/upload, not from a registry.
-    let images_to_pull: Vec<String> = if let Some(ref targets) = mutations.target_set {
-        plan.configs.iter().filter(|c| targets.contains(&c.service_name)).map(|c| c.image.clone()).collect()
-    } else {
-        plan.configs.iter().map(|c| c.image.clone()).collect()
-    };
-    let images_to_pull: Vec<String> = images_to_pull.into_iter().filter(|img| !img.starts_with("sha256:")).collect();
-    let force_pull = req.force_pull;
-    let pull_handles: Vec<_> = images_to_pull
-        .into_iter()
-        .map(|image| {
-            let docker = state.docker.clone();
-            tokio::spawn(async move {
-                (image.clone(), docker.pull_image_with_opts(&image, force_pull).await.map_err(|e| e.to_string()))
-            })
-        })
-        .collect();
+    Ok(removed_services)
+}
 
-    for handle in pull_handles {
-        if let Ok((image, result)) = handle.await
-            && let Err(e) = result
-        {
-            tracing::error!(image = %image, error = %e, "batch-run: failed to pull image");
+/// Pull the images this run starts, in parallel; targeted services only on a
+/// partial redeploy.
+async fn pull_images(
+    state: &AgentState,
+    req: &BatchRunRequest,
+    plan: &litebin_common::compose_run::ComposeRunPlan,
+    mutations: &PlanMutations,
+) -> anyhow::Result<()> {
+    let mut pulls = tokio::task::JoinSet::new();
+    for config in &plan.configs {
+        if mutations.target_set.as_ref().is_some_and(|targets| !targets.contains(&config.service_name)) {
+            continue;
+        }
+        let docker = state.docker.clone();
+        let image = config.image.clone();
+        let force = req.force_pull;
+        pulls.spawn(async move { docker.ensure_image(&image, force).await.map_err(|e| format!("{image}: {e}")) });
+    }
+    let mut failures = Vec::new();
+    while let Some(pull) = pulls.join_next().await {
+        match pull {
+            Ok(Ok(())) => {}
+            Ok(Err(failure)) => failures.push(failure),
+            Err(e) => failures.push(format!("pull task failed: {e}")),
         }
     }
-
-    Ok(removed_services)
+    if failures.is_empty() { Ok(()) } else { Err(anyhow::anyhow!(failures.join("; "))) }
 }

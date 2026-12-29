@@ -253,7 +253,7 @@ async fn claim(
             .bind(&parent.id)
             .fetch_one(&state.db)
             .await
-            .unwrap_or(0);
+            .unwrap_or(i64::MAX); // unknown counts as full
     if active >= config.max_instances {
         return Some(wait_page(state, config, &parent.id).await);
     }
@@ -291,7 +291,7 @@ async fn claim(
             .bind(&parent.id)
             .fetch_one(&state.db)
             .await
-            .unwrap_or(0);
+            .unwrap_or(i64::MAX); // unknown counts as full
             if total >= config.max_instances {
                 return Some(wait_page(state, config, &parent.id).await);
             }

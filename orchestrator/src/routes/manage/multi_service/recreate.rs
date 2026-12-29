@@ -1,8 +1,6 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use axum::Json;
-use tokio::sync::Semaphore;
 
 use crate::AppState;
 use crate::status;
@@ -11,7 +9,7 @@ use crate::routes::manage::helpers::MessageResponse;
 use crate::routes::manage::{capture_service_digests, cleanup_unused_image};
 
 use super::opts::StartServicesOpts;
-use super::start::start_services;
+use super::start::{pull_project_images, start_services};
 use litebin_common::error::ApiError;
 
 // ── Recreate services ─────────────────────────────────────────────────────────
@@ -29,9 +27,7 @@ pub async fn recreate_services(
     let project_id = &project.id;
 
     // Acquire project lock
-    let semaphore =
-        state.project_locks.entry(project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-    let _permit = semaphore.acquire().await.map_err(|_| ApiError::internal("project lock closed"))?;
+    let _permit = state.lock_project(project_id).await?;
 
     let target_set: Option<HashSet<String>> = target_services.map(|v| v.into_iter().collect());
     let service_count = target_set.as_ref().map(|s| s.len()).unwrap_or(0);
@@ -43,6 +39,10 @@ pub async fn recreate_services(
     } else {
         std::collections::HashMap::new()
     };
+
+    if pull_images {
+        pull_project_images(state, project, target_set.as_ref(), true).await?;
+    }
 
     // Stop and remove targeted service containers
     let services: Vec<litebin_common::types::ProjectService> =
@@ -78,8 +78,8 @@ pub async fn recreate_services(
         project,
         StartServicesOpts {
             force_recreate: true,
-            pull_images,
-            force_pull: pull_images,
+            pull_images: false, // already pulled above
+            force_pull: false,
             services: target_set,
             connect_orchestrator: true,
             rollback_on_failure: false,

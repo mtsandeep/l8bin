@@ -208,7 +208,7 @@ pub async fn backup_project_images(
         .ok_or_else(|| ApiError::not_found(format!("project '{project_id}' not found")))?;
     let mut seen_refs = HashSet::new();
     let refs: Vec<String> = litebin_common::export::manifest::project_image_refs(&state.db, &project)
-        .await
+        .await?
         .into_iter()
         .filter(|r| r.starts_with("sha256:") && seen_refs.insert(r.clone()))
         .collect();

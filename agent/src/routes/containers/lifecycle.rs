@@ -137,15 +137,13 @@ pub async fn run_container(
         return Ok(Json(RunResponse { container_id: String::new(), mapped_port: None, ready: None }));
     }
 
-    // Remove existing container for this project if present (handles redeploy)
-    let _ = state.docker.remove_by_name(&req.project_id).await;
-
     // Registry pull config from the deploy request; in-memory for this pull only.
     if let Some(config) = req.registry_config.clone() {
         state.docker.merge_registry_state(&config);
     }
 
-    // Pull image before running (skip sha256: — pre-loaded via /images/upload, not from a registry)
+    // Pull before touching the running container: a failed pull must leave the old
+    // version serving. Skip sha256: — pre-loaded via /images/upload, not from a registry.
     if !req.image.starts_with("sha256:") {
         state
             .docker
@@ -153,6 +151,9 @@ pub async fn run_container(
             .await
             .map_err(|e| ApiError::internal(format!("failed to pull image: {e}")))?;
     }
+
+    // Remove existing container for this project if present (handles redeploy)
+    let _ = state.docker.remove_by_name(&req.project_id).await;
 
     ensure_project_dir_and_env(&req.project_id);
 

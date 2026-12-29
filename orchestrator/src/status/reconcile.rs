@@ -19,6 +19,25 @@ pub struct SyncResult {
     pub caddy_dirty: bool,
 }
 
+impl SyncResult {
+    /// Nothing was read, so nothing was changed.
+    fn skipped() -> Self {
+        Self { old_status: ProjectStatus::Error, new_status: ProjectStatus::Error, caddy_dirty: false }
+    }
+}
+
+/// The project's status, or `None` when it cannot be read. Assuming one instead
+/// could overwrite a deploy that is in flight.
+async fn current_status(db: &SqlitePool, project_id: &str) -> Option<ProjectStatus> {
+    match sqlx::query_scalar("SELECT status FROM projects WHERE id = ?").bind(project_id).fetch_one(db).await {
+        Ok(status) => Some(status),
+        Err(e) => {
+            tracing::warn!(project_id = %project_id, error = %e, "status: failed to read project status, skipping sync");
+            None
+        }
+    }
+}
+
 /// Sync a single local project's status from actual Docker container state.
 ///
 /// Checks each service's container via `is_container_running()`, updates
@@ -27,11 +46,7 @@ pub struct SyncResult {
 /// Skips in-flight states; `error` is healed from live Docker state.
 pub async fn sync_project_from_docker(db: &SqlitePool, docker: &DockerManager, project_id: &str) -> SyncResult {
     // Load current project status
-    let current_status: ProjectStatus = sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
-        .bind(project_id)
-        .fetch_one(db)
-        .await
-        .unwrap_or(ProjectStatus::Error);
+    let Some(current_status) = current_status(db, project_id).await else { return SyncResult::skipped() };
 
     // In-flight states are owned by their code paths; error heals from live Docker.
     if current_status.is_transient() && current_status != ProjectStatus::Error {
@@ -206,26 +221,27 @@ pub async fn update_status_from_container_states(
     project_id: &str,
     container_states: &[(String, bool)], // (container_id, is_running)
 ) -> SyncResult {
-    let current_status: ProjectStatus = sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
-        .bind(project_id)
-        .fetch_one(db)
-        .await
-        .unwrap_or(ProjectStatus::Error);
+    let Some(current_status) = current_status(db, project_id).await else { return SyncResult::skipped() };
 
     if current_status.is_transient() && current_status != ProjectStatus::Error {
         return SyncResult { old_status: current_status.clone(), new_status: current_status, caddy_dirty: false };
     }
 
     for (container_id, is_running) in container_states {
-        let oneshot: bool =
-            sqlx::query_scalar("SELECT is_oneshot FROM project_services WHERE project_id = ? AND container_id = ?")
-                .bind(project_id)
-                .bind(container_id)
-                .fetch_optional(db)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(false);
+        let oneshot: bool = match sqlx::query_scalar(
+            "SELECT is_oneshot FROM project_services WHERE project_id = ? AND container_id = ?",
+        )
+        .bind(project_id)
+        .bind(container_id)
+        .fetch_optional(db)
+        .await
+        {
+            Ok(oneshot) => oneshot.unwrap_or(false),
+            Err(e) => {
+                tracing::warn!(project_id = %project_id, container_id = %container_id, error = %e, "status: failed to read service, skipping it");
+                continue;
+            }
+        };
 
         let new_svc_status = if *is_running {
             ProjectStatus::Running

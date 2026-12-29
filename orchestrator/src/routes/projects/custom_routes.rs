@@ -144,8 +144,7 @@ pub async fn create_route(
             .bind(alias)
             .bind(&project_id)
             .fetch_optional(&state.db)
-            .await
-            .unwrap_or(None);
+            .await?;
 
             if let Some(other_pid) = existing {
                 return Err(ApiError::conflict(format!(

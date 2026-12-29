@@ -77,8 +77,7 @@ pub async fn create_project(
     )
     .bind(&payload.id)
     .fetch_optional(&state.db)
-    .await
-    .unwrap_or(None);
+    .await?;
 
     if let Some(pid) = alias_conflict {
         return Err(ApiError::conflict(format!(

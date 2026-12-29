@@ -76,7 +76,7 @@ pub(crate) async fn cleanup_project_containers(
 pub(crate) async fn volume_deletion_lists(
     db: &sqlx::SqlitePool,
     project: &crate::db::models::Project,
-) -> (Vec<String>, Vec<String>) {
+) -> Result<(Vec<String>, Vec<String>), sqlx::Error> {
     let is_scoped = |name: &str| {
         name.starts_with(&format!("litebin_{}_", project.id)) || name.starts_with(&format!("projects/{}/", project.id))
     };
@@ -85,8 +85,7 @@ pub(crate) async fn volume_deletion_lists(
             sqlx::query_as("SELECT volume_name FROM project_volumes WHERE project_id = ? AND volume_name IS NOT NULL")
                 .bind(&project.id)
                 .fetch_all(db)
-                .await
-                .unwrap_or_default();
+                .await?;
         let (mut scoped, mut adopted) = (Vec::new(), Vec::new());
         for (name,) in rows {
             if is_scoped(&name) {
@@ -99,7 +98,7 @@ pub(crate) async fn volume_deletion_lists(
             list.sort();
             list.dedup();
         }
-        (scoped, adopted)
+        Ok((scoped, adopted))
     } else if let Some(ref vols_json) = project.volumes {
         let scoped = serde_json::from_str::<Vec<litebin_common::types::VolumeMount>>(vols_json)
             .unwrap_or_default()
@@ -107,9 +106,9 @@ pub(crate) async fn volume_deletion_lists(
             .filter(|v| !v.name.as_deref().unwrap_or(&project.id).starts_with('/'))
             .map(|v| litebin_common::types::scope_volume_source(v.name.as_deref().unwrap_or(&project.id), &project.id))
             .collect();
-        (scoped, Vec::new())
+        Ok((scoped, Vec::new()))
     } else {
-        (Vec::new(), Vec::new())
+        Ok((Vec::new(), Vec::new()))
     }
 }
 
@@ -163,7 +162,7 @@ pub async fn delete_project(
         crate::demo::teardown_all(&state, &project).await;
     }
 
-    let (scoped, adopted) = volume_deletion_lists(&state.db, &project).await;
+    let (scoped, adopted) = volume_deletion_lists(&state.db, &project).await?;
     let volumes = match body.volumes {
         None => scoped,
         Some(selected) => {
@@ -183,16 +182,16 @@ pub async fn delete_project(
         }
     };
 
-    cleanup_project_containers(&state, &project, &volumes).await?;
-
     // Capture image refs (single-service + per-service) before the rows go, delete
     // the rows, then reclaim — the reference check in cleanup_unused_image must see
     // post-deletion state.
     let mut image_refs: Vec<String> = sqlx::query_scalar("SELECT image FROM project_services WHERE project_id = ?")
         .bind(&project_id)
         .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
+        .await?;
+
+    cleanup_project_containers(&state, &project, &volumes).await?;
+
     if let Some(img) = &project.image {
         image_refs.push(img.clone());
     }

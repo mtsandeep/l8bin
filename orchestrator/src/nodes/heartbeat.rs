@@ -331,179 +331,102 @@ async fn attempt_connect(state: &AppState, node: &litebin_common::types::Node) {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
+    use super::*;
+    use crate::tests::helpers::{build_test_state, test_config};
+    use litebin_common::types::{ImageStats, Node};
 
-    // Helper to create an in-memory test DB with the nodes table
-    async fn test_db() -> sqlx::SqlitePool {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    async fn insert_node(db: &sqlx::SqlitePool, status: &str, fail_count: i64) {
         sqlx::query(
-            "CREATE TABLE nodes (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                host TEXT NOT NULL,
-                architecture TEXT,
-                version TEXT,
-                protocol_version INTEGER NOT NULL DEFAULT 0,
-                public_ip TEXT,
-                agent_port INTEGER NOT NULL DEFAULT 8443,
-                region TEXT,
-                status TEXT NOT NULL DEFAULT 'offline',
-                total_memory INTEGER,
-                total_cpu REAL,
-                available_memory INTEGER,
-                disk_free INTEGER,
-                disk_total INTEGER,
-                container_count INTEGER NOT NULL DEFAULT 0,
-                last_seen_at INTEGER,
-                fail_count INTEGER NOT NULL DEFAULT 0,
-                agent_secret TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )",
+            "INSERT INTO nodes (id, name, host, agent_port, status, fail_count, created_at, updated_at)
+             VALUES ('n1', 'N1', '127.0.0.1', 1, ?, ?, 0, 0)",
         )
-        .execute(&pool)
+        .bind(status)
+        .bind(fail_count)
+        .execute(db)
         .await
         .unwrap();
-        pool
     }
 
-    proptest! {
-        #[test]
-        fn prop_heartbeat_success_resets_state(fail_count in 0i64..=10i64) {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let pool = test_db().await;
-                let now = chrono::Utc::now().timestamp();
+    async fn node(db: &sqlx::SqlitePool) -> Node {
+        sqlx::query_as("SELECT * FROM nodes WHERE id = 'n1'").fetch_one(db).await.unwrap()
+    }
 
-                // Insert node with arbitrary fail_count
-                sqlx::query(
-                    "INSERT INTO nodes (id, name, host, agent_port, status, fail_count, created_at, updated_at)
-                     VALUES ('n1', 'N1', 'localhost', 8443, 'offline', ?, ?, ?)",
-                )
-                .bind(fail_count)
-                .bind(now)
-                .bind(now)
-                .execute(&pool)
-                .await
-                .unwrap();
-
-                // Simulate success: reset fail_count=0, status='online'
-                sqlx::query(
-                    "UPDATE nodes SET fail_count = 0, status = 'online', last_seen_at = ?, updated_at = ? WHERE id = 'n1'",
-                )
-                .bind(now)
-                .bind(now)
-                .execute(&pool)
-                .await
-                .unwrap();
-
-                let (fc, status): (i64, String) =
-                    sqlx::query_as("SELECT fail_count, status FROM nodes WHERE id = 'n1'")
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap();
-
-                prop_assert_eq!(fc, 0);
-                prop_assert_eq!(status.as_str(), "online");
-                Ok(())
-            }).unwrap();
+    fn healthy() -> HealthReport {
+        HealthReport {
+            version: "9.9.9".into(),
+            protocol_version: 1,
+            backup_capable: true,
+            registered: Some(true),
+            architecture: "x86_64".into(),
+            docker_rootless: None,
+            memory_available: 1,
+            memory_total: 2,
+            cpu_cores: 4,
+            disk_free: 3,
+            disk_total: 4,
+            container_count: 5,
+            image_stats: ImageStats::default(),
+            public_ip: Some("203.0.113.9".into()),
         }
     }
 
-    proptest! {
-        #[test]
-        fn prop_heartbeat_failure_progression(fail_count in 0i64..=2i64) {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let pool = test_db().await;
-                let now = chrono::Utc::now().timestamp();
+    #[tokio::test]
+    async fn an_answering_node_comes_back_online_with_its_stats() {
+        let (state, db) = build_test_state(test_config()).await;
+        insert_node(&db, "offline", 7).await;
 
-                sqlx::query(
-                    "INSERT INTO nodes (id, name, host, agent_port, status, fail_count, created_at, updated_at)
-                     VALUES ('n1', 'N1', 'localhost', 8443, 'online', ?, ?, ?)",
-                )
-                .bind(fail_count)
-                .bind(now)
-                .bind(now)
-                .execute(&pool)
-                .await
-                .unwrap();
+        handle_success(&state, &node(&db).await, &healthy()).await;
 
-                // Simulate failure: increment fail_count
-                sqlx::query(
-                    "UPDATE nodes SET fail_count = fail_count + 1, updated_at = ? WHERE id = 'n1'",
-                )
-                .bind(now)
-                .execute(&pool)
-                .await
-                .unwrap();
+        let after = node(&db).await;
+        assert_eq!(after.status, NodeStatus::Online);
+        assert_eq!(after.fail_count, 0);
+        assert_eq!(after.version.as_deref(), Some("9.9.9"));
+        assert_eq!(after.public_ip.as_deref(), Some("203.0.113.9"));
+        assert!(after.last_seen_at.is_some());
+    }
 
-                let new_count: i64 =
-                    sqlx::query_scalar("SELECT fail_count FROM nodes WHERE id = 'n1'")
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap();
+    /// The dashboard's IP wins over the one the agent detects.
+    #[tokio::test]
+    async fn a_public_ip_set_by_hand_is_kept() {
+        let (state, db) = build_test_state(test_config()).await;
+        insert_node(&db, "online", 0).await;
+        sqlx::query("UPDATE nodes SET public_ip = '198.51.100.1' WHERE id = 'n1'").execute(&db).await.unwrap();
 
-                prop_assert_eq!(new_count, fail_count + 1);
+        handle_success(&state, &node(&db).await, &healthy()).await;
 
-                // At fail_count=3, status should be set to offline
-                if new_count >= 3 {
-                    sqlx::query(
-                        "UPDATE nodes SET status = 'offline', updated_at = ? WHERE id = 'n1'",
-                    )
-                    .bind(now)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+        assert_eq!(node(&db).await.public_ip.as_deref(), Some("198.51.100.1"));
+    }
 
-                    let status: String =
-                        sqlx::query_scalar("SELECT status FROM nodes WHERE id = 'n1'")
-                            .fetch_one(&pool)
-                            .await
-                            .unwrap();
+    #[tokio::test]
+    async fn a_node_goes_offline_on_the_third_miss() {
+        let (state, db) = build_test_state(test_config()).await;
+        insert_node(&db, "online", 0).await;
 
-                    prop_assert_eq!(status.as_str(), "offline");
-                }
-                Ok(())
-            }).unwrap();
+        for (misses, expected) in [(1, NodeStatus::Online), (2, NodeStatus::Online), (3, NodeStatus::Offline)] {
+            handle_failure(&state, &node(&db).await).await;
+            let after = node(&db).await;
+            assert_eq!((after.fail_count, after.status), (misses, expected));
         }
     }
 
-    proptest! {
-        #[test]
-        fn prop_heartbeat_state_persists(
-            fail_count in 0i64..=5i64,
-            last_seen_at in 1700000000i64..=1800000000i64,
-        ) {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let pool = test_db().await;
-                let now = chrono::Utc::now().timestamp();
+    #[tokio::test]
+    async fn backoff_starts_at_five_misses_and_is_capped() {
+        let (state, db) = build_test_state(test_config()).await;
+        insert_node(&db, "offline", 0).await;
+        let mut node = node(&db).await;
+        let next_check = Arc::new(DashMap::new());
 
-                // Write state to DB
-                sqlx::query(
-                    "INSERT INTO nodes (id, name, host, agent_port, status, fail_count, last_seen_at, created_at, updated_at)
-                     VALUES ('n1', 'N1', 'localhost', 8443, 'online', ?, ?, ?, ?)",
-                )
-                .bind(fail_count)
-                .bind(last_seen_at)
-                .bind(now)
-                .bind(now)
-                .execute(&pool)
-                .await
-                .unwrap();
+        node.fail_count = 4;
+        schedule_backoff(&state, &node, &next_check);
+        assert!(next_check.is_empty(), "the first misses are polled at the normal interval");
 
-                // Simulate restart: re-read from DB
-                let (fc, lsa): (i64, i64) =
-                    sqlx::query_as("SELECT fail_count, last_seen_at FROM nodes WHERE id = 'n1'")
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap();
-
-                prop_assert_eq!(fc, fail_count);
-                prop_assert_eq!(lsa, last_seen_at);
-                Ok(())
-            }).unwrap();
-        }
+        node.fail_count = 5;
+        schedule_backoff(&state, &node, &next_check);
+        let first = *next_check.get("n1").unwrap();
+        node.fail_count = 1000;
+        schedule_backoff(&state, &node, &next_check);
+        let last = *next_check.get("n1").unwrap();
+        assert!(first < last);
+        assert!(last <= Instant::now() + Duration::from_secs(900));
     }
 }

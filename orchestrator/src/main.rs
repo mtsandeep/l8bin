@@ -96,6 +96,30 @@ pub struct AppState {
     pub system_disk_cache: Arc<DashMap<String, (std::time::Instant, u64)>>,
 }
 
+impl AppState {
+    fn project_lock(&self, project_id: &str) -> Arc<Semaphore> {
+        self.project_locks.entry(project_id.to_string()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
+    }
+
+    /// Wait for exclusive use of a project's containers. The permit is owned: work
+    /// that continues in a spawned task must take the permit with it, or the lock
+    /// is gone when the handler returns.
+    pub async fn lock_project(
+        &self,
+        project_id: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, litebin_common::error::ApiError> {
+        self.project_lock(project_id)
+            .acquire_owned()
+            .await
+            .map_err(|_| litebin_common::error::ApiError::internal("project lock closed"))
+    }
+
+    /// [`Self::lock_project`] without waiting: `None` while another operation holds the project.
+    pub fn try_lock_project(&self, project_id: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.project_lock(project_id).try_acquire_owned().ok()
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Install rustls crypto provider (required before any TLS operations)
@@ -511,28 +535,23 @@ async fn main() -> anyhow::Result<()> {
             let platform_snap = platform.snapshot();
             let orchestrator_upstream = format!("litebin-orchestrator:{}", config.port);
             for attempt in 1..=5 {
-                let routes =
-                    match routing_helpers::resolve_all_routes(&db, &platform_snap.domain, &orchestrator_upstream).await
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "startup: failed to resolve routes (attempt {})", attempt);
-                            Vec::new()
-                        }
-                    };
                 let r = router.read().await.clone();
-                match r
-                    .sync_routes(
+                let synced = async {
+                    let routes =
+                        routing_helpers::resolve_all_routes(&db, &platform_snap.domain, &orchestrator_upstream).await?;
+                    r.sync_routes(
                         &routes,
                         &platform_snap.domain,
-                        crate::platform::previous_domain(&db).await.as_deref(),
+                        crate::platform::previous_domain(&db).await?.as_deref(),
                         &orchestrator_upstream,
                         &platform_snap.dashboard_subdomain,
                         &platform_snap.poke_subdomain,
                         true,
                     )
                     .await
-                {
+                }
+                .await;
+                match synced {
                     Ok(_) => {
                         tracing::info!("startup route sync complete");
                         break;
@@ -541,7 +560,7 @@ async fn main() -> anyhow::Result<()> {
                         if attempt == 5 {
                             tracing::warn!(error = %e, "failed to sync routes after 5 attempts");
                         } else {
-                            tracing::info!(attempt, "caddy not ready, retrying in 2s...");
+                            tracing::info!(attempt, error = %e, "startup route sync failed, retrying in 2s...");
                             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                         }
                     }

@@ -8,11 +8,11 @@ use std::sync::Arc;
 use crate::{AgentState, WakeGuard};
 use litebin_common::proxy::{WakeClient, classify_wake_client};
 use litebin_common::wake_wait::{
-    MAX_HELD_BODY, MULTI_SVC_HEALTH_COOLDOWN, PROXY_BUDGET_JUST_WOKEN, PROXY_BUDGET_RUNNING, WAKE_WAIT_PATH,
+    MULTI_SVC_HEALTH_COOLDOWN, PROXY_BUDGET_JUST_WOKEN, PROXY_BUDGET_RUNNING, WAKE_FAILURE_WINDOW, WAKE_WAIT_PATH,
 };
 use litebin_common::waker::{
-    HeldRequest, error_page, not_found_page, offline_json_response, offline_page, page_or_starting, proxy_request,
-    proxy_with_retry, retire_guard, waiting_page, wake_wait_response,
+    HeldRequest, buffer_body, error_page, not_found_page, offline_json_response, offline_page, page_or_starting,
+    proxy_request, proxy_with_retry, retire_guard, waiting_page, wake_wait_response,
 };
 
 use super::caddy::{find_public_service_upstream, get_domain, rebuild_local_caddy};
@@ -96,7 +96,10 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
     let method = parts.method.clone();
     let uri = parts.uri.clone();
     let client = classify_wake_client(&headers);
-    let body = axum::body::to_bytes(body, MAX_HELD_BODY).await.unwrap_or_default();
+    let body = match buffer_body(body).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
+    };
 
     let domain = match get_domain(&state) {
         Some(d) => d,
@@ -187,33 +190,7 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
         if should_check {
             state.multi_svc_health_check.insert(subdomain.clone(), std::time::Instant::now());
 
-            let prefix = format!("litebin-{}.", subdomain);
-            let container_names = match state.docker.list_containers_by_prefix(&prefix).await {
-                Ok(names) => names,
-                Err(e) => {
-                    tracing::warn!(subdomain = %subdomain, error = %e, "waker: failed to list containers for health check, skipping");
-                    Vec::new()
-                }
-            };
-
-            let oneshot_containers = completed_oneshot_container_names(&subdomain);
-
-            let mut stopped_services = Vec::new();
-            for cname in &container_names {
-                let Ok(Some(id)) = state.docker.find_container_by_name(cname).await else {
-                    continue;
-                };
-                if state.docker.is_container_running(&id).await.unwrap_or(false) {
-                    continue;
-                }
-                // Completed one-shots (exit 0) are healthy — do not treat as crashed.
-                if oneshot_containers.contains(cname)
-                    && matches!(state.docker.container_exit_code(&id).await.ok().flatten(), Some(0))
-                {
-                    continue;
-                }
-                stopped_services.push(cname.clone());
-            }
+            let stopped_services = crashed_containers(&state, &subdomain, &containers).await;
 
             if !stopped_services.is_empty() {
                 tracing::info!(project = %subdomain, stopped = ?stopped_services, "agent waker: multi-service has crashed services");
@@ -231,8 +208,13 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
                     // Non-public services down but public service up — silently recover in background
                     let state_clone = state.clone();
                     let subdomain_clone = subdomain.clone();
+                    // Checks pause while this runs, so recoveries never overlap.
+                    let now = std::time::Instant::now();
+                    state.multi_svc_health_check.insert(subdomain.clone(), now + RECOVERY_MAX);
                     tokio::spawn(async move {
                         tracing::info!(project = %subdomain_clone, "agent waker: background recovery of degraded services");
+                        // A service that cannot start is retried after the failure window, not on every request.
+                        let mut next_check = std::time::Duration::ZERO;
                         match wake_multi_service(&state_clone, &subdomain_clone).await {
                             Ok(_) => {
                                 if let Err(e) = rebuild_local_caddy(&state_clone).await {
@@ -241,9 +223,12 @@ pub async fn wake(State(state): State<AgentState>, req: Request<Body>) -> Respon
                                 tracing::info!(project = %subdomain_clone, "agent waker: background recovery succeeded");
                             }
                             Err(e) => {
-                                tracing::warn!(project = %subdomain_clone, error = %e, "agent waker: background recovery failed")
+                                tracing::warn!(project = %subdomain_clone, error = %e, "agent waker: background recovery failed");
+                                next_check = WAKE_FAILURE_WINDOW;
                             }
                         }
+                        let now = std::time::Instant::now();
+                        state_clone.multi_svc_health_check.insert(subdomain_clone, now + next_check);
                     });
                 }
             }
@@ -562,6 +547,38 @@ async fn handle_existing_wake_guard(
     held_wake_response(state, subdomain, is_multi_service, client, existing, req).await
 }
 
+/// Longest a background recovery may hold off the next health check; it normally ends the pause itself.
+const RECOVERY_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Names of the project's containers that should be up and are not. `container_ids`
+/// is every container of the project, `web` included.
+async fn crashed_containers(state: &AgentState, project_id: &str, container_ids: &[String]) -> Vec<String> {
+    let oneshots = completed_oneshot_container_names(project_id);
+    let mut crashed = Vec::new();
+    for id in container_ids {
+        let inspect = match state.docker.inspect_container(id).await {
+            Ok(inspect) => inspect,
+            Err(e) => {
+                tracing::warn!(project = %project_id, container_id = %id, error = %e, "agent waker: health check skipped a container");
+                continue;
+            }
+        };
+        let name = inspect.name.as_deref().unwrap_or_default().trim_start_matches('/');
+        let container = inspect.state.as_ref();
+        let running = container.and_then(|s| s.running).unwrap_or(false);
+        let exit_code = container.and_then(|s| s.exit_code);
+        if is_crashed(running, exit_code, oneshots.contains(name)) {
+            crashed.push(name.to_string());
+        }
+    }
+    crashed
+}
+
+/// A one-shot that exited 0 has done its job; anything else that is not running is down.
+fn is_crashed(running: bool, exit_code: Option<i64>, is_oneshot: bool) -> bool {
+    !running && !(is_oneshot && exit_code == Some(0))
+}
+
 /// Container names for compose one-shot services (`service_completed_successfully`).
 fn completed_oneshot_container_names(project_id: &str) -> std::collections::HashSet<String> {
     let Some(yaml) = litebin_common::docker::DockerManager::read_compose(project_id) else {
@@ -593,6 +610,47 @@ fn extract_subdomain<'a>(host: &'a str, domain: &str) -> Option<&'a str> {
 }
 
 #[cfg(test)]
+mod crash_detection_tests {
+    use super::{crashed_containers, is_crashed};
+    use axum::{Json, Router};
+    use litebin_common::docker::DockerManager;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn only_a_one_shot_that_exited_zero_may_be_down() {
+        assert!(!is_crashed(true, None, false));
+        assert!(is_crashed(false, Some(0), false));
+        assert!(is_crashed(false, Some(1), true));
+        assert!(!is_crashed(false, Some(0), true));
+    }
+
+    /// Containers are looked up by the ids Docker returned and reported by name, which
+    /// is what the caller compares with the public service.
+    #[tokio::test]
+    async fn a_stopped_container_is_reported_by_name() {
+        // Path: /v1.xx/containers/{id}/json
+        let app = Router::new().fallback(|uri: axum::http::Uri| async move {
+            let id = uri.path().split('/').rev().nth(1).unwrap_or_default().to_string();
+            let (name, running) = match id.as_str() {
+                "id-api" => ("/litebin-shop.api", false),
+                _ => ("/litebin-shop.db", true),
+            };
+            Json(json!({ "Id": id, "Name": name, "State": { "Running": running, "ExitCode": 1 } }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut state = Arc::unwrap_or_clone(super::wake_guard_tests::test_state());
+        state.docker = Arc::new(DockerManager::new_for_tests_at(&url));
+
+        let crashed = crashed_containers(&state, "shop", &["id-db".to_string(), "id-api".to_string()]).await;
+        assert_eq!(crashed, ["litebin-shop.api"]);
+    }
+}
+
+#[cfg(test)]
 mod wake_guard_tests {
     //! Guards must be handled without holding a DashMap Entry — the completed
     //! branches call `wake_locks.remove()` on the same shard, which deadlocks
@@ -604,7 +662,7 @@ mod wake_guard_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn test_state() -> Arc<AgentState> {
+    pub(super) fn test_state() -> Arc<AgentState> {
         Arc::new(AgentState {
             config: Arc::new(crate::config::Config {
                 agent_port: 0,

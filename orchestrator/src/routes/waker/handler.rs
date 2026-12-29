@@ -6,18 +6,18 @@ use std::sync::Arc;
 use litebin_common::proxy::{WakeClient, classify_wake_client};
 use litebin_common::types::ProjectStatus;
 use litebin_common::wake_wait::{
-    MAX_HELD_BODY, MULTI_SVC_HEALTH_COOLDOWN, PROXY_BUDGET_JUST_WOKEN, PROXY_BUDGET_RUNNING, WAKE_FAILURE_WINDOW,
-    WAKE_WAIT_PATH, WakeGuard,
+    MULTI_SVC_HEALTH_COOLDOWN, PROXY_BUDGET_JUST_WOKEN, PROXY_BUDGET_RUNNING, WAKE_FAILURE_WINDOW, WAKE_WAIT_PATH,
+    WakeGuard,
 };
 use litebin_common::waker::{
-    HeldRequest, error_page, loading_page, not_found_page, not_ready_json_response, not_ready_page,
+    HeldRequest, buffer_body, error_page, loading_page, not_found_page, not_ready_json_response, not_ready_page,
     offline_json_response, offline_page, page_or_starting, proxy_request, proxy_with_retry, retire_guard, waiting_page,
     wake_wait_response,
 };
 
 use crate::AppState;
 
-use super::helpers::{handle_down_services, resolve_alias_project, try_acquire_project_lock};
+use super::helpers::{handle_down_services, resolve_alias_project};
 
 /// Docker-network upstream: `litebin-{id}:{internal_port}` for single-service, the running public service for multi.
 pub(crate) async fn resolve_request_upstream(
@@ -549,7 +549,7 @@ pub async fn wake_for_host(
 
     // Single-flight: first caller spawns the wake + guard; others hold on the guard.
     let guard = Arc::new(WakeGuard::new());
-    let permit = match try_acquire_project_lock(&state, &project_id) {
+    let permit = match state.try_lock_project(&project_id) {
         Some(p) => p,
         None => {
             tracing::info!(project = %project_id, "waker: another operation in progress");
@@ -732,7 +732,10 @@ pub async fn wake(State(state): State<AppState>, req: axum::http::Request<axum::
     let method = parts.method.clone();
     let uri = parts.uri.clone();
     let headers = parts.headers.clone();
-    let body = axum::body::to_bytes(body, MAX_HELD_BODY).await.unwrap_or_default();
+    let body = match buffer_body(body).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
+    };
 
     // Machine-shaped misses answer in JSON, never the SPA.
     if uri.path() == "/api" || uri.path().starts_with("/api/") {
@@ -812,6 +815,9 @@ pub async fn waker_intercept(
     let method = parts.method.clone();
     let uri = parts.uri.clone();
     let headers = parts.headers.clone();
-    let body = axum::body::to_bytes(body, MAX_HELD_BODY).await.unwrap_or_default();
+    let body = match buffer_body(body).await {
+        Ok(body) => body,
+        Err(refused) => return refused,
+    };
     wake_for_host(state, &host, client, method, &uri, &headers, body).await
 }

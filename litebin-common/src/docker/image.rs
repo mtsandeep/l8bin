@@ -276,6 +276,22 @@ impl DockerManager {
         self.pull_image_with_progress(image, force, None).await
     }
 
+    /// Make `image` available before a running container is replaced with it. When
+    /// a forced refresh fails, a copy already on this node is good enough: locally
+    /// built images have no registry to refresh from.
+    pub async fn ensure_image(&self, image: &str, force: bool) -> anyhow::Result<()> {
+        // Uploaded images are loaded onto the node ahead of time.
+        if image.starts_with("sha256:") {
+            return Ok(());
+        }
+        let Err(error) = self.pull_image_with_opts(image, force).await else { return Ok(()) };
+        if self.inspect_image_id(&self.resolved_image_ref(image)).await.is_ok() {
+            tracing::warn!(image = %image, error = %error, "pull failed, using the copy on this node");
+            return Ok(());
+        }
+        Err(error)
+    }
+
     /// Pull a Docker image (always contacts the registry).
     pub async fn pull_image(&self, image: &str) -> anyhow::Result<String> {
         self.pull_image_with_opts(image, true).await

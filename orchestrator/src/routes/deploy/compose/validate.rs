@@ -106,8 +106,7 @@ pub(super) async fn validate_compose_request(
         .bind(project_id)
         .fetch_optional(&state.db)
         .await
-        .ok()
-        .flatten();
+        .map_err(ApiError::from)?;
     let is_background = form.is_background.or(existing_background).unwrap_or(false);
 
     let public_service = if is_background {
@@ -284,8 +283,7 @@ pub(super) async fn validate_compose_request(
         .bind(project_id)
         .fetch_optional(&state.db)
         .await
-        .ok()
-        .flatten()
+        .map_err(ApiError::from)?
         .unwrap_or((requested_stop, requested_mins, requested_start))
     } else {
         (requested_stop, requested_mins, requested_start)

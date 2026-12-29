@@ -177,9 +177,13 @@ impl DockerManager {
 
     /// Create a DockerManager without connecting to the Docker socket — for use in tests only.
     pub fn new_for_tests() -> Self {
-        #[allow(clippy::expect_used)] // the address is a constant, valid URL
-        let docker = Docker::connect_with_http("http://127.0.0.1:1", 4, bollard::API_DEFAULT_VERSION)
-            .expect("http docker client");
+        Self::new_for_tests_at("http://127.0.0.1:1")
+    }
+
+    /// [`Self::new_for_tests`] talking to a stub Docker API at `url`.
+    pub fn new_for_tests_at(url: &str) -> Self {
+        #[allow(clippy::expect_used)] // tests pass a valid URL
+        let docker = Docker::connect_with_http(url, 4, bollard::API_DEFAULT_VERSION).expect("http docker client");
         Self {
             docker,
             network: "test".to_string(),

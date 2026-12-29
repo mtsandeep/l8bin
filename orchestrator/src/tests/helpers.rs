@@ -105,6 +105,32 @@ pub(crate) async fn test_server_with_db_config(config: Config) -> (TestServer, S
     (server, db)
 }
 
+/// A running auto-stop project whose one-minute timeout passed long ago.
+pub(crate) async fn insert_idle_project(db: &SqlitePool, id: &str) {
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query(
+        "INSERT OR IGNORE INTO users (id, username, password_hash, is_admin, created_at, updated_at)
+         VALUES ('test-user', 'testuser', 'hash', 0, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO projects (id, user_id, image, internal_port, status, container_id, auto_stop_enabled,
+             auto_stop_timeout_mins, last_active_at, created_at, updated_at)
+         VALUES (?, 'test-user', 'test-image:latest', 8080, 'running', 'fake-container', 1, 1, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(now - 86400)
+    .bind(now - 86400)
+    .bind(now)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 /// In-memory DB + full AppState; callers wrap it in a TestServer (or a real-socket server).
 pub(crate) async fn build_test_state(config: Config) -> (AppState, SqlitePool) {
     let db = SqlitePool::connect("sqlite::memory:").await.unwrap();

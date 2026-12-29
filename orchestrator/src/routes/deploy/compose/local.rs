@@ -4,8 +4,8 @@ use crate::AppState;
 use crate::status::{self, ProjectUpdateFields};
 use litebin_common::types::ProjectStatus;
 
-/// The background local deploy task: remove existing containers (full or
-/// targeted), pull images with progress logs, start services, sync routes,
+/// The background local deploy task: pull images with progress logs, remove
+/// existing containers (full or targeted), start services, sync routes,
 /// and clean up old per-service images.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_local_compose_deploy(
@@ -21,6 +21,18 @@ pub(super) async fn run_local_compose_deploy(
     was_stopped: bool,
     force_pull: bool,
 ) -> Result<(), anyhow::Error> {
+    // Pull before touching a running container: a failed pull must leave the old
+    // version serving. A stopped project starts every service, so it needs every image.
+    let pull_targets = target_services_clone.as_ref().filter(|_| !was_stopped);
+    pull_service_images(
+        &state_clone,
+        &project_id_clone,
+        &compose_clone,
+        start_order_clone.iter().filter(|name| pull_targets.is_none_or(|targets| targets.contains(name))),
+        force_pull,
+    )
+    .await?;
+
     // Partial redeploy: only recreate targeted services
     if let Some(ref targets) = target_services_clone {
         tracing::info!(project = %project_id_clone, targets = ?targets, "partial compose redeploy");
@@ -72,7 +84,7 @@ pub(super) async fn run_local_compose_deploy(
             anyhow::bail!("start_services failed: {}", e.message());
         }
     } else {
-        // Full deploy: clean up existing containers, pull images, start all services
+        // Full deploy: clean up existing containers, start all services
         if let Ok(all_containers) = state_clone.docker.list_project_workload_containers(&project_id_clone).await {
             for cid in &all_containers {
                 let service_name =
@@ -87,28 +99,6 @@ pub(super) async fn run_local_compose_deploy(
                     let _ = status::set_service_removed(&state_clone.db, &project_id_clone, &service_name).await;
                 }
             }
-        }
-
-        // Pull all images before starting (fail on any pull error)
-        let images: Vec<String> =
-            start_order_clone.iter().filter_map(|name| compose_clone.services[name].image.clone()).collect();
-        let mut pull_errors = Vec::new();
-        for image in &images {
-            if !image.starts_with("sha256:") {
-                let log_state = state_clone.clone();
-                let log_project_id = project_id_clone.clone();
-                let on_progress: Box<dyn Fn(&str) + Send + Sync> = Box::new(move |msg: &str| {
-                    crate::routes::deploy::logs::push_deploy_log(&log_state, &log_project_id, msg);
-                });
-                if let Err(e) = state_clone.docker.pull_image_with_progress(image, force_pull, Some(on_progress)).await
-                {
-                    pull_errors.push(format!("{}: {}", image, e));
-                }
-            }
-        }
-        if !pull_errors.is_empty() {
-            let msg = pull_errors.join("; ");
-            anyhow::bail!("failed to pull images: {}", msg);
         }
 
         // Start all services using the unified function
@@ -160,7 +150,7 @@ pub(super) async fn run_local_compose_deploy(
         .sync_routes(
             &route_entries,
             &state_clone.platform.domain(),
-            crate::platform::previous_domain(&state_clone.db).await.as_deref(),
+            crate::platform::previous_domain(&state_clone.db).await?.as_deref(),
             &orchestrator_upstream,
             &state_clone.platform.dashboard_subdomain(),
             &state_clone.platform.poke_subdomain(),
@@ -189,6 +179,35 @@ pub(super) async fn run_local_compose_deploy(
         }
     }
 
+    Ok(())
+}
+
+/// Pull the images `services` need. Every failure is reported at once.
+async fn pull_service_images(
+    state: &AppState,
+    project_id: &str,
+    compose: &compose_bollard::ComposeFile,
+    services: impl Iterator<Item = &String>,
+    force_pull: bool,
+) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for image in services.filter_map(|name| compose.services[name].image.as_deref()) {
+        // Uploaded images are already on the node; no registry has them.
+        if image.starts_with("sha256:") {
+            continue;
+        }
+        let log_state = state.clone();
+        let log_project_id = project_id.to_string();
+        let on_progress: Box<dyn Fn(&str) + Send + Sync> = Box::new(move |msg: &str| {
+            crate::routes::deploy::logs::push_deploy_log(&log_state, &log_project_id, msg);
+        });
+        if let Err(e) = state.docker.pull_image_with_progress(image, force_pull, Some(on_progress)).await {
+            failures.push(format!("{image}: {e}"));
+        }
+    }
+    if !failures.is_empty() {
+        anyhow::bail!("failed to pull images: {}", failures.join("; "));
+    }
     Ok(())
 }
 

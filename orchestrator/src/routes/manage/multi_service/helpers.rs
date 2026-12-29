@@ -130,10 +130,9 @@ struct ServiceRow {
 
 /// Assemble the agent batch-run request shared by start/recreate/deploy/stage.
 ///
-/// Per-service resource overrides and global default limits are read here —
-/// tolerantly: a read failure degrades to no overrides / platform defaults.
-/// Registry state errors propagate instead of degrading, so a broken registry
-/// config fails the deploy visibly.
+/// Per-service resource overrides, global default limits and registry state are
+/// read here. A failed read fails the operation: running with defaults would
+/// silently drop limits the user set.
 /// Capability flags are resolved by the caller (fresh lookups for lifecycle
 /// paths, persisted values during deploy) and passed in via `inputs`.
 pub(crate) async fn build_batch_run_payload(
@@ -145,8 +144,7 @@ pub(crate) async fn build_batch_run_payload(
     )
     .bind(&inputs.project_id)
     .fetch_all(db)
-    .await
-    .unwrap_or_default();
+    .await?;
     let service_resources: HashMap<String, ServiceResources> = service_rows
         .iter()
         .filter(|row| row.memory_limit_mb.is_some() || row.cpu_limit.is_some())
@@ -158,8 +156,8 @@ pub(crate) async fn build_batch_run_payload(
         })
         .collect();
 
-    let default_memory_limit_mb = read_setting(db, "default_memory_limit_mb", 1024).await;
-    let default_cpu_limit = read_setting(db, "default_cpu_limit", 1.0).await;
+    let default_memory_limit_mb = read_setting(db, "default_memory_limit_mb", 1024).await?;
+    let default_cpu_limit = read_setting(db, "default_cpu_limit", 1.0).await?;
 
     let registry_config = match inputs.node_id.as_deref().filter(|node| *node != "local") {
         Some(node_id) => crate::nodes::registry_auth::registry_config_for_node(db, node_id).await?,
@@ -184,14 +182,10 @@ pub(crate) async fn build_batch_run_payload(
     })
 }
 
-async fn read_setting<T: std::str::FromStr>(db: &sqlx::SqlitePool, key: &str, default: T) -> T {
-    sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
-        .bind(key)
-        .fetch_one(db)
-        .await
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
+async fn read_setting<T: std::str::FromStr>(db: &sqlx::SqlitePool, key: &str, default: T) -> Result<T, sqlx::Error> {
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = ?").bind(key).fetch_optional(db).await?;
+    Ok(value.and_then(|value| value.parse().ok()).unwrap_or(default))
 }
 
 #[cfg(test)]

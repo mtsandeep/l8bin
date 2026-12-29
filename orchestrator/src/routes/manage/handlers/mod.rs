@@ -53,17 +53,16 @@ pub(crate) async fn volume_list(db: &sqlx::SqlitePool, project: &crate::db::mode
 }
 
 /// Compose-declared anonymous volume mounts (`volume_name` NULL rows).
-pub(crate) async fn anonymous_mount_count(db: &sqlx::SqlitePool, project_id: &str) -> i64 {
+pub(crate) async fn anonymous_mount_count(db: &sqlx::SqlitePool, project_id: &str) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT COUNT(*) FROM project_volumes WHERE project_id = ? AND volume_name IS NULL")
         .bind(project_id)
         .fetch_one(db)
         .await
-        .unwrap_or(0)
 }
 
 /// Absolute bind mounts (`/…` volume rows) — user-managed host paths that
 /// transfers never carry.
-pub(crate) async fn absolute_bind_count(db: &sqlx::SqlitePool, project_id: &str) -> i64 {
+pub(crate) async fn absolute_bind_count(db: &sqlx::SqlitePool, project_id: &str) -> Result<i64, sqlx::Error> {
     // Exclude the docker socket — nothing to move.
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM project_volumes \
@@ -73,7 +72,6 @@ pub(crate) async fn absolute_bind_count(db: &sqlx::SqlitePool, project_id: &str)
     .bind(project_id)
     .fetch_one(db)
     .await
-    .unwrap_or(0)
 }
 
 pub(crate) fn anonymous_volume_warning(count: i64) -> String {

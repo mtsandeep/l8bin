@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::proxy::{WakeClient, is_hop_by_hop};
 use crate::wake_wait::{
-    PROXY_ATTEMPT_CAP, PROXY_RETRY_TICK, WAKE_ASSET_HOLD_CAP, WAKE_GUARD_RETENTION, WAKE_WAIT_HEADER,
+    MAX_HELD_BODY, PROXY_ATTEMPT_CAP, PROXY_RETRY_TICK, WAKE_ASSET_HOLD_CAP, WAKE_GUARD_RETENTION, WAKE_WAIT_HEADER,
     WAKE_WAIT_POLL_CAP, WakeGuard, wake_silent_hold,
 };
 use crate::waker_pages;
@@ -225,6 +225,18 @@ async fn proxy_attempt(
     }
 }
 
+/// Buffer a request body so it can be held and replayed; `Err` is the 413 to
+/// answer with. A body over the limit must never be forwarded as an empty one.
+#[allow(clippy::result_large_err)] // the error is the ready-made response
+pub async fn buffer_body(body: Body) -> Result<Bytes, Response> {
+    axum::body::to_bytes(body, MAX_HELD_BODY).await.map_err(|error| {
+        tracing::warn!(error = %error, limit = MAX_HELD_BODY, "waker: request body rejected");
+        let mib = MAX_HELD_BODY / (1024 * 1024);
+        let message = format!("request body is unreadable or larger than the {mib} MiB allowed while the app wakes up");
+        json_response(StatusCode::PAYLOAD_TOO_LARGE, None, json!({ "error": message }).to_string())
+    })
+}
+
 /// The buffered original request a held request proxies once its wake finishes.
 pub struct HeldRequest<'a> {
     pub method: Method,
@@ -299,6 +311,16 @@ mod tests {
     /// The answer a proxy returns for `status`.
     fn proxied(status: StatusCode) -> Option<Response> {
         Some(status_response(status))
+    }
+
+    #[tokio::test]
+    async fn an_oversized_body_is_refused_not_emptied() {
+        let at_limit = buffer_body(Body::from(vec![1u8; MAX_HELD_BODY])).await.unwrap();
+        assert_eq!(at_limit.len(), MAX_HELD_BODY);
+
+        let refused = buffer_body(Body::from(vec![1u8; MAX_HELD_BODY + 1])).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body_string(refused).await.contains("10 MiB"));
     }
 
     async fn assert_starting_json(resp: Response) {

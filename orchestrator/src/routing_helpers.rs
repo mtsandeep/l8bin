@@ -219,6 +219,9 @@ async fn resolve_sleeping_custom_domain_routes(
 
 /// Resolve all routes: running projects + sleeping custom domain routes.
 /// This is the single entry point that every call site should use.
+///
+/// All or nothing: a sync replaces Caddy's whole config, so a partial list would
+/// take the missing projects offline. On error, keep the config Caddy has.
 pub async fn resolve_all_routes(
     db: &SqlitePool,
     domain: &str,
@@ -226,15 +229,10 @@ pub async fn resolve_all_routes(
 ) -> anyhow::Result<Vec<ProjectRoute>> {
     let mut routes = resolve_routes_for_domain(db, domain, orchestrator_upstream).await?;
     // The retained previous domain serves the same projects during its grace window.
-    if let Some(prev) = crate::platform::previous_domain(db).await
+    if let Some(prev) = crate::platform::previous_domain(db).await?
         && prev != domain
     {
-        match resolve_routes_for_domain(db, &prev, orchestrator_upstream).await {
-            Ok(prev_routes) => routes.extend(prev_routes),
-            Err(e) => {
-                tracing::warn!(error = %e, previous_domain = %prev, "failed to resolve previous-domain routes")
-            }
-        }
+        routes.extend(resolve_routes_for_domain(db, &prev, orchestrator_upstream).await?);
     }
     Ok(routes)
 }
@@ -334,10 +332,7 @@ pub(crate) async fn resolve_routes_for_domain(
         });
     }
 
-    match resolve_sleeping_custom_domain_routes(db, domain, orchestrator_upstream).await {
-        Ok(sleeping_cd_routes) => routes.extend(sleeping_cd_routes),
-        Err(e) => tracing::warn!(error = %e, "failed to resolve sleeping custom domain routes"),
-    }
+    routes.extend(resolve_sleeping_custom_domain_routes(db, domain, orchestrator_upstream).await?);
 
     Ok(routes)
 }
@@ -388,7 +383,13 @@ pub async fn run_route_sync(
         };
 
         let r = router.read().await.clone();
-        let previous = crate::platform::previous_domain(&db).await.filter(|p| p != &snap.domain);
+        let previous = match crate::platform::previous_domain(&db).await {
+            Ok(previous) => previous.filter(|p| p != &snap.domain),
+            Err(e) => {
+                tracing::error!(error = %e, "route sync: failed to read the previous domain");
+                continue;
+            }
+        };
         if let Err(e) = r
             .sync_routes(
                 &routes,

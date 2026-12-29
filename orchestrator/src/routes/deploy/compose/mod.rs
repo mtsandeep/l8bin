@@ -231,8 +231,12 @@ pub async fn deploy_compose(
     let existing_node_id_clone = p.existing_node_id.clone();
     let was_stopped_clone = p.was_stopped;
     let force_pull_clone = form.force_pull;
+    let docker_observe = p.docker_observe;
+    let project_custom_domain = p.project.custom_domain.clone();
+    let permit = p.permit;
 
     tokio::spawn(async move {
+        let _permit = permit;
         crate::routes::deploy::logs::push_deploy_log(&state_clone, &project_id_clone, "Compose deployment started");
 
         let result: Result<(), anyhow::Error> = local::run_local_compose_deploy(
@@ -262,7 +266,7 @@ pub async fn deploy_compose(
     });
 
     // Explain the fail-closed translation when observation was not granted.
-    let mut sock_warnings: Vec<String> = if !p.docker_observe && form.compose_yaml.contains("/docker.sock") {
+    let mut sock_warnings: Vec<String> = if !docker_observe && form.compose_yaml.contains("/docker.sock") {
         vec!["Docker socket declaration found without docker-observe — the raw socket was removed".into()]
     } else {
         vec![]
@@ -277,8 +281,8 @@ pub async fn deploy_compose(
         Json(json!({
             "status": "deploying",
             "project_id": form.project_id,
-            "url": if v.is_background { serde_json::Value::Null } else { json!(crate::routes::deploy::resolved_project_url(&form.project_id, p.project.custom_domain.as_deref(), &state.platform.domain())) },
-            "custom_domain": p.project.custom_domain,
+            "url": if v.is_background { serde_json::Value::Null } else { json!(crate::routes::deploy::resolved_project_url(&form.project_id, project_custom_domain.as_deref(), &state.platform.domain())) },
+            "custom_domain": project_custom_domain,
             "message": "Compose deployment started in background",
             "warnings": sock_warnings,
         })),

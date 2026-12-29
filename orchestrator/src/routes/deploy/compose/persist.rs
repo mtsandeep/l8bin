@@ -1,7 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-
-use tokio::sync::Semaphore;
 
 use crate::AppState;
 use litebin_common::error::ApiError;
@@ -20,6 +17,8 @@ pub(super) struct PersistedCompose {
     pub old_service_digests: HashMap<String, String>,
     pub existing_node_id: Option<String>,
     pub was_stopped: bool,
+    /// Keeps the project locked until the deploy is done. The background task takes it along.
+    pub permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// Acquire the deploy lock, resolve + preflight the target node, capture old
@@ -42,18 +41,16 @@ pub(super) async fn persist_compose_deploy(
     };
 
     // Acquire deploy lock
-    let semaphore =
-        state.project_locks.entry(project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-    let _permit = semaphore.acquire().await.map_err(|_| ApiError::internal("project deploy lock closed"))?;
+    let permit = state.lock_project(project_id).await?;
 
     // Re-read the sticky node under the deploy lock so a queued redeploy sees
     // the target selected by the deploy that ran immediately before it.
-    let existing_node_id: Option<String> = sqlx::query_scalar("SELECT node_id FROM projects WHERE id = ?")
-        .bind(project_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+    let existing_node_id: Option<String> =
+        sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
 
     // Resolve the sticky/override/automatic target and validate host-network
     // eligibility before changing project state, grants, artifacts, or stage metadata.
@@ -101,8 +98,7 @@ pub(super) async fn persist_compose_deploy(
         )
         .bind(project_id)
         .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
+        .await?
         .into_iter()
         .collect();
         let (patched_yaml, filled) =
@@ -142,9 +138,7 @@ pub(super) async fn persist_compose_deploy(
         sqlx::query_scalar::<_, String>("SELECT status FROM projects WHERE id = ?")
             .bind(project_id)
             .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .is_some_and(|s| s == "stopped")
     } else {
         false
@@ -161,18 +155,10 @@ pub(super) async fn persist_compose_deploy(
 
     // On redeploy, preserve existing raw-port access unless explicitly provided.
     let db_allow_raw_ports = if v.is_update && form.allow_raw_ports.is_none() {
-        let existing = match sqlx::query_scalar::<_, bool>("SELECT allow_raw_ports FROM projects WHERE id = ?")
+        sqlx::query_scalar::<_, bool>("SELECT allow_raw_ports FROM projects WHERE id = ?")
             .bind(project_id)
             .fetch_optional(&state.db)
-            .await
-        {
-            Ok(row) => row,
-            Err(e) => {
-                tracing::warn!(project_id = %project_id, error = %e, "compose deploy: failed to read allow_raw_ports, using defaults");
-                None
-            }
-        };
-        existing.or(form.allow_raw_ports)
+            .await?
     } else {
         form.allow_raw_ports
     };
@@ -292,9 +278,7 @@ pub(super) async fn persist_compose_deploy(
         .bind(project_id)
         .bind(svc_name)
         .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+        .await?;
         let (memory_limit_mb, cpu_limit, limits_overridden) = match existing_override {
             Some((m, c, true)) => (m, c, true),
             Some((m, c, false)) => {
@@ -396,6 +380,7 @@ pub(super) async fn persist_compose_deploy(
         old_service_digests,
         existing_node_id,
         was_stopped,
+        permit,
     })
 }
 

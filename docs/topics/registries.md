@@ -88,7 +88,3 @@ Setting `is_default: true` unsets the previous default. Setting `is_default: fal
 - Credentials are stored in the platform SQLite database in plaintext — the same trust level as the Cloudflare API token in Settings. `GET /registries` never includes the full value; the dashboard only ever shows it after you type it.
 - Credentials travel to agents only inside mTLS-encrypted deploy requests and are never persisted agent-side.
 - Registry management (`GET/POST/PUT/DELETE /registries`) requires a dashboard session. `GET /registries/push-default` also accepts a deploy token so `l8b build --push`, `l8b deploy`, and `l8b ship` can push to the configured push target.
-
-## Migrating from the old environment variables
-
-`LITEBIN_REGISTRY_URL` / `LITEBIN_REGISTRY_AUTH` (and the `~/.docker/config.json` fallback) are gone. If you used them, add the registry once in Settings → Registries and remove the variables — behavior is otherwise identical, plus multi-registry and agent distribution now work.

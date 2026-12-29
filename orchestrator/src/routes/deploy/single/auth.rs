@@ -45,8 +45,7 @@ pub(super) async fn validate_project_id(state: &AppState, payload: &DeployReques
     )
     .bind(&payload.project_id)
     .fetch_optional(&state.db)
-    .await
-    .unwrap_or(None);
+    .await?;
 
     if let Some(pid) = alias_conflict {
         return Err(ApiError::conflict(format!(

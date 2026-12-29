@@ -178,14 +178,10 @@ async fn setting_or(db: &SqlitePool, key: &str, fallback: &str) -> anyhow::Resul
 }
 
 /// The retained previous platform domain during the post-change grace window.
-pub async fn previous_domain(db: &SqlitePool) -> Option<String> {
-    let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'previous_domain'")
-        .bind("previous_domain")
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
-    value.filter(|v| !v.is_empty())
+pub async fn previous_domain(db: &SqlitePool) -> Result<Option<String>, sqlx::Error> {
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'previous_domain'").fetch_optional(db).await?;
+    Ok(value.filter(|v| !v.is_empty()))
 }
 
 /// The domain staged by a running change job (approved for TLS before it persists).

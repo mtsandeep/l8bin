@@ -38,7 +38,9 @@ async fn run_domain_job(state: &AppState, job_id: &str, start_from: usize) {
     if start_from <= 1 {
         update_job_step(state, job_id, 1, DomainStepStatus::Running, None);
         let host = format!("{}.{}", state.platform.dashboard_subdomain(), new_domain);
-        let mut expected_ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await;
+        let mut expected_ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip)
+            .await
+            .unwrap_or_else(|_| state.config.public_ip.clone());
         if expected_ip.is_empty() {
             expected_ip = litebin_common::net::detect_public_ip().await.unwrap_or_default();
         }
@@ -241,7 +243,14 @@ pub async fn retire_previous(State(state): State<AppState>) -> Result<Json<serde
 }
 
 pub(crate) async fn retire_previous_domain(state: &AppState) -> bool {
-    let Some(prev) = crate::platform::previous_domain(&state.db).await else { return false };
+    let prev = match crate::platform::previous_domain(&state.db).await {
+        Ok(Some(prev)) => prev,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read the previous domain; retrying on the next sweep");
+            return false;
+        }
+    };
     let _ = super::delete_setting(&state.db, "previous_domain").await;
     let _ = super::delete_setting(&state.db, "previous_domain_retire_at").await;
     state.platform.set_previous_domain(String::new());
@@ -336,7 +345,7 @@ pub async fn domain_preflight(
         cloudflare_api_token: payload.cloudflare_api_token.clone(),
         cloudflare_zone_id: payload.cloudflare_zone_id.clone(),
     };
-    let outcome = run_domain_preflight(&state, &domain, &creds).await;
+    let outcome = run_domain_preflight(&state, &domain, &creds).await?;
     let ok = outcome.errors.is_empty();
     Ok(Json(DomainPreflightResponse {
         ok,
@@ -370,7 +379,11 @@ pub(crate) struct PreflightCreds {
     pub cloudflare_zone_id: Option<String>,
 }
 
-async fn run_domain_preflight(state: &AppState, domain: &str, creds: &PreflightCreds) -> PreflightOutcome {
+async fn run_domain_preflight(
+    state: &AppState,
+    domain: &str,
+    creds: &PreflightCreds,
+) -> Result<PreflightOutcome, ApiError> {
     use crate::cloudflare_router::dns::{desired_dns_records, resolved_dns_ip, zone_for_name};
 
     let mut errors = Vec::new();
@@ -380,7 +393,7 @@ async fn run_domain_preflight(state: &AppState, domain: &str, creds: &PreflightC
     let current = state.platform.domain();
     if domain == current {
         errors.push("new domain is the same as the current domain".into());
-        return PreflightOutcome { errors, warnings, checks, detected_public_ip: None, plan: None };
+        return Ok(PreflightOutcome { errors, warnings, checks, detected_public_ip: None, plan: None });
     }
 
     let sslip = crate::platform::PlatformSettings::is_tryout_domain(domain);
@@ -392,7 +405,7 @@ async fn run_domain_preflight(state: &AppState, domain: &str, creds: &PreflightC
     }
 
     // The IP records must point at: dns_target setting, else PUBLIC_IP, else detect.
-    let mut public_ip = resolved_dns_ip(&state.db, &state.config.public_ip).await;
+    let mut public_ip = resolved_dns_ip(&state.db, &state.config.public_ip).await?;
     if public_ip.is_empty() {
         public_ip = litebin_common::net::detect_public_ip().await.unwrap_or_default();
     }
@@ -456,7 +469,7 @@ async fn run_domain_preflight(state: &AppState, domain: &str, creds: &PreflightC
                         &state.platform.dashboard_subdomain(),
                         &state.platform.poke_subdomain(),
                     )
-                    .await;
+                    .await?;
                     let account_zones = cf.list_zones().await.unwrap_or_default();
                     let mut known_ips = std::collections::HashSet::from([public_ip.clone()]);
                     if let Ok(node_ips) = sqlx::query_scalar::<_, String>(
@@ -544,13 +557,13 @@ async fn run_domain_preflight(state: &AppState, domain: &str, creds: &PreflightC
         );
     }
 
-    PreflightOutcome {
+    Ok(PreflightOutcome {
         errors,
         warnings,
         checks,
         detected_public_ip: (!public_ip.is_empty()).then_some(public_ip),
         plan,
-    }
+    })
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -582,7 +595,7 @@ pub struct DomainApplyResponse {
     security(("session_auth" = []))
 )]
 pub async fn sslip_domain_preview(State(state): State<AppState>) -> Result<Json<SslipDomainResponse>, ApiError> {
-    let mut ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await;
+    let mut ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await?;
     if ip.is_empty() {
         ip = litebin_common::net::detect_public_ip().await.unwrap_or_default();
     }
@@ -614,7 +627,7 @@ pub async fn domain_apply(
 ) -> Result<Json<DomainApplyResponse>, ApiError> {
     let routing_mode = if payload.sslip { Some("master_proxy".to_string()) } else { payload.routing_mode.clone() };
     let domain = if payload.sslip {
-        let mut ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await;
+        let mut ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await?;
         if ip.is_empty() {
             ip = litebin_common::net::detect_public_ip().await.unwrap_or_default();
         }
@@ -633,7 +646,7 @@ pub async fn domain_apply(
         payload.cloudflare_zone_id.as_deref(),
     )
     .await?;
-    let preflight = run_domain_preflight(&state, &domain, &PreflightCreds::default()).await;
+    let preflight = run_domain_preflight(&state, &domain, &PreflightCreds::default()).await?;
     let (errors, warnings) = (preflight.errors, preflight.warnings);
     if !errors.is_empty() {
         return Err(ApiError::bad_request(errors.join("; ")));

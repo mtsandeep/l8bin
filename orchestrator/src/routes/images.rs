@@ -200,12 +200,12 @@ pub async fn upload_target(
     };
 
     // Same resolution as the deploy will use, so the image lands where the container runs.
-    let sticky_node_id: Option<String> = sqlx::query_scalar("SELECT node_id FROM projects WHERE id = ?")
-        .bind(&req.project_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+    let sticky_node_id: Option<String> =
+        sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM projects WHERE id = ?")
+            .bind(&req.project_id)
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
     let node_id = nodes::selector::select_node_for_sticky(&state.db, sticky_node_id.as_deref(), req.node_id.clone())
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;

@@ -190,9 +190,9 @@ pub async fn load_settings(state: &AppState) -> Result<GlobalSettings, ApiError>
         dashboard_subdomain: snap.dashboard_subdomain,
         poke_subdomain: snap.poke_subdomain,
         tryout: crate::platform::PlatformSettings::is_tryout_domain(&snap.domain),
-        previous_domain: crate::platform::previous_domain(&state.db).await,
+        previous_domain: crate::platform::previous_domain(&state.db).await?,
         public_ip: {
-            let ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await;
+            let ip = crate::cloudflare_router::dns::resolved_dns_ip(&state.db, &state.config.public_ip).await?;
             if ip.is_empty() { litebin_common::net::detect_public_ip().await.unwrap_or_default() } else { ip }
         },
         previous_domain_retire_at: sqlx::query_scalar(
@@ -288,7 +288,8 @@ pub(super) async fn sync_platform_routes(state: &AppState, sync_dns: bool) -> Re
     let routes = crate::routing_helpers::resolve_all_routes(&state.db, &snap.domain, &orchestrator_upstream)
         .await
         .map_err(|e| e.to_string())?;
-    let previous = crate::platform::previous_domain(&state.db).await.filter(|p| p != &snap.domain);
+    let previous =
+        crate::platform::previous_domain(&state.db).await.map_err(|e| e.to_string())?.filter(|p| p != &snap.domain);
 
     state
         .router

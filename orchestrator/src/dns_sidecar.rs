@@ -155,20 +155,20 @@ async fn resolves_to(name: &str, ip: &str) -> bool {
 }
 
 /// Non-background custom domains (+ their www pairs).
-async fn custom_domain_candidates(db: &sqlx::SqlitePool) -> Vec<String> {
-    sqlx::query_scalar::<_, String>(
+async fn custom_domain_candidates(db: &sqlx::SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    let domains = sqlx::query_scalar::<_, String>(
         "SELECT custom_domain FROM projects
          WHERE is_background = 0 AND custom_domain IS NOT NULL AND custom_domain != ''",
     )
     .fetch_all(db)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .flat_map(|cd| {
-        let www = format!("www.{cd}");
-        [cd, www]
-    })
-    .collect()
+    .await?;
+    Ok(domains
+        .into_iter()
+        .flat_map(|cd| {
+            let www = format!("www.{cd}");
+            [cd, www]
+        })
+        .collect())
 }
 
 /// Build the internal zone served to containers on THIS host.
@@ -185,7 +185,7 @@ pub async fn desired_internal_zone(
     config_public_ip: &str,
     routing_mode: &RoutingMode,
     gateway_ip: &str,
-) -> ZoneSpec {
+) -> Result<ZoneSpec, sqlx::Error> {
     let host_ip = resolved_platform_ip(snap, config_public_ip);
     let mut zone = ZoneSpec { answer_ip: gateway_ip.to_string(), ..Default::default() };
 
@@ -206,18 +206,18 @@ pub async fn desired_internal_zone(
                 &snap.dashboard_subdomain,
                 &snap.poke_subdomain,
             )
-            .await;
+            .await?;
             zone.exact_names = desired.into_iter().filter(|(_, ip)| ip == &host_ip).map(|(name, _)| name).collect();
         }
     }
 
     // Custom domains (all modes): same-host public resolution required.
-    for cd in custom_domain_candidates(db).await {
+    for cd in custom_domain_candidates(db).await? {
         if !zone.exact_names.iter().any(|n| n.eq_ignore_ascii_case(&cd)) && resolves_to(&cd, &host_ip).await {
             zone.exact_names.push(cd);
         }
     }
-    zone
+    Ok(zone)
 }
 
 /// Per-node internal zone (cloudflare_dns mode only): exact names whose
@@ -229,7 +229,7 @@ async fn desired_node_zone(
     snap: &PlatformSettings,
     config_public_ip: &str,
     node_ip: &str,
-) -> ZoneSpec {
+) -> Result<ZoneSpec, sqlx::Error> {
     let host_ip = resolved_platform_ip(snap, config_public_ip);
     let desired = crate::cloudflare_router::dns::desired_dns_records(
         db,
@@ -238,17 +238,17 @@ async fn desired_node_zone(
         &snap.dashboard_subdomain,
         &snap.poke_subdomain,
     )
-    .await;
+    .await?;
     let mut zone = ZoneSpec {
         exact_names: desired.into_iter().filter(|(_, ip)| ip == node_ip).map(|(name, _)| name).collect(),
         ..Default::default()
     };
-    for cd in custom_domain_candidates(db).await {
+    for cd in custom_domain_candidates(db).await? {
         if !zone.exact_names.iter().any(|n| n.eq_ignore_ascii_case(&cd)) && resolves_to(&cd, node_ip).await {
             zone.exact_names.push(cd);
         }
     }
-    zone
+    Ok(zone)
 }
 
 /// Periodic reconcile (janitor-style): ensure/remove the sidecar per the
@@ -333,8 +333,12 @@ pub async fn run_sidecar_reconcile(state: std::sync::Arc<crate::AppState>) {
 
             let snap = state.platform.snapshot();
             let mode = state.router.read().await.routing_mode();
-            let zone = desired_internal_zone(&state.db, &snap, &state.config.public_ip, &mode, &bind_ip).await;
-            if let Err(e) = client.push_zone(&zone).await {
+            let pushed = async {
+                let zone = desired_internal_zone(&state.db, &snap, &state.config.public_ip, &mode, &bind_ip).await?;
+                client.push_zone(&zone).await
+            }
+            .await;
+            if let Err(e) = pushed {
                 tracing::warn!(error = %e, "failed to push internal dns zone");
                 status.error = Some(e.to_string());
             }
@@ -355,7 +359,13 @@ pub async fn run_sidecar_reconcile(state: std::sync::Arc<crate::AppState>) {
                     }
                 };
                 for (node_id, node_ip) in nodes {
-                    let zone = desired_node_zone(&state.db, &snap, &state.config.public_ip, &node_ip).await;
+                    let zone = match desired_node_zone(&state.db, &snap, &state.config.public_ip, &node_ip).await {
+                        Ok(zone) => zone,
+                        Err(e) => {
+                            tracing::warn!(node = %node_id, error = %e, "dns zone push: failed to build the zone");
+                            continue;
+                        }
+                    };
                     match crate::nodes::client::AgentClient::resolve(&state, &node_id).await {
                         Ok(agent) => {
                             if let Err(e) = agent.push_dns_zone(&zone).await {
@@ -405,7 +415,8 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let zone = desired_internal_zone(&db, &snap(), "203.0.113.5", &RoutingMode::MasterProxy, "172.17.0.1").await;
+        let zone =
+            desired_internal_zone(&db, &snap(), "203.0.113.5", &RoutingMode::MasterProxy, "172.17.0.1").await.unwrap();
         assert_eq!(zone.answer_ip, "172.17.0.1");
         assert_eq!(zone.wildcard_domains, vec!["litebin.dev".to_string(), "old.dev".to_string()]);
         // No custom domains in the DB → none enumerated (and no public lookups).

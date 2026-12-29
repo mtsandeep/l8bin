@@ -83,8 +83,7 @@ pub async fn start_device_flow(
         sqlx::query_scalar("SELECT COUNT(*) FROM device_codes WHERE status = 'pending' AND expires_at > ?")
             .bind(now())
             .fetch_one(&state.db)
-            .await
-            .unwrap_or(0);
+            .await?;
     if pending > 100 {
         return Err(ApiError::too_many_requests("too many pending pairing requests; retry shortly"));
     }

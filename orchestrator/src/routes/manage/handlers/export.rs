@@ -96,11 +96,11 @@ pub async fn export_project(
     }
 
     let mut warnings = Vec::new();
-    let anon_mounts = super::anonymous_mount_count(&state.db, &project.id).await;
+    let anon_mounts = super::anonymous_mount_count(&state.db, &project.id).await?;
     if anon_mounts > 0 {
         warnings.push(super::anonymous_volume_warning(anon_mounts));
     }
-    let abs_binds = super::absolute_bind_count(&state.db, &project.id).await;
+    let abs_binds = super::absolute_bind_count(&state.db, &project.id).await?;
     if abs_binds > 0 {
         warnings.push(super::absolute_bind_warning(abs_binds));
     }
@@ -110,7 +110,7 @@ pub async fn export_project(
     let include_images = payload.include_images;
     if !include_images
         && litebin_common::export::manifest::project_image_refs(&state.db, &project)
-            .await
+            .await?
             .iter()
             .any(|r| r.starts_with("sha256:"))
     {
@@ -315,7 +315,7 @@ async fn run_export_inner(
     let mut captured_images: Vec<oci::CapturedImage> = Vec::new();
     if opts.include_images {
         let refs: Vec<String> = litebin_common::export::manifest::project_image_refs(&state.db, &project)
-            .await
+            .await?
             .into_iter()
             .filter(|r| r.starts_with("sha256:"))
             .collect();

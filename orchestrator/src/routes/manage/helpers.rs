@@ -352,6 +352,14 @@ pub async fn sync_caddy(state: &AppState) {
         }
     };
 
+    let previous_domain = match crate::platform::previous_domain(&state.db).await {
+        Ok(previous) => previous,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the previous domain");
+            return;
+        }
+    };
+
     let upstream = format!("litebin-orchestrator:{}", state.config.port);
     if let Err(e) = state
         .router
@@ -360,7 +368,7 @@ pub async fn sync_caddy(state: &AppState) {
         .sync_routes(
             &routes,
             &state.platform.domain(),
-            crate::platform::previous_domain(&state.db).await.as_deref(),
+            previous_domain.as_deref(),
             &upstream,
             &state.platform.dashboard_subdomain(),
             &state.platform.poke_subdomain(),

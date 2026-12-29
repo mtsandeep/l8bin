@@ -76,8 +76,7 @@ pub async fn delete_all_volumes(
     )
     .bind(&project_id)
     .fetch_all(&state.db)
-    .await
-    .unwrap_or_default()
+    .await?
     .into_iter()
     .map(|(name,)| name)
     .collect();

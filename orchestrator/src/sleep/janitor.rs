@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use litebin_common::docker::DockerErrorKind;
-use litebin_common::types::{DeployType, ProjectStatus};
+use litebin_common::types::{DeployType, Project, ProjectStatus};
 
 use crate::AppState;
 use crate::status::{self, ProjectUpdateFields};
@@ -49,138 +49,139 @@ async fn sweep(state: &AppState, router: &dyn litebin_common::routing::RoutingPr
         let _ = crate::routes::global_settings::retire_previous_domain(state).await;
     }
 
-    let now = chrono::Utc::now().timestamp();
-
-    let candidates = sqlx::query_as::<_, crate::db::models::Project>(
-        "SELECT * FROM projects WHERE is_background = 0 AND status = 'running' AND auto_stop_enabled = 1",
-    )
-    .fetch_all(&state.db)
-    .await?;
-
-    let idle_projects: Vec<crate::db::models::Project> = candidates
-        .into_iter()
-        .filter(|p| {
-            let timeout_secs = p.auto_stop_timeout_mins * 60;
-            // Anchor idleness at creation when no activity was ever recorded
-            // (e.g. projects imported before imports set last_active_at) —
-            // a missing timestamp must not count as instantly idle.
-            let anchor = p.last_active_at.or(Some(p.created_at));
-            anchor.map(|t| now - t >= timeout_secs).unwrap_or(true)
-        })
-        .collect();
-
-    if idle_projects.is_empty() {
+    let idle = idle_projects(&state.db, chrono::Utc::now().timestamp()).await?;
+    if idle.is_empty() {
         tracing::debug!("janitor: no idle projects");
         return Ok(());
     }
+    tracing::info!(count = idle.len(), "janitor: found idle projects");
 
-    tracing::info!(count = idle_projects.len(), "janitor: found idle projects");
-
-    // Pre-load service containers BEFORE marking as stopped (transition cascades
-    // service status, so we need the container_ids while services still show 'running').
-    let mut service_containers: std::collections::HashMap<String, Vec<(String, Option<String>)>> =
-        std::collections::HashMap::new();
-    for project in &idle_projects {
-        let rows: Vec<(String, Option<String>)> = if project.deploy_type == Some(DeployType::Compose) {
-            match sqlx::query_as(
-                "SELECT service_name, container_id FROM project_services WHERE project_id = ? AND container_id IS NOT NULL AND container_id != ''",
-            )
-            .bind(&project.id)
-            .fetch_all(&state.db)
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(project_id = %project.id, error = %e, "janitor: failed to fetch service containers, skipping project");
-                    Vec::new()
-                }
-            }
-        } else {
-            // Single-service: use projects.container_id
-            project.container_id.as_ref().map(|cid| vec![("web".to_string(), Some(cid.clone()))]).unwrap_or_default()
-        };
-        if !rows.is_empty() {
-            service_containers.insert(project.id.clone(), rows);
+    // Claim each project, then mark it stopped. One project failing never strands the others.
+    let mut claimed = Vec::new();
+    for project in idle {
+        let project_id = project.id.clone();
+        match claim_idle_project(state, project).await {
+            Ok(Some(stopping)) => claimed.push(stopping),
+            Ok(None) => tracing::debug!(project = %project_id, "janitor: project is busy or active again, skipping"),
+            Err(e) => tracing::warn!(project = %project_id, error = %e, "janitor: failed to stop project, skipping"),
         }
     }
-
-    // Mark all idle projects as stopped in DB first
-    for project in &idle_projects {
-        status::transition(
-            &state.db,
-            &project.id,
-            ProjectStatus::Stopped,
-            &ProjectUpdateFields { mapped_port: Some(None), ..Default::default() },
-            None,
-        )
-        .await?;
+    if claimed.is_empty() {
+        return Ok(());
     }
 
     // Resync routes — stopped projects are now excluded, so requests hit the
-    // waker instead of a dead upstream (eliminates the 502/timeout window)
+    // waker instead of a dead upstream (eliminates the 502/timeout window). The
+    // containers stop either way: Caddy falls back to the waker on a 502, while a
+    // project marked stopped with its containers running would never be swept again.
+    if let Err(e) = sync_routes(state, router).await {
+        tracing::warn!(error = %e, "janitor: route sync failed; stopping idle containers anyway");
+    }
+
+    for stopping in claimed {
+        stop_containers(state, &stopping).await;
+    }
+
+    Ok(())
+}
+
+/// True once a project has gone its whole timeout without traffic. Idleness is
+/// anchored at creation when no activity was ever recorded: a missing timestamp
+/// must not count as instantly idle.
+fn is_idle(project: &Project, now: i64) -> bool {
+    now - project.last_active_at.unwrap_or(project.created_at) >= project.auto_stop_timeout_mins * 60
+}
+
+/// Running web projects that opted into auto-stop and are past their timeout.
+pub(crate) async fn idle_projects(db: &sqlx::SqlitePool, now: i64) -> Result<Vec<Project>, sqlx::Error> {
+    let candidates = sqlx::query_as::<_, Project>(
+        "SELECT * FROM projects WHERE is_background = 0 AND status = 'running' AND auto_stop_enabled = 1",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(candidates.into_iter().filter(|project| is_idle(project, now)).collect())
+}
+
+/// An idle project marked stopped, with the containers left to stop.
+pub(crate) struct StoppingProject {
+    project: Project,
+    container_ids: Vec<String>,
+    /// Held until the containers are down, so no wake or deploy starts them meanwhile.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Lock `project` and mark it stopped. `None` when another operation holds it, or
+/// when it was used, stopped or redeployed since it was listed as idle.
+pub(crate) async fn claim_idle_project(state: &AppState, project: Project) -> anyhow::Result<Option<StoppingProject>> {
+    let Some(permit) = state.try_lock_project(&project.id) else { return Ok(None) };
+
+    let current: Option<Project> =
+        sqlx::query_as("SELECT * FROM projects WHERE id = ?").bind(&project.id).fetch_optional(&state.db).await?;
+    let now = chrono::Utc::now().timestamp();
+    let Some(project) =
+        current.filter(|p| p.status == ProjectStatus::Running && p.auto_stop_enabled && is_idle(p, now))
+    else {
+        return Ok(None);
+    };
+
+    // Read the containers first: the transition below cascades to the service rows.
+    let container_ids: Vec<String> = if project.deploy_type == Some(DeployType::Compose) {
+        sqlx::query_scalar(
+            "SELECT container_id FROM project_services WHERE project_id = ? AND container_id IS NOT NULL AND container_id != ''",
+        )
+        .bind(&project.id)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        project.container_id.clone().into_iter().collect()
+    };
+
+    status::transition(
+        &state.db,
+        &project.id,
+        ProjectStatus::Stopped,
+        &ProjectUpdateFields { mapped_port: Some(None), ..Default::default() },
+        None,
+    )
+    .await?;
+
+    Ok(Some(StoppingProject { project, container_ids, _permit: permit }))
+}
+
+async fn sync_routes(state: &AppState, router: &dyn litebin_common::routing::RoutingProvider) -> anyhow::Result<()> {
     let orchestrator_upstream = format!("litebin-orchestrator:{}", state.config.port);
     let routes =
         crate::routing_helpers::resolve_all_routes(&state.db, &state.platform.domain(), &orchestrator_upstream).await?;
-
     router
         .sync_routes(
             &routes,
             &state.platform.domain(),
-            crate::platform::previous_domain(&state.db).await.as_deref(),
+            crate::platform::previous_domain(&state.db).await?.as_deref(),
             &orchestrator_upstream,
             &state.platform.dashboard_subdomain(),
             &state.platform.poke_subdomain(),
             false,
         )
-        .await?;
+        .await
+}
 
-    // Now safe to stop containers — routes already removed
-    // Use pre-loaded container_ids (transition already set services to 'stopped',
-    // so querying status='running' would return nothing).
-    for project in &idle_projects {
-        let is_local = project.node_id.as_deref().map(|n| n == "local").unwrap_or(true);
-        let containers = service_containers.get(&project.id).cloned().unwrap_or_default();
+/// Stop the project's containers, dependents first, and remove its observation proxy.
+async fn stop_containers(state: &AppState, stopping: &StoppingProject) {
+    let project = &stopping.project;
+    let remote_node = project.node_id.as_deref().filter(|node| *node != "local");
+    let proxy_name =
+        litebin_common::types::container_name(&project.id, litebin_common::types::DOCKER_PROXY_SERVICE, None);
 
-        if project.deploy_type == Some(DeployType::Compose) {
-            // Multi-service: stop all service containers
-            if is_local {
-                for (_svc_name, cid) in containers.iter().rev() {
-                    if let Some(container_id) = cid {
-                        stop_local_container(state, &project.id, container_id).await;
-                    }
-                }
-            } else {
-                let node_id = match project.node_id.as_deref() {
-                    Some(n) if n != "local" => n.to_string(),
-                    _ => continue,
-                };
-                for (_svc_name, cid) in containers.iter().rev() {
-                    if let Some(container_id) = cid {
-                        stop_remote_container(state, &project.id, &node_id, container_id, false).await;
-                    }
-                }
-            }
-        } else if let Some((_svc_name, container_id)) = containers.first()
-            && let Some(container_id) = container_id
-        {
-            // Single-service: stop the one container
-            if is_local {
-                stop_local_container(state, &project.id, container_id).await;
-            } else if let Some(node_id) = project.node_id.as_deref() {
-                stop_remote_container(state, &project.id, node_id, container_id, false).await;
-            }
-        }
-
-        let proxy_name =
-            litebin_common::types::container_name(&project.id, litebin_common::types::DOCKER_PROXY_SERVICE, None);
-        if is_local {
-            stop_local_container_by_name(state, &project.id, &proxy_name).await;
-        } else if let Some(node_id) = project.node_id.as_deref() {
-            stop_remote_container(state, &project.id, node_id, &proxy_name, true).await;
+    for container_id in stopping.container_ids.iter().rev() {
+        match remote_node {
+            Some(node_id) => stop_remote_container(state, &project.id, node_id, container_id, false).await,
+            None => stop_local_container(state, &project.id, container_id).await,
         }
     }
-
-    Ok(())
+    match remote_node {
+        Some(node_id) => stop_remote_container(state, &project.id, node_id, &proxy_name, true).await,
+        None => stop_local_container_by_name(state, &project.id, &proxy_name).await,
+    }
 }
 
 /// Remove `litebin-` containers whose project no longer exists in the DB.
@@ -281,5 +282,26 @@ async fn stop_remote_container(state: &AppState, project_id: &str, node_id: &str
         Err(e) => {
             tracing::error!(project = %project_id, error = %e, "janitor: failed to stop remote container");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sweep touches containers and routes, which tests do not have; both fail
+    /// soft, so the sweep must still settle the rows.
+    #[tokio::test]
+    async fn a_failed_route_sync_does_not_abort_the_sweep() {
+        let (state, db) = crate::tests::helpers::build_test_state(crate::tests::helpers::test_config()).await;
+        crate::tests::helpers::insert_idle_project(&db, "sleepy").await;
+
+        let router = state.router.read().await.clone();
+        sweep(&state, router.as_ref()).await.unwrap();
+
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM projects WHERE id = 'sleepy'").fetch_one(&db).await.unwrap();
+        assert_eq!(status, "stopped");
+        assert!(state.try_lock_project("sleepy").is_some(), "the sweep releases the project");
     }
 }

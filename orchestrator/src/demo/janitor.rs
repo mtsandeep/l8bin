@@ -103,7 +103,7 @@ async fn prewarm_refill(state: &AppState) {
         .bind(&parent_id)
         .fetch_one(&state.db)
         .await
-        .unwrap_or(0);
+        .unwrap_or(i64::MAX); // unknown counts as full
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM projects p WHERE p.demo_parent_id = ? \
              AND p.id NOT IN (SELECT edit_instance_id FROM demo_config WHERE project_id = ? AND edit_instance_id IS NOT NULL \
@@ -114,7 +114,7 @@ async fn prewarm_refill(state: &AppState) {
         .bind(&parent_id)
         .fetch_one(&state.db)
         .await
-        .unwrap_or(0);
+        .unwrap_or(i64::MAX); // unknown counts as full
         if unclaimed < prewarm && total < max_instances {
             let parent: Option<litebin_common::types::Project> = sqlx::query_as("SELECT * FROM projects WHERE id = ?")
                 .bind(&parent_id)

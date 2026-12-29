@@ -118,19 +118,11 @@ async fn build_run_plan(
     }
 
     // 1b. Apply per-service overrides from project_services (dashboard-set memory/cpu)
-    let db_overrides: Vec<(String, Option<i64>, Option<f64>)> = match sqlx::query_as(
-        "SELECT service_name, memory_limit_mb, cpu_limit FROM project_services WHERE project_id = ?",
-    )
-    .bind(project_id)
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(project_id = %project_id, error = %e, "start: failed to fetch service overrides");
-            Vec::new()
-        }
-    };
+    let db_overrides: Vec<(String, Option<i64>, Option<f64>)> =
+        sqlx::query_as("SELECT service_name, memory_limit_mb, cpu_limit FROM project_services WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_all(&state.db)
+            .await?;
 
     for config in &mut plan.configs {
         if let Some((_, mem, cpu)) = db_overrides.iter().find(|(name, _, _)| name == &config.service_name) {
@@ -292,6 +284,29 @@ async fn load_existing_containers(
         }
     }
     map
+}
+
+/// Make every image the targeted services need available, before any container is
+/// removed. `targets` = None covers the whole project.
+pub(super) async fn pull_project_images(
+    state: &AppState,
+    project: &crate::db::models::Project,
+    targets: Option<&HashSet<String>>,
+    force: bool,
+) -> Result<(), ApiError> {
+    let (plan, _) = build_run_plan(state, project).await?;
+    for config in &plan.configs {
+        if targets.is_some_and(|targets| !targets.contains(&config.service_name)) {
+            continue;
+        }
+        state.docker.ensure_image(&config.image, force).await.map_err(|e| {
+            ApiError::bad_gateway(format!(
+                "failed to pull '{}': {e} — the current containers were left running",
+                config.image
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Pull images only for services without existing containers (if requested).

@@ -284,8 +284,13 @@ async fn export_starts_job_and_reports_status() {
         if j["status"] != "running" && status == "stopped" {
             break j;
         }
-        // Until then the export is the only thing that may have moved the project.
-        assert!(status == "exporting", "project is '{status}' while its export job is {}", j["status"]);
+        // "stopped" with the job still running is normal: a successful export frees
+        // the project before writing the archive. Any other status is not.
+        assert!(
+            matches!(status.as_str(), "exporting" | "stopped"),
+            "project is '{status}' while its export job is {}",
+            j["status"]
+        );
         assert!(
             tokio::time::Instant::now() < deadline,
             "export job '{job_id}' did not settle: job {}, project '{status}'",

@@ -157,7 +157,7 @@ services:
 - **Missing files**: a missing file with `required: true` (the default) **fails container start** with the missing path — place it and start again. Deploy validation is lenient, so you can deploy first and add files before starting. The "Awaiting runtime configuration" checkpoint is the natural place to do this.
 - **Fresh values on every (re)start**: env files are re-read whenever a service starts or is recreated — a deploy, start, or dashboard Recreate picks up edits without touching the image. (Wake only *starts* services that aren't already running; to apply env edits to a running compose project, use Recreate.)
 
-> **Precedence note:** explicit compose `environment:` values now always win over pushed runtime env for multi-service projects, matching docker compose. If you previously relied on the runtime `.env` overriding an `environment:` key, move that override into the compose file (or remove the `environment:` entry).
+> **Precedence note:** explicit compose `environment:` values always win over pushed runtime env for multi-service projects, matching docker compose. To let the runtime `.env` set a key, remove its `environment:` entry from the compose file.
 
 ---
 

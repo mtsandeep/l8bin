@@ -99,12 +99,19 @@ pub async fn wake_report(
 
     // Update the specific service that was woken (matched by container_id)
     let svc_name: Option<String> =
-        sqlx::query_scalar("SELECT service_name FROM project_services WHERE project_id = ? AND container_id = ?")
+        match sqlx::query_scalar("SELECT service_name FROM project_services WHERE project_id = ? AND container_id = ?")
             .bind(&report.project_id)
             .bind(&report.container_id)
             .fetch_optional(&state.db)
             .await
-            .unwrap_or(None);
+        {
+            Ok(name) => name,
+            // Without the name, the update below would mark every service running.
+            Err(e) => {
+                tracing::error!(project_id = %report.project_id, error = %e, "wake report: service lookup failed");
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
+        };
 
     let now = chrono::Utc::now().timestamp();
 

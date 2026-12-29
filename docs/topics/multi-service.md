@@ -384,16 +384,20 @@ All container-modifying operations share a single lock per project:
 pub project_locks: Arc<DashMap<String, Arc<Semaphore>>>
 ```
 
-This replaces the old separate `wake_locks` and `deploy_locks` mechanisms. Operations that acquire the lock:
+Operations that acquire the lock:
 
 - Wake (auto-start)
-- Deploy / Redeploy
+- Deploy / Redeploy (held until the background work finishes)
 - Recreate (full or selective)
 - Start / Stop / Restart
 - Janitor auto-sleep
 - Multi-service health check recovery
+- Export and demo snapshots (while the project is stopped for a consistent copy)
+- Undo import
 
-The waker uses `try_acquire_project_lock` (non-blocking) — if the lock is held by a wake, the request holds on that wake's guard; if held by another operation (e.g., a deploy), browsers get the loading page and API clients get `503 + Retry-After`.
+Deleting a project does not take it; see [Failure Model](../architecture/failure-model.md).
+
+The waker uses `AppState::try_lock_project` (non-blocking) — if the lock is held by a wake, the request holds on that wake's guard; if held by another operation (e.g., a deploy), browsers get the loading page and API clients get `503 + Retry-After`.
 
 ---
 

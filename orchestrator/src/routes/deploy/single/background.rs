@@ -26,7 +26,6 @@ pub(super) async fn run_deploy_task(
     node_id_clone: String,
     old_image_clone: Option<String>,
     old_node_id_clone: Option<String>,
-    _old_volumes_clone: Option<Vec<VolumeMount>>,
     is_background_clone: bool,
     granted_capabilities: Vec<litebin_common::capabilities::ProjectCapability>,
 ) -> Result<(), anyhow::Error> {
@@ -42,12 +41,8 @@ pub(super) async fn run_deploy_task(
         // --- Local path ---
         crate::routes::manage::ensure_project_dir_and_env(&payload_clone.project_id);
 
-        // Remove any existing container for this project
-        if let Err(e) = state_clone.docker.remove_by_name(&payload_clone.project_id).await {
-            tracing::warn!(error = %e, "failed to remove old container (may not exist)");
-        }
-
-        // Pull the new image (skip if it's a local image ID or already exists locally)
+        // Pull before touching the running container: a failed pull must leave the
+        // old version serving. Skipped for local image IDs and images already present.
         if !payload_clone.image.starts_with("sha256:") {
             let log_state = state_clone.clone();
             let log_project_id = payload_clone.project_id.clone();
@@ -64,6 +59,10 @@ pub(super) async fn run_deploy_task(
         if !project_exists(&state_clone.db, &payload_clone.project_id).await {
             tracing::info!(project_id = %payload_clone.project_id, "deploy aborted: project deleted mid-deploy");
             return Ok(());
+        }
+
+        if let Err(e) = state_clone.docker.remove_by_name(&payload_clone.project_id).await {
+            tracing::warn!(error = %e, "failed to remove old container (may not exist)");
         }
 
         // Start the container
@@ -237,7 +236,7 @@ pub(super) async fn run_deploy_task(
         .sync_routes(
             &route_entries,
             &state_clone.platform.domain(),
-            crate::platform::previous_domain(&state_clone.db).await.as_deref(),
+            crate::platform::previous_domain(&state_clone.db).await?.as_deref(),
             &orchestrator_upstream,
             &state_clone.platform.dashboard_subdomain(),
             &state_clone.platform.poke_subdomain(),

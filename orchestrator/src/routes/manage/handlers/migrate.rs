@@ -85,7 +85,7 @@ pub async fn migrate_project(
         .await?
         .ok_or_else(|| ApiError::internal(format!("source node '{source_node}' missing from DB")))?;
 
-    let image_refs = project_image_refs(&project, &state.db).await;
+    let image_refs = project_image_refs(&project, &state.db).await?;
     let uploaded: Vec<&str> = image_refs.iter().map(String::as_str).filter(|r| r.starts_with("sha256:")).collect();
     let archs_differ = arch_mismatch(&source_node, &target_node);
     if archs_differ && !uploaded.is_empty() {
@@ -95,6 +95,10 @@ pub async fn migrate_project(
         ));
     }
 
+    // Read before the status flips: an error past that point would strand the project.
+    let anon_mounts = super::anonymous_mount_count(&state.db, &project_id).await?;
+    let abs_binds = super::absolute_bind_count(&state.db, &project_id).await?;
+
     status::transition(&state.db, &project_id, ProjectStatus::Migrating, &ProjectUpdateFields::default(), None).await?;
 
     let state = state.clone();
@@ -103,8 +107,6 @@ pub async fn migrate_project(
     let target_id = target_node.id.clone();
     let source_id = source_node.id.clone();
     let arch_warning = archs_differ;
-    let anon_mounts = super::anonymous_mount_count(&state.db, &project_id).await;
-    let abs_binds = super::absolute_bind_count(&state.db, &project_id).await;
     let mut notes = Vec::new();
     if anon_mounts > 0 {
         notes.push(super::anonymous_volume_warning(anon_mounts));
@@ -155,15 +157,14 @@ fn arch_mismatch(source: &Node, target: &Node) -> bool {
     }
 }
 
-async fn project_image_refs(project: &Project, db: &sqlx::SqlitePool) -> Vec<String> {
+async fn project_image_refs(project: &Project, db: &sqlx::SqlitePool) -> Result<Vec<String>, sqlx::Error> {
     if uses_compose_lifecycle(project.deploy_type.as_ref()) {
         sqlx::query_scalar("SELECT image FROM project_services WHERE project_id = ? AND image IS NOT NULL")
             .bind(&project.id)
             .fetch_all(db)
             .await
-            .unwrap_or_default()
     } else {
-        project.image.clone().into_iter().collect()
+        Ok(project.image.clone().into_iter().collect())
     }
 }
 
@@ -209,7 +210,7 @@ async fn run_migration(
     } else {
         crate::copy_engine::NodeRef::Agent(source_id.to_string())
     };
-    for image in project_image_refs(&project, &state.db).await {
+    for image in project_image_refs(&project, &state.db).await? {
         if image.starts_with("sha256:") {
             crate::copy_engine::transfer_image(state, &source_ref, &target_ref, &image, project_id).await?;
         }

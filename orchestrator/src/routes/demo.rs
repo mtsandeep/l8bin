@@ -449,8 +449,7 @@ pub async fn kill_session(
             .bind(&session_id)
             .bind(&project_id)
             .fetch_optional(&state.db)
-            .await
-            .unwrap_or(None);
+            .await?;
     let Some(instance) = instance else {
         return Err(ApiError::not_found(format!("session '{session_id}' not found")));
     };

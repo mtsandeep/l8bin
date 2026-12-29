@@ -36,7 +36,7 @@ The two wakers differ only in how they find and start the project. What they ans
 
 ## Agent Registration
 
-Agents no longer need `AGENT_NODE_ID`, `AGENT_SECRET`, `AGENT_DOMAIN`, or `AGENT_ORCHESTRATOR_URL` env vars. Instead:
+The master gives each agent its identity and settings, so none of them are configured on the agent:
 
 1. Agent starts with only cert paths + port
 2. Orchestrator creates node with `status = 'pending_setup'`
@@ -673,17 +673,21 @@ Janitor runs every 5 minutes
   │   WHERE is_background = 0
   │     AND status = 'running'
   │     AND auto_stop_enabled = 1
-  │   (idle filter applied per project: last_active_at older than
-  │   auto_stop_timeout_mins, or NULL, counts as idle)
+  │   (idle filter applied per project: last_active_at, or created_at when
+  │   it was never used, older than auto_stop_timeout_mins)
   │
-  ├─ UPDATE projects SET status = 'stopped' for each idle project
+  ├─ Lock each idle project (skipped when a deploy, wake or other operation
+  │   holds it) and re-check that it is still running and idle
+  ├─ UPDATE projects SET status = 'stopped' for each locked project
   │   (container_id kept, mapped_port cleared)
   ├─ Sync Caddy directly — stopped projects are excluded, so requests hit
-  │   the waker instead of a dead upstream
+  │   the waker instead of a dead upstream; a failed sync is logged and the
+  │   containers stop anyway (Caddy falls back to the waker on a 502)
   │   (DNS sync is skipped — no Cloudflare API calls during periodic checks)
   ├─ For each idle project (local docker stop or via the node agent over mTLS):
   │   the container is KEPT (fast `docker start` wake); only the
-  │   Docker-observation proxy sidecar (if present) is removed
+  │   Docker-observation proxy sidecar (if present) is removed.
+  │   Its lock is released once they are down
   │
   └─ Log: "janitor: container stopped (idle)" per project
 ```

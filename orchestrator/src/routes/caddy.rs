@@ -33,7 +33,7 @@ pub async fn ask(State(state): State<AppState>, Query(query): Query<AskQuery>) -
     }
 
     let mut candidates = vec![state.platform.domain()];
-    if let Some(prev) = crate::platform::previous_domain(&state.db).await {
+    if let Ok(Some(prev)) = crate::platform::previous_domain(&state.db).await {
         candidates.push(prev);
     }
     if let Some(staged) = crate::platform::staged_domain(&state.db).await {

@@ -194,18 +194,18 @@ LiteBin does not read Rustic repositories. `POST /imports` accepts a flat bundle
 
 | Piece | Location |
 |---|---|
-| `/project-backup/*` routes | `orchestrator/src/routes/project_backup.rs` |
+| `/project-backup/*` routes | `orchestrator/src/routes/project_backup/` |
 | Backup-capability route guard | `orchestrator/src/auth/guard.rs` |
 | Token and job header/payload types | `litebin-common/src/agent_api.rs` |
 | mTLS token mint, `/__l8b_backup/jobs`, `/__l8b_backup/exports`, token and job stores | `agent/src/routes/backup.rs`, `agent/src/routes/export.rs` |
 | `/__l8b_backup/imports` and agent-local restore | `agent/src/routes/import.rs` |
-| Direct import prepare/token/finalize/fail master routes | `orchestrator/src/routes/project_backup.rs` |
-| Staged restore sessions (master) and staged endpoints (agent) | `orchestrator/src/routes/project_backup.rs`, `agent/src/routes/import.rs` |
-| Existing-project restore master routes | `orchestrator/src/routes/project_backup.rs` |
+| Direct import prepare/token/finalize/fail master routes | `orchestrator/src/routes/project_backup/direct_import.rs` |
+| Staged restore sessions (master) and staged endpoints (agent) | `orchestrator/src/routes/project_backup/staged_restore.rs`, `agent/src/routes/import.rs` |
+| Existing-project restore master routes | `orchestrator/src/routes/project_backup/restore.rs` |
 | Shared export bundle primitives (`manifest`, `tree`, `bundle`, `restore`, staging) | `litebin-common/src/export/` |
 | In-place restore engine (directory swap, volume backup/rollback, images) | `litebin-common/src/export/restore.rs` |
 | Caddy exposure for `/__l8b_backup/*` | `agent/src/routes/waker/caddy.rs` |
-| `RusticBackupSpec`, `RusticBackupImagesSpec`, staging, and the Rustic runner | `litebin-common/src/docker/backup.rs` |
+| `RusticBackupSpec`, `RusticBackupImagesSpec`, staging, and the Rustic runner | `litebin-common/src/docker/backup/` |
 | Flat-v4 export/import and age encryption | `orchestrator/src/routes/exports.rs`, `imports.rs`, `manage/handlers/export.rs` |
 
 The runner detects its helper image from the running platform container; `LITEBIN_BACKUP_HELPER_IMAGE` overrides it.

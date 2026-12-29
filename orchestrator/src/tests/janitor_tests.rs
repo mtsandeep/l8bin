@@ -1,214 +1,105 @@
-#[cfg(test)]
-mod prop_tests {
-    use proptest::prelude::*;
-    use sqlx::SqlitePool;
+//! Which projects the janitor stops, and that it keeps its hands off busy ones.
 
-    /// Set up an in-memory DB with migrations applied and a seed user.
-    async fn setup_db() -> SqlitePool {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("src/db/migrations").run(&db).await.unwrap();
+use proptest::prelude::*;
+use sqlx::SqlitePool;
 
-        // Insert a seed user so the projects FK constraint is satisfied.
-        let now = chrono::Utc::now().timestamp();
-        sqlx::query(
-            "INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at)
-             VALUES ('test-user', 'testuser', 'hash', 0, ?, ?)",
-        )
-        .bind(now)
-        .bind(now)
-        .execute(&db)
-        .await
-        .unwrap();
+use super::helpers::{build_test_state, insert_idle_project, test_config};
+use crate::sleep::janitor::{claim_idle_project, idle_projects};
 
-        db
-    }
+const NOW: i64 = 1_800_000_000;
 
-    /// Insert a running project with the given settings.
-    /// `last_active_at` is set far in the past so it is always idle.
-    async fn insert_running_project(
-        db: &SqlitePool,
-        id: &str,
-        auto_stop_enabled: bool,
-        auto_stop_timeout_mins: i64,
-        last_active_at: i64,
-    ) {
-        let now = chrono::Utc::now().timestamp();
-        sqlx::query(
-            r#"INSERT INTO projects
-               (id, user_id, image, internal_port, status,
-                auto_stop_enabled, auto_stop_timeout_mins, auto_start_enabled,
-                last_active_at, created_at, updated_at)
-               VALUES (?, 'test-user', 'test-image:latest', 8080, 'running',
-                       ?, ?, 1,
-                       ?, ?, ?)"#,
-        )
+async fn set(db: &SqlitePool, id: &str, column: &str, value: Option<i64>) {
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE projects SET {column} = ? WHERE id = ?")))
+        .bind(value)
         .bind(id)
-        .bind(auto_stop_enabled as i64)
-        .bind(auto_stop_timeout_mins)
-        .bind(last_active_at)
-        .bind(now)
-        .bind(now)
         .execute(db)
         .await
         .unwrap();
+}
+
+async fn status(db: &SqlitePool, id: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM projects WHERE id = ?").bind(id).fetch_one(db).await.unwrap()
+}
+
+async fn idle_ids(db: &SqlitePool) -> Vec<String> {
+    idle_projects(db, NOW).await.unwrap().into_iter().map(|project| project.id).collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(50))]
+
+    /// Idle exactly when the time since the last request reaches the project's own timeout.
+    #[test]
+    fn a_project_is_idle_once_its_own_timeout_has_passed(
+        timeout_mins in 1i64..=10080,
+        idle_secs in 0i64..=1_000_000,
+    ) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (_, db) = build_test_state(test_config()).await;
+            insert_idle_project(&db, "app").await;
+            set(&db, "app", "auto_stop_timeout_mins", Some(timeout_mins)).await;
+            set(&db, "app", "last_active_at", Some(NOW - idle_secs)).await;
+
+            prop_assert_eq!(!idle_ids(&db).await.is_empty(), idle_secs >= timeout_mins * 60);
+            Ok(())
+        })?;
     }
+}
 
-    /// Simulate the janitor's filtering logic directly against the DB: query
-    /// running projects with auto_stop_enabled = 1, apply the per-project idle
-    /// check, and mark matching projects as stopped.
-    ///
-    /// This mirrors the logic in `sweep()` without requiring Docker or Caddy.
-    async fn run_sweep_logic(db: &SqlitePool) {
-        let now = chrono::Utc::now().timestamp();
-
-        let candidates = sqlx::query_as::<_, crate::db::models::Project>(
-            "SELECT * FROM projects WHERE is_background = 0 AND status = 'running' AND auto_stop_enabled = 1",
-        )
-        .fetch_all(db)
-        .await
-        .unwrap();
-
-        for project in candidates {
-            let timeout_secs = project.auto_stop_timeout_mins * 60;
-            let is_idle = project.last_active_at.map(|t| now - t >= timeout_secs).unwrap_or(true);
-
-            if is_idle {
-                sqlx::query("UPDATE projects SET status = 'stopped', updated_at = ? WHERE id = ?")
-                    .bind(now)
-                    .bind(&project.id)
-                    .execute(db)
-                    .await
-                    .unwrap();
-            }
-        }
+#[tokio::test]
+async fn only_running_web_projects_with_auto_stop_are_swept() {
+    let (_, db) = build_test_state(test_config()).await;
+    for id in ["idle", "opted-out", "worker", "deploying"] {
+        insert_idle_project(&db, id).await;
     }
+    set(&db, "opted-out", "auto_stop_enabled", Some(0)).await;
+    set(&db, "worker", "is_background", Some(1)).await;
+    sqlx::query("UPDATE projects SET status = 'deploying' WHERE id = 'deploying'").execute(&db).await.unwrap();
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(50))]
+    assert_eq!(idle_ids(&db).await, ["idle"]);
+}
 
-        /// Janitor stops the project iff `idle_secs_ago >= timeout_mins * 60`.
-        #[test]
-        fn prop_janitor_uses_per_project_timeout(
-            timeout_mins in 1i64..=10080i64,
-            idle_secs_ago in 0i64..=100000i64,
-        ) {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let db = setup_db().await;
+/// Without recorded activity, idleness counts from creation: a project that was just
+/// imported is not idle.
+#[tokio::test]
+async fn a_project_without_activity_is_measured_from_its_creation() {
+    let (_, db) = build_test_state(test_config()).await;
+    insert_idle_project(&db, "app").await;
+    set(&db, "app", "last_active_at", None).await;
 
-                let now = chrono::Utc::now().timestamp();
-                let last_active_at = now - idle_secs_ago;
+    set(&db, "app", "created_at", Some(NOW - 59)).await;
+    assert!(idle_ids(&db).await.is_empty());
 
-                insert_running_project(
-                    &db,
-                    "proj-timeout",
-                    true, // auto_stop_enabled
-                    timeout_mins,
-                    last_active_at,
-                )
-                .await;
+    set(&db, "app", "created_at", Some(NOW - 60)).await;
+    assert_eq!(idle_ids(&db).await, ["app"]);
+}
 
-                run_sweep_logic(&db).await;
+#[tokio::test]
+async fn a_project_another_operation_holds_is_left_alone() {
+    let (state, db) = build_test_state(test_config()).await;
+    insert_idle_project(&db, "app").await;
+    let project = idle_projects(&db, NOW).await.unwrap().remove(0);
 
-                let row: (String,) =
-                    sqlx::query_as("SELECT status FROM projects WHERE id = ?")
-                        .bind("proj-timeout")
-                        .fetch_one(&db)
-                        .await
-                        .unwrap();
+    let deploy = state.lock_project("app").await.unwrap();
+    assert!(claim_idle_project(&state, project.clone()).await.unwrap().is_none());
+    assert_eq!(status(&db, "app").await, "running");
 
-                let status = &row.0;
-                let should_stop = idle_secs_ago >= timeout_mins * 60;
+    drop(deploy);
+    let claimed = claim_idle_project(&state, project).await.unwrap();
+    assert!(claimed.is_some());
+    assert_eq!(status(&db, "app").await, "stopped");
+    assert!(state.try_lock_project("app").is_none(), "held until its containers are down");
+}
 
-                if should_stop {
-                    prop_assert_eq!(
-                        status.as_str(),
-                        "stopped",
-                        "project idle for {}s with timeout {}min ({} secs) should be stopped",
-                        idle_secs_ago,
-                        timeout_mins,
-                        timeout_mins * 60
-                    );
-                } else {
-                    prop_assert_eq!(
-                        status.as_str(),
-                        "running",
-                        "project idle for {}s with timeout {}min ({} secs) should remain running",
-                        idle_secs_ago,
-                        timeout_mins,
-                        timeout_mins * 60
-                    );
-                }
+/// The list is a snapshot; a visitor may arrive before the project's turn comes.
+#[tokio::test]
+async fn a_project_used_since_it_was_listed_is_left_running() {
+    let (state, db) = build_test_state(test_config()).await;
+    insert_idle_project(&db, "app").await;
+    let project = idle_projects(&db, NOW).await.unwrap().remove(0);
 
-                Ok(())
-            }).unwrap();
-        }
-    }
+    set(&db, "app", "last_active_at", Some(chrono::Utc::now().timestamp())).await;
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(10))]
-
-        /// Janitor only stops auto-stop-enabled projects.
-        #[test]
-        fn prop_janitor_respects_auto_stop_enabled(
-            // Generate 1–8 projects; each is (auto_stop_enabled, timeout_mins 1..=60)
-            projects in prop::collection::vec(
-                (any::<bool>(), 1i64..=60i64),
-                1..=8,
-            ),
-        ) {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let db = setup_db().await;
-
-                // Use a last_active_at far in the past so every project is idle.
-                let far_past = chrono::Utc::now().timestamp() - 86400; // 24 h ago
-
-                for (idx, (auto_stop_enabled, timeout_mins)) in projects.iter().enumerate() {
-                    let id = format!("proj-{}", idx);
-                    insert_running_project(
-                        &db,
-                        &id,
-                        *auto_stop_enabled,
-                        *timeout_mins,
-                        far_past,
-                    )
-                    .await;
-                }
-
-                // Run the sweep logic (no Docker/Caddy needed).
-                run_sweep_logic(&db).await;
-
-                // Verify post-sweep state.
-                for (idx, (auto_stop_enabled, _)) in projects.iter().enumerate() {
-                    let id = format!("proj-{}", idx);
-                    let row: (String,) =
-                        sqlx::query_as("SELECT status FROM projects WHERE id = ?")
-                            .bind(&id)
-                            .fetch_one(&db)
-                            .await
-                            .unwrap();
-
-                    let status = &row.0;
-                    if *auto_stop_enabled {
-                        prop_assert_eq!(
-                            status.as_str(),
-                            "stopped",
-                            "project {} with auto_stop_enabled=true should be stopped",
-                            id
-                        );
-                    } else {
-                        prop_assert_eq!(
-                            status.as_str(),
-                            "running",
-                            "project {} with auto_stop_enabled=false should remain running",
-                            id
-                        );
-                    }
-                }
-
-                Ok(())
-            }).unwrap();
-        }
-    }
+    assert!(claim_idle_project(&state, project).await.unwrap().is_none());
+    assert_eq!(status(&db, "app").await, "running");
 }

@@ -156,15 +156,14 @@ pub type RouteRow = (String, Option<String>, Option<String>, String, i64);
 
 /// Image refs a project deploys from: service rows for compose projects,
 /// the primary image otherwise.
-pub async fn project_image_refs(db: &sqlx::SqlitePool, project: &Project) -> Vec<String> {
+pub async fn project_image_refs(db: &sqlx::SqlitePool, project: &Project) -> Result<Vec<String>, sqlx::Error> {
     if project.deploy_type == Some(DeployType::Compose) {
         sqlx::query_scalar("SELECT image FROM project_services WHERE project_id = ? AND image IS NOT NULL")
             .bind(&project.id)
             .fetch_all(db)
             .await
-            .unwrap_or_default()
     } else {
-        project.image.clone().into_iter().collect()
+        Ok(project.image.clone().into_iter().collect())
     }
 }
 
@@ -201,7 +200,7 @@ pub async fn build_from_db(
     let capabilities = capabilities.into_iter().map(|(c,)| c).collect();
 
     let images = project_image_refs(db, project)
-        .await
+        .await?
         .into_iter()
         .filter(|r| r.starts_with("sha256:"))
         .map(|r| ExportImage { included: include_images, r#ref: r, layers: Vec::new(), manifest_digest: None })

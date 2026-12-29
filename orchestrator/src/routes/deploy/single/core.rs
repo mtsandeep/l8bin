@@ -1,14 +1,11 @@
-use std::sync::Arc;
-
 use axum::Json;
 use serde_json::json;
-use tokio::sync::Semaphore;
 
 use crate::AppState;
 use crate::nodes;
 use crate::status::{self, ProjectUpdateFields};
 use litebin_common::error::{ApiError, error_message};
-use litebin_common::types::{ProjectStatus, VolumeMount};
+use litebin_common::types::ProjectStatus;
 
 use super::types::DeployRequest;
 
@@ -47,9 +44,7 @@ async fn resolve_deploy_settings(
         sqlx::query_as("SELECT is_background, internal_port, deploy_type FROM projects WHERE id = ?")
             .bind(&payload.project_id)
             .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .map(|(b, p, t)| (Some(b), p, t))
             .unwrap_or((None, None, None))
     } else {
@@ -73,9 +68,7 @@ async fn resolve_deploy_settings(
     let existing_status: Option<ProjectStatus> = sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
         .bind(&payload.project_id)
         .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+        .await?;
     let stage_only = payload.stage_only
         && matches!(existing_status, None | Some(ProjectStatus::Pending | ProjectStatus::Unconfigured));
 
@@ -107,7 +100,7 @@ async fn resolve_sleep_settings(
     payload: &DeployRequest,
     is_update: bool,
     is_background: bool,
-) -> SleepSettings {
+) -> Result<SleepSettings, ApiError> {
     let fallback = (
         payload.auto_stop_enabled.unwrap_or(true),
         payload.auto_stop_timeout_mins.unwrap_or(state.config.default_auto_stop_mins),
@@ -119,15 +112,13 @@ async fn resolve_sleep_settings(
         )
         .bind(&payload.project_id)
         .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
+        .await?
         .unwrap_or(fallback)
     } else {
         fallback
     };
 
-    if is_background {
+    Ok(if is_background {
         SleepSettings {
             auto_stop_enabled: false,
             auto_stop_timeout_mins: payload.auto_stop_timeout_mins.unwrap_or(stored_mins),
@@ -139,14 +130,13 @@ async fn resolve_sleep_settings(
             auto_stop_timeout_mins: payload.auto_stop_timeout_mins.unwrap_or(stored_mins),
             auto_start_enabled: payload.auto_start_enabled.unwrap_or(stored_start),
         }
-    }
+    })
 }
 
 /// State captured before the project upsert, used for post-deploy cleanup.
 struct PreviousDeployment {
     old_image: Option<String>,
     old_node_id: Option<String>,
-    old_volumes: Option<Vec<VolumeMount>>,
 }
 
 /// Insert or upsert the projects row, grant capabilities, and read the row back.
@@ -167,29 +157,10 @@ async fn upsert_project(
         sqlx::query_as::<_, (Option<String>, Option<String>)>("SELECT image, node_id FROM projects WHERE id = ?")
             .bind(&payload.project_id)
             .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .unwrap_or((None, None));
 
     let initial_status = if stage_only { ProjectStatus::Pending } else { ProjectStatus::Deploying };
-
-    // Capture old volumes for orphan detection
-    let old_volumes: Option<Vec<VolumeMount>> =
-        sqlx::query_scalar::<_, Option<String>>("SELECT volumes FROM projects WHERE id = ?")
-            .bind(&payload.project_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .flatten()
-            .and_then(|v| match serde_json::from_str(&v) {
-                Ok(mounts) => Some(mounts),
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to parse old volumes JSON, skipping volume diff");
-                    None
-                }
-            });
 
     let volumes_json = payload.volumes.as_ref().and_then(|v| litebin_common::types::serialize_volumes(v));
 
@@ -285,7 +256,7 @@ async fn upsert_project(
         .fetch_one(&state.db)
         .await?;
 
-    Ok((PreviousDeployment { old_image, old_node_id, old_volumes }, project))
+    Ok((PreviousDeployment { old_image, old_node_id }, project))
 }
 
 /// First-deploy staging: create the runtime .env / metadata without starting
@@ -398,12 +369,10 @@ pub(super) async fn execute_deploy(
     // payload.port is always concrete from here on.
     payload.port = settings.port;
 
-    let sleep = resolve_sleep_settings(&state, &payload, is_update, is_background).await;
+    let sleep = resolve_sleep_settings(&state, &payload, is_update, is_background).await?;
 
-    // Acquire deploy lock for this project_id (serializes concurrent deploys)
-    let semaphore =
-        state.project_locks.entry(payload.project_id.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-    let _permit = semaphore.acquire().await.map_err(|_| ApiError::internal("project deploy lock closed"))?;
+    // Held until the background task below is done, not just until this handler returns.
+    let permit = state.lock_project(&payload.project_id).await?;
 
     // 2-3. Upsert the project row, grant capabilities, read the row back
     let (previous, project) = upsert_project(
@@ -468,11 +437,11 @@ pub(super) async fn execute_deploy(
     let node_id_clone = node_id.clone();
     let old_image_clone = previous.old_image.clone();
     let old_node_id_clone = previous.old_node_id.clone();
-    let old_volumes_clone = previous.old_volumes.clone();
     let is_background_clone = is_background;
     let granted_capabilities_clone = settings.granted_capabilities.clone();
 
     tokio::spawn(async move {
+        let _permit = permit;
         crate::routes::deploy::logs::push_deploy_log(&state_clone, &payload_clone.project_id, "Deployment started");
 
         let result: Result<(), anyhow::Error> = super::background::run_deploy_task(
@@ -482,7 +451,6 @@ pub(super) async fn execute_deploy(
             node_id_clone,
             old_image_clone,
             old_node_id_clone,
-            old_volumes_clone,
             is_background_clone,
             granted_capabilities_clone,
         )
@@ -527,9 +495,6 @@ fn resolve_port(requested: Option<i64>, existing: Option<i64>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::{resolve_background, resolve_port};
-    use dashmap::DashMap;
-    use std::sync::Arc;
-    use tokio::sync::Semaphore;
 
     #[test]
     fn workload_type_defaults_to_web_and_is_preserved_on_redeploy() {
@@ -545,26 +510,5 @@ mod tests {
         assert_eq!(resolve_port(Some(3000), Some(8080)), Some(3000));
         assert_eq!(resolve_port(None, Some(8080)), Some(8080));
         assert_eq!(resolve_port(None, None), None);
-    }
-
-    #[tokio::test]
-    async fn prop_deploy_lock_serializes_concurrent_ops() {
-        let project_locks: Arc<DashMap<String, Arc<Semaphore>>> = Arc::new(DashMap::new());
-        let project_id = "test-project";
-
-        // Create semaphore for project
-        let semaphore =
-            project_locks.entry(project_id.to_string()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-
-        // Acquire permit
-        let sem = semaphore.clone();
-        let permit1 = sem.acquire().await.unwrap();
-        assert!(semaphore.available_permits() == 0);
-
-        // Second acquire should wait (drop first to verify)
-        drop(permit1);
-        let permit2 = sem.acquire().await.unwrap();
-        assert!(semaphore.available_permits() == 0);
-        drop(permit2);
     }
 }

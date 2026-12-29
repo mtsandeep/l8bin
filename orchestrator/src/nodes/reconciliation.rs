@@ -161,12 +161,17 @@ async fn reconcile_project(state: &AppState, project: &Project, corrections: &mu
     };
 
     // Get node host/port from DB
-    let node = sqlx::query_as::<_, litebin_common::types::Node>("SELECT * FROM nodes WHERE id = ?")
+    let node = match sqlx::query_as::<_, litebin_common::types::Node>("SELECT * FROM nodes WHERE id = ?")
         .bind(&node_id)
         .fetch_optional(&state.db)
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(node) => node,
+        Err(e) => {
+            warn!(project_id = %project.id, error = %e, "reconciliation: node lookup failed, leaving project as is");
+            return;
+        }
+    };
 
     let Some(node) = node else {
         set_project_error(state, &project.id).await;
@@ -210,178 +215,81 @@ async fn set_project_running(state: &AppState, project: &Project) {
         tracing::warn!(project_id = %project.id, error = %e, "reconciliation: failed to set project to Running");
     }
 
-    // Sync routes
-    let orchestrator_upstream = format!("litebin-orchestrator:{}", state.config.port);
-    let routes =
-        match crate::routing_helpers::resolve_all_routes(&state.db, &state.platform.domain(), &orchestrator_upstream)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, "reconciliation: failed to resolve routes");
-                Vec::new()
-            }
-        };
-    let _ = state
-        .router
-        .read()
-        .await
-        .sync_routes(
-            &routes,
-            &state.platform.domain(),
-            crate::platform::previous_domain(&state.db).await.as_deref(),
-            &orchestrator_upstream,
-            &state.platform.dashboard_subdomain(),
-            &state.platform.poke_subdomain(),
-            true,
-        )
-        .await;
+    crate::routes::manage::sync_caddy(state).await;
 
     info!(project_id = %project.id, "reconciliation: project restored to running");
 }
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
+    use super::*;
+    use crate::tests::helpers::{build_test_state, insert_idle_project, test_config};
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
+    use std::sync::Arc;
 
-    async fn test_db() -> sqlx::SqlitePool {
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query(
-            "CREATE TABLE nodes (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                host TEXT NOT NULL,
-                architecture TEXT,
-                version TEXT,
-                protocol_version INTEGER NOT NULL DEFAULT 0,
-                public_ip TEXT,
-                agent_port INTEGER NOT NULL DEFAULT 8443,
-                region TEXT,
-                status TEXT NOT NULL DEFAULT 'offline',
-                total_memory INTEGER,
-                total_cpu REAL,
-                available_memory INTEGER,
-                disk_free INTEGER,
-                disk_total INTEGER,
-                container_count INTEGER NOT NULL DEFAULT 0,
-                last_seen_at INTEGER,
-                fail_count INTEGER NOT NULL DEFAULT 0,
-                agent_secret TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "CREATE TABLE projects (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                image TEXT NOT NULL,
-                internal_port INTEGER NOT NULL,
-                mapped_port INTEGER,
-                container_id TEXT,
-                node_id TEXT,
-                status TEXT NOT NULL DEFAULT 'stopped',
-                last_active_at INTEGER,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        pool
+    /// An agent that reports every container in `state`; `None` answers 404.
+    async fn stub_agent(state: Option<&'static str>) -> i64 {
+        let app = Router::new().route(
+            "/containers/{id}/status",
+            get(move || async move {
+                match state {
+                    Some(state) => Json(serde_json::json!({
+                        "state": state, "mapped_port": null, "cpu_percent": 0.0, "memory_usage": 0, "memory_limit": 0
+                    }))
+                    .into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        i64::from(port)
     }
 
-    proptest! {
-        #[test]
-        fn prop_reconciliation_unreachable_sets_error(
-            project_id in "[a-z]{4,8}",
-            initial_status in prop_oneof![Just("deploying"), Just("migrating")],
-        ) {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let pool = test_db().await;
-                let now = chrono::Utc::now().timestamp();
+    /// The project's status after a pass, given what it was and the port its agent answers on.
+    async fn reconciled(project_status: &str, agent_port: i64) -> String {
+        let (state, db) = build_test_state(test_config()).await;
+        sqlx::query(
+            "INSERT INTO nodes (id, name, host, agent_port, status, created_at, updated_at)
+             VALUES ('n1', 'N1', '127.0.0.1', ?, 'online', 0, 0)",
+        )
+        .bind(agent_port)
+        .execute(&db)
+        .await
+        .unwrap();
+        state.node_clients.insert("n1".into(), Arc::new(reqwest::Client::builder().no_proxy().build().unwrap()));
+        insert_idle_project(&db, "app").await;
+        sqlx::query("UPDATE projects SET status = ?, node_id = 'n1' WHERE id = 'app'")
+            .bind(project_status)
+            .execute(&db)
+            .await
+            .unwrap();
 
-                // Insert a stuck project
-                sqlx::query(
-                    "INSERT INTO projects (id, user_id, image, internal_port, status, node_id, container_id, created_at, updated_at)
-                     VALUES (?, 'user1', 'img', 3000, ?, 'worker-1', 'cid1', ?, ?)",
-                )
-                .bind(&project_id)
-                .bind(initial_status)
-                .bind(now)
-                .bind(now)
-                .execute(&pool)
-                .await
-                .unwrap();
+        run_reconciliation(state, Some("n1".into())).await;
 
-                // Simulate: agent unreachable → set to error
-                sqlx::query("UPDATE projects SET status = 'error', updated_at = ? WHERE id = ?")
-                    .bind(now)
-                    .bind(&project_id)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+        sqlx::query_scalar("SELECT status FROM projects WHERE id = 'app'").fetch_one(&db).await.unwrap()
+    }
 
-                let status: String =
-                    sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
-                        .bind(&project_id)
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap();
+    /// Nothing listens on port 1.
+    const UNREACHABLE: i64 = 1;
 
-                prop_assert_eq!(status.as_str(), "error");
-                Ok(())
-            }).unwrap();
+    #[tokio::test]
+    async fn a_stuck_project_takes_the_state_its_agent_reports() {
+        for stuck in ["deploying", "stopping"] {
+            assert_eq!(reconciled(stuck, stub_agent(Some("running")).await).await, "running", "{stuck}");
+            assert_eq!(reconciled(stuck, stub_agent(Some("exited")).await).await, "error", "{stuck}");
+            assert_eq!(reconciled(stuck, stub_agent(None).await).await, "error", "{stuck}");
+            assert_eq!(reconciled(stuck, UNREACHABLE).await, "error", "{stuck}");
         }
     }
 
-    proptest! {
-        #[test]
-        fn prop_reconciliation_running_restores(
-            project_id in "[a-z]{4,8}",
-            initial_status in prop_oneof![Just("deploying"), Just("migrating")],
-        ) {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(async {
-                let pool = test_db().await;
-                let now = chrono::Utc::now().timestamp();
-
-                // Insert a stuck project
-                sqlx::query(
-                    "INSERT INTO projects (id, user_id, image, internal_port, status, node_id, container_id, created_at, updated_at)
-                     VALUES (?, 'user1', 'img', 3000, ?, 'worker-1', 'cid1', ?, ?)",
-                )
-                .bind(&project_id)
-                .bind(initial_status)
-                .bind(now)
-                .bind(now)
-                .execute(&pool)
-                .await
-                .unwrap();
-
-                // Simulate: agent confirms running → set to running
-                sqlx::query("UPDATE projects SET status = 'running', updated_at = ? WHERE id = ?")
-                    .bind(now)
-                    .bind(&project_id)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-
-                let status: String =
-                    sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
-                        .bind(&project_id)
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap();
-
-                prop_assert_eq!(status.as_str(), "running");
-                Ok(())
-            }).unwrap();
-        }
+    /// An unreachable agent says nothing about its containers, which may well be serving.
+    #[tokio::test]
+    async fn a_running_project_only_fails_when_its_agent_says_so() {
+        assert_eq!(reconciled("running", UNREACHABLE).await, "running");
+        assert_eq!(reconciled("running", stub_agent(Some("running")).await).await, "running");
+        assert_eq!(reconciled("running", stub_agent(Some("exited")).await).await, "error");
+        assert_eq!(reconciled("running", stub_agent(None).await).await, "error");
     }
 }

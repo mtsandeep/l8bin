@@ -28,28 +28,18 @@ impl CloudflareDnsRouter {
     }
 }
 
-/// Push project metadata (auto_start_enabled flags) to a remote agent.
-/// Called during route sync and on settings toggle.
-pub async fn push_project_meta_to_agent(
+/// Everything an agent needs to run its projects on its own. The agent replaces what
+/// it has with this, so a failed read is an error: defaults would revoke grants.
+async fn build_project_meta(
     node_id: &str,
     db: &sqlx::SqlitePool,
-    node_clients: &dashmap::DashMap<String, std::sync::Arc<reqwest::Client>>,
-    config: &crate::config::Config,
-) {
+) -> Result<litebin_common::agent_api::ProjectMetaRequest, sqlx::Error> {
     // Query all projects for this node
-    let rows: Vec<(String, bool, bool, bool)> = match sqlx::query_as(
-        "SELECT id, auto_start_enabled, allow_raw_ports, is_background FROM projects WHERE node_id = ?",
-    )
-    .bind(node_id)
-    .fetch_all(db)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(node_id, error = %e, "failed to query projects for meta push");
-            return;
-        }
-    };
+    let rows: Vec<(String, bool, bool, bool)> =
+        sqlx::query_as("SELECT id, auto_start_enabled, allow_raw_ports, is_background FROM projects WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_all(db)
+            .await?;
 
     let projects: HashMap<String, bool> = rows.iter().map(|(id, auto, _, _)| (id.clone(), *auto)).collect();
     let background_projects: HashMap<String, bool> =
@@ -63,8 +53,7 @@ pub async fn push_project_meta_to_agent(
     )
     .bind(node_id)
     .fetch_all(db)
-    .await
-    .unwrap_or_default()
+    .await?
     .into_iter()
     .map(|id| (id, true))
     .collect();
@@ -75,11 +64,62 @@ pub async fn push_project_meta_to_agent(
     )
     .bind(node_id)
     .fetch_all(db)
-    .await
-    .unwrap_or_default()
+    .await?
     .into_iter()
     .map(|id| (id, true))
     .collect();
+
+    // Read global defaults to push to agent
+    let default_mem: i64 = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'default_memory_limit_mb'")
+        .fetch_optional(db)
+        .await?
+        .and_then(|v: String| v.parse().ok())
+        .unwrap_or(256);
+    let default_cpu: f64 = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'default_cpu_limit'")
+        .fetch_optional(db)
+        .await?
+        .and_then(|v: String| v.parse().ok())
+        .unwrap_or(0.5);
+
+    // Custom path routes for these projects (path -> upstream), so the agent
+    // waker proxies by path exactly like Caddy does.
+    let path_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT project_id, path, upstream FROM project_routes WHERE route_type = 'path' AND path IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut path_routes: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (pid, path, upstream) in path_rows {
+        path_routes.entry(pid).or_default().insert(path, upstream);
+    }
+
+    Ok(litebin_common::agent_api::ProjectMetaRequest {
+        projects,
+        background_projects: Some(background_projects),
+        allow_raw_ports: Some(allow_raw_ports),
+        docker_observe: Some(docker_observe),
+        host_network: Some(host_network),
+        default_memory_limit_mb: Some(default_mem),
+        default_cpu_limit: Some(default_cpu),
+        path_routes: Some(path_routes),
+    })
+}
+
+/// Push project metadata (auto_start_enabled flags) to a remote agent.
+/// Called during route sync and on settings toggle.
+pub async fn push_project_meta_to_agent(
+    node_id: &str,
+    db: &sqlx::SqlitePool,
+    node_clients: &dashmap::DashMap<String, std::sync::Arc<reqwest::Client>>,
+    config: &crate::config::Config,
+) {
+    let body = match build_project_meta(node_id, db).await {
+        Ok(body) => body,
+        Err(e) => {
+            tracing::warn!(node_id, error = %e, "skipping project meta push: database read failed");
+            return;
+        }
+    };
 
     let client = match get_node_client(node_clients, node_id) {
         Ok(c) => c,
@@ -101,44 +141,6 @@ pub async fn push_project_meta_to_agent(
     let Some(node) = node else { return };
 
     let agent = AgentClient::new(client, &node, config);
-
-    // Read global defaults to push to agent
-    let default_mem: i64 = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'default_memory_limit_mb'")
-        .fetch_one(db)
-        .await
-        .ok()
-        .and_then(|v: String| v.parse().ok())
-        .unwrap_or(256);
-    let default_cpu: f64 = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'default_cpu_limit'")
-        .fetch_one(db)
-        .await
-        .ok()
-        .and_then(|v: String| v.parse().ok())
-        .unwrap_or(0.5);
-
-    // Custom path routes for these projects (path -> upstream), so the agent
-    // waker proxies by path exactly like Caddy does.
-    let path_rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT project_id, path, upstream FROM project_routes WHERE route_type = 'path' AND path IS NOT NULL",
-    )
-    .fetch_all(db)
-    .await
-    .unwrap_or_default();
-    let mut path_routes: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for (pid, path, upstream) in path_rows {
-        path_routes.entry(pid).or_default().insert(path, upstream);
-    }
-
-    let body = litebin_common::agent_api::ProjectMetaRequest {
-        projects,
-        background_projects: Some(background_projects),
-        allow_raw_ports: Some(allow_raw_ports),
-        docker_observe: Some(docker_observe),
-        host_network: Some(host_network),
-        default_memory_limit_mb: Some(default_mem),
-        default_cpu_limit: Some(default_cpu),
-        path_routes: Some(path_routes),
-    };
 
     match agent.push_project_meta(&body).await {
         Ok(()) => {

@@ -101,6 +101,7 @@ The full wake flows (single-flight locking, timelines, agent autonomy) live in [
 |---|---|
 | Container image doesn't exist | Error page, 30s retry, then 60s lock expiry, then fresh attempt |
 | Container fails to start | Same — error page, retry cycle |
+| Request body over 10 MiB while the app is asleep or waking | `413`. The waker buffers the request to replay it, and refuses what it cannot hold |
 | Docker daemon unresponsive | Wake times out (60s; 300s for a remote compose stack), error page, retry cycle |
 | Port conflict on restart | Orchestrator auto-assigns new port (`host_port=0`) |
 | Master down during agent wake (Mode B) | Agent serves traffic autonomously; wake-report is fire-and-forget, master reconciles DB from the next heartbeat/wake-report |
@@ -125,14 +126,21 @@ Single-flight dedup via `project_locks` (Rust `DashMap`) plus a per-project `Wak
 
 ### Concurrent Deploys to Same Project
 
-Per-project mutex (`project_locks`). Second deploy waits for the first to complete. No race conditions on container creation or route updates.
+Per-project lock (`AppState::lock_project`), held until the deploy finishes, background work included. A second deploy waits for the first, so its request stays open until then. Starts, stops, recreates, wakes and the janitor take the same lock.
+
+**Not covered:** deleting a project does not take the lock. A deploy checks that its project still exists before it creates a container, which narrows the window but does not close it.
+
+### Failed Deploys
+
+Images are pulled before any container is removed. When a pull fails, the old version keeps serving; the project shows `error` until the next status sync finds its containers running. A failure after the pull (create, start, readiness) happens once the old container is gone, so the app is down until the next successful deploy.
 
 ### Janitor vs Wake Race
 
 | Scenario | Result |
 |---|---|
-| Janitor stops container while wake is in progress | Wake's single-flight lock prevents janitor from touching the project (running status is set before container starts) |
-| Wake starts container while janitor is evaluating | Janitor queries `status = 'running'` — if wake already set it, janitor skips. If not yet, janitor may stop the container, but wake's `docker start` will fail and fall back to `docker recreate` |
+| Janitor reaches a project while a wake or deploy runs | The project is locked, so the janitor skips it until the next sweep |
+| A request arrives while the janitor stops the project | The janitor holds the lock until the containers are down. The visitor gets the loading page, and the retry wakes the project |
+| Project is used between being listed as idle and being stopped | The janitor re-reads the project under the lock and leaves it running |
 | Janitor and wake both try to update `last_active_at` | SQLite serializes writes. No conflict — both are `UPDATE` statements with the same effect |
 
 ---

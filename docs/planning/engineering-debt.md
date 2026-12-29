@@ -8,12 +8,12 @@ Internal code-quality work — no user-facing behavior.
 | Item | Status |
 |---|---|
 | Transfer spool GC + agent-side same-node duplicate | Open — known limitation |
-| Correctness: deploy-lock race, janitor stop ordering, swallowed writes | Open |
+| Correctness: delete without the project lock, swallowed writes | Partial — deploy lock and janitor done |
 | Typed API errors | Partial — one API error shape shipped; internal errors still erased |
 | Split run_service_container / start_services | Deferred — take when touching those files |
 | SQL status-literal safety | Not started (59 statements) |
 | Small code-quality items | Partial |
-| Agent + CLI test coverage | Partial (agent still thin: 9 tests) |
+| Agent + CLI test coverage | Partial (agent still thin: 13 tests) |
 | Project backup follow-ups | Open — revisit backup cleanup/efficiency |
 
 ---
@@ -43,9 +43,9 @@ Duplicating a project to the node it already runs on relays agent → master →
 
 | Item | Where | What |
 |---|---|---|
-| **Deploy lock dropped before spawn** | `routes/deploy/single/core.rs` (`execute_deploy`), `routes/deploy/compose/persist.rs` | The permit is handler-local and the heavy work spawns without it, so the waker's lock check sees "free" and races container mutations. Single-service: the permit drops when the handler returns its response. Compose: the permit is acquired *inside* `persist_compose_deploy`, which returns before the deploy task is spawned. Fix: `acquire_owned` and move the `OwnedSemaphorePermit` into the spawned task. |
-| **Janitor flips status before stopping containers** | `sleep/janitor.rs` | Status goes to `Stopped` (then routes are resynced) before containers are stopped. Container IDs are pre-loaded, and container-stop errors are isolated per project — but a `?` on the status transition, route resolution, or route sync still aborts the sweep and strands already-flipped projects whose containers keep running. Stop before/with the flip; isolate the remaining errors. (Boot-time reconciliation of stale `stopping` / `deploying` rows is done.) |
-| Swallowed writes diverge state | `routes/settings.rs` (service limit sync), `github/project_link.rs` (superseded-token deletes — security-adjacent), agent `multi_service.rs` network connects, `recreate.rs`, `deploy/compose/local.rs` | `let _ =` on DB/status writes. Log at minimum; decide case-by-case which need real failure handling. |
+| **Delete does not take the project lock** | `routes/manage/handlers/delete.rs` | A delete during a deploy relies on the deploy's own "project still exists" checks. Taking the lock would make a delete wait for a slow image pull; cancelling the deploy first is the better fix. |
+| Compose persist is not transactional | `routes/deploy/compose/persist.rs` | Project, services and volumes are written one by one and most failures only log. The volume rows are deleted and re-inserted, so a failure in between loses them. |
+| Swallowed writes diverge state | `routes/settings.rs` (service limit sync), agent `multi_service.rs` network connects, `recreate.rs`, `deploy/compose/local.rs` | `let _ =` on DB/status writes. Log at minimum; decide case-by-case which need real failure handling. |
 | Waker hot path | agent `caddy.rs` / `wake.rs`, orchestrator `waker/helpers.rs` | Sync fs reads + full compose re-parse per request; new mTLS client per visitor request. Cache the parsed plan (mtime key), pool the proxy client. Re-measure the request path before extracting. |
 | Boot sequence duplication | orchestrator/agent `main.rs` | Duplicated boot logic; the orchestrator's upload GC ignores shutdown and races `db.close()`. Extract `litebin-common::boot`. |
 | Token mint duplicated across domains + weak agent secret | `deploy_tokens.rs`, `github/mod.rs`, `device_auth.rs`, `upload.rs`, `project_backup.rs`; `routes/nodes/mod.rs` | One `mint_token()` in `litebin-common`. The agent HMAC secret is still `sha256(uuid)` (~122 bits) — generate it from 32 random bytes. |
@@ -245,7 +245,7 @@ Low individually; items 1, 2, and 5 pay back soonest.
 | litebin-common | 170 | Unit + proptest; healthy |
 | cli | 76 | Adequate |
 | compose-bollard | 61 | Unit + proptest; healthy |
-| agent | 9 | Still the gap — owns container lifecycle (waker, Caddy surgery, rollback) with essentially no CI coverage |
+| agent | 13 | Still the gap — owns container lifecycle (waker, Caddy surgery, rollback) with essentially no CI coverage |
 
 The agent's deploy path (`batch_run/prepare.rs`, `execute.rs`) contains the highest-risk pure logic in that crate — proxy reuse/replacement decisions, host-network authorization, partial-redeploy targeting, resource-override application — and `prepare.rs` has no unit tests of its own; the only tests that exercise it need a real Docker engine.
 

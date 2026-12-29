@@ -7,13 +7,16 @@ use super::CloudflareDnsRouter;
 /// Desired DNS records: name → ip. The `public_ip` is the resolved
 /// dns_target setting (fallback: PUBLIC_IP env); records needing it are
 /// skipped when empty.
+///
+/// Fails rather than returning a partial map: [`CloudflareDnsRouter::sync_dns`]
+/// deletes every managed record that is missing from it.
 pub(crate) async fn desired_dns_records(
     db: &sqlx::SqlitePool,
     public_ip: &str,
     domain: &str,
     dashboard_subdomain: &str,
     poke_subdomain: &str,
-) -> HashMap<String, String> {
+) -> Result<HashMap<String, String>, sqlx::Error> {
     let mut desired: HashMap<String, String> = HashMap::new(); // name → ip
 
     if !public_ip.is_empty() {
@@ -22,27 +25,16 @@ pub(crate) async fn desired_dns_records(
     }
 
     let all_projects: Vec<(String, Option<String>, Option<String>, bool)> =
-        match sqlx::query_as("SELECT id, node_id, custom_domain, is_background FROM projects").fetch_all(db).await {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!(error = %e, "desired DNS records: failed to fetch projects");
-                return HashMap::new();
-            }
-        };
+        sqlx::query_as("SELECT id, node_id, custom_domain, is_background FROM projects").fetch_all(db).await?;
 
     // Demo hosts — the parent and every instance — enter through the master's
     // gatekeeper, so their records target the master IP wherever the project runs.
-    let mut demo_hosts: HashSet<String> = sqlx::query_scalar("SELECT project_id FROM demo_config")
-        .fetch_all(db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let mut demo_hosts: HashSet<String> =
+        sqlx::query_scalar("SELECT project_id FROM demo_config").fetch_all(db).await?.into_iter().collect();
     demo_hosts.extend(
         sqlx::query_scalar::<_, String>("SELECT id FROM projects WHERE demo_parent_id IS NOT NULL")
             .fetch_all(db)
-            .await
-            .unwrap_or_default(),
+            .await?,
     );
 
     for (project_id, node_id, custom_domain, is_background) in &all_projects {
@@ -54,17 +46,8 @@ pub(crate) async fn desired_dns_records(
                 public_ip.to_string()
             }
             (false, Some(nid)) if nid != "local" => {
-                let row: Option<(Option<String>,)> = match sqlx::query_as("SELECT public_ip FROM nodes WHERE id = ?")
-                    .bind(nid)
-                    .fetch_optional(db)
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!(project_id = %project_id, node_id = %nid, error = %e, "sync_dns: failed to fetch node public_ip");
-                        None
-                    }
-                };
+                let row: Option<(Option<String>,)> =
+                    sqlx::query_as("SELECT public_ip FROM nodes WHERE id = ?").bind(nid).fetch_optional(db).await?;
                 match row.and_then(|(ip,)| ip) {
                     Some(ip) if !ip.is_empty() => ip,
                     _ => {
@@ -113,19 +96,12 @@ pub(crate) async fn desired_dns_records(
             // Custom alias/subdomain routes (project_routes): each generated
             // hostname gets a Caddy route but also needs an A record to resolve.
             // Mirrors the hosts built in build_master_caddy_config/build_agent_caddy_config.
-            let alias_rows: Vec<(String, Option<String>)> = match sqlx::query_as(
+            let alias_rows: Vec<(String, Option<String>)> = sqlx::query_as(
                 "SELECT route_type, subdomain FROM project_routes WHERE project_id = ? AND subdomain IS NOT NULL AND subdomain != ''",
             )
             .bind(project_id)
             .fetch_all(db)
-            .await
-            {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!(project_id = %project_id, error = %e, "sync_dns: failed to fetch project_routes");
-                        vec![]
-                    }
-                };
+            .await?;
             for (route_type, sub) in alias_rows {
                 if let Some(alias) = sub {
                     if route_type == "alias" {
@@ -139,7 +115,7 @@ pub(crate) async fn desired_dns_records(
             }
         }
     }
-    desired
+    Ok(desired)
 }
 
 impl CloudflareDnsRouter {
@@ -155,8 +131,8 @@ impl CloudflareDnsRouter {
         force: bool,
     ) -> anyhow::Result<litebin_common::routing::DnsSyncResult> {
         // dns_target setting overrides the PUBLIC_IP env for DNS records.
-        let public_ip = resolved_dns_ip(&self.db, &self.config.public_ip).await;
-        let desired = desired_dns_records(&self.db, &public_ip, domain, dashboard_subdomain, poke_subdomain).await;
+        let public_ip = resolved_dns_ip(&self.db, &self.config.public_ip).await?;
+        let desired = desired_dns_records(&self.db, &public_ip, domain, dashboard_subdomain, poke_subdomain).await?;
 
         // LiteBin-owned IPs: master + nodes. Records elsewhere are conflicts.
         let mut known_ips: HashSet<String> = HashSet::from([public_ip.clone()]);
@@ -298,14 +274,10 @@ fn is_platform_name(name: &str, domain: &str) -> bool {
 }
 
 /// dns_target setting when set, else the env/detected PUBLIC_IP.
-pub(crate) async fn resolved_dns_ip(db: &sqlx::SqlitePool, env_ip: &str) -> String {
-    let target: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind("dns_target")
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
-    target.filter(|v| !v.is_empty()).unwrap_or_else(|| env_ip.to_string())
+pub(crate) async fn resolved_dns_ip(db: &sqlx::SqlitePool, env_ip: &str) -> Result<String, sqlx::Error> {
+    let target: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = ?").bind("dns_target").fetch_optional(db).await?;
+    Ok(target.filter(|v| !v.is_empty()).unwrap_or_else(|| env_ip.to_string()))
 }
 
 /// The zone managing `name`: the configured zone when it covers the name,
@@ -410,7 +382,7 @@ mod tests {
         .await
         .unwrap();
 
-        let desired = desired_dns_records(&db, "1.2.3.4", "example.com", "dash", "poke").await;
+        let desired = desired_dns_records(&db, "1.2.3.4", "example.com", "dash", "poke").await.unwrap();
         for name in [
             "dash.example.com",
             "poke.example.com",
@@ -422,7 +394,7 @@ mod tests {
             assert_eq!(desired.get(name).map(String::as_str), Some("1.2.3.4"), "{name} missing");
         }
 
-        let no_ip = desired_dns_records(&db, "", "example.com", "dash", "poke").await;
+        let no_ip = desired_dns_records(&db, "", "example.com", "dash", "poke").await.unwrap();
         assert!(!no_ip.contains_key("dash.example.com"));
         assert!(!no_ip.contains_key("app.example.com"));
     }
@@ -469,11 +441,21 @@ mod tests {
             .await
             .unwrap();
 
-        let desired = desired_dns_records(&db, "1.2.3.4", "example.com", "dash", "poke").await;
+        let desired = desired_dns_records(&db, "1.2.3.4", "example.com", "dash", "poke").await.unwrap();
 
         assert_eq!(desired.get("myapp.example.com").map(String::as_str), Some("1.2.3.4"));
         assert_eq!(desired.get("myapp-edit-1a2b.example.com").map(String::as_str), Some("1.2.3.4"));
         assert_eq!(desired.get("plain.example.com").map(String::as_str), Some("203.0.113.10"));
+    }
+
+    /// An empty map would tell the sync that every managed record is stale.
+    #[tokio::test]
+    async fn an_unreadable_database_is_an_error_not_an_empty_record_set() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        db.close().await;
+
+        assert!(desired_dns_records(&db, "1.2.3.4", "example.com", "dash", "poke").await.is_err());
+        assert!(resolved_dns_ip(&db, "1.2.3.4").await.is_err());
     }
 
     #[test]

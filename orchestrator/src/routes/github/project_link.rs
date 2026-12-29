@@ -113,6 +113,14 @@ fn row_to_response(row: LinkRow) -> ProjectGithubConfigResponse {
     }
 }
 
+/// Revoke a token nothing uses any more. A failure leaves a live credential behind,
+/// so it is logged as an error with the id to revoke by hand.
+async fn revoke_token(db: &sqlx::SqlitePool, token_id: &str) {
+    if let Err(e) = sqlx::query("DELETE FROM deploy_tokens WHERE id = ?").bind(token_id).execute(db).await {
+        tracing::error!(token_id = %token_id, error = %e, "github: failed to revoke an unused deploy token");
+    }
+}
+
 const LINK_COLUMNS: &str = "project_id, repo_full_name, branch, workflow_path, deploy_kind, compose_file, workflow_inputs, auto_deploy, deploy_token_id, installation_id, connection_id";
 
 async fn load_link(state: &AppState, project_id: &str) -> Result<LinkRow, ApiError> {
@@ -369,9 +377,7 @@ pub async fn put_config(
         sqlx::query_scalar("SELECT deploy_token_id FROM project_github_config WHERE project_id = ?")
             .bind(&project_id)
             .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
+            .await?;
 
     if let Err(e) = sqlx::query(
         "INSERT INTO project_github_config
@@ -410,7 +416,7 @@ pub async fn put_config(
     if let Some(Some(old)) = old_token
         && old != token_id
     {
-        let _ = sqlx::query("DELETE FROM deploy_tokens WHERE id = ?").bind(&old).execute(&state.db).await;
+        revoke_token(&state.db, &old).await;
     }
 
     tracing::info!(project = %project_id, repo = %format!("{owner}/{repo}"), branch = %branch, "GitHub link created");
@@ -536,15 +542,14 @@ pub async fn delete_config(
         let _ = client.delete_secret(&owner, &repo, &workflow::token_secret(&project_id)).await;
         // L8B_SERVER is shared by every project linked to this repo — drop it
         // only when this was the last one.
-        let other_links: Option<(i64,)> =
-            sqlx::query_as("SELECT COUNT(*) FROM project_github_config WHERE repo_full_name = ? AND project_id != ?")
-                .bind(&row.repo_full_name)
-                .bind(&project_id)
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten();
-        if other_links.map(|(n,)| n).unwrap_or(0) == 0 {
+        let other_links: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_github_config WHERE repo_full_name = ? AND project_id != ?",
+        )
+        .bind(&row.repo_full_name)
+        .bind(&project_id)
+        .fetch_one(&state.db)
+        .await?;
+        if other_links == 0 {
             let _ = client.delete_secret(&owner, &repo, workflow::SERVER_SECRET).await;
         }
         let _ = client.delete_file(&owner, &repo, &row.workflow_path, &row.branch).await;
@@ -552,7 +557,7 @@ pub async fn delete_config(
 
     sqlx::query("DELETE FROM project_github_config WHERE project_id = ?").bind(&project_id).execute(&state.db).await?;
     if let Some(token_id) = &row.deploy_token_id {
-        let _ = sqlx::query("DELETE FROM deploy_tokens WHERE id = ?").bind(token_id).execute(&state.db).await;
+        revoke_token(&state.db, token_id).await;
     }
 
     tracing::info!(project = %project_id, repo = %row.repo_full_name, "GitHub link removed");

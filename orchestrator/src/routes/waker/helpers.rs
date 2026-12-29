@@ -1,7 +1,5 @@
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use std::sync::Arc;
-use tokio::sync::Semaphore;
 
 use litebin_common::error::ApiError;
 use litebin_common::types::ProjectStatus;
@@ -10,16 +8,6 @@ use litebin_common::waker::proxy_url_with_retry;
 use crate::AppState;
 use crate::nodes;
 use crate::status::{self, ProjectUpdateFields};
-
-/// Try to acquire the per-project lock. Returns None if another operation is in progress.
-pub(super) fn try_acquire_project_lock(
-    state: &AppState,
-    project_id: &str,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    let semaphore: Arc<Semaphore> =
-        state.project_locks.entry(project_id.to_string()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone();
-    semaphore.clone().try_acquire_owned().ok()
-}
 
 /// Proxy through the agent's Caddy (master Caddy's app-traffic transport). None when unreachable — callers
 /// fall back to the waiting page.
@@ -340,7 +328,7 @@ pub(super) async fn handle_down_services(
         let project_clone = project.clone();
         let project_id_bg = project_id.to_string();
         tokio::spawn(async move {
-            let _permit = try_acquire_project_lock(&state_clone, &project_id_bg);
+            let _permit = state_clone.try_lock_project(&project_id_bg);
             if _permit.is_none() {
                 return;
             }
