@@ -1,6 +1,8 @@
 use std::io::{BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use super::{
     ImageManifest, MEDIA_TYPE_LAYER_TAR, MEDIA_TYPE_LAYER_TAR_GZIP, OCI_BLOBS_DIR, capture_image_sync, require_sha256,
     write_verified_blob,
@@ -164,4 +166,72 @@ pub fn verify_store_artifact_sync(
     let expected = require_sha256(digest, "artifact")?;
     let reader = ChunkReader { dir: chunks_dir.to_path_buf(), index: 0, total, current: None };
     write_verified_blob(blobstore, expected, reader, compressed)
+}
+
+/// Pack upload artifacts (`(digest, file)`) into one tar, each entry named by its digest
+/// hex. The same artifacts always give the same bytes, so an interrupted upload resumes.
+pub fn write_upload_bundle(artifacts: &[(String, PathBuf)], dest: &Path) -> anyhow::Result<()> {
+    let mut builder = tar::Builder::new(BufWriter::new(std::fs::File::create(dest)?));
+    for (digest, path) in artifacts {
+        let file = std::fs::File::open(path)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(file.metadata()?.len());
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        builder.append_data(&mut header, require_sha256(digest, "artifact")?, BufReader::new(file))?;
+    }
+    builder.into_inner()?.into_inner().map_err(|e| e.into_error())?;
+    Ok(())
+}
+
+/// Unpack a staged bundle into the blob store, verifying every entry against its digest.
+/// Fails unless the bundle holds all of `artifacts` and nothing else.
+pub fn unpack_upload_bundle(
+    chunks_dir: &Path,
+    total: u64,
+    artifacts: &[String],
+    is_compressed: impl Fn(&str) -> bool,
+    blobstore: &Path,
+) -> anyhow::Result<()> {
+    let mut pending: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for digest in artifacts {
+        pending.insert(require_sha256(digest, "artifact")?, digest);
+    }
+    let reader = ChunkReader { dir: chunks_dir.to_path_buf(), index: 0, total, current: None };
+    let mut archive = tar::Archive::new(BufReader::new(reader));
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let name = entry.path()?.to_string_lossy().into_owned();
+        let digest = pending
+            .remove(name.as_str())
+            .filter(|_| entry.header().entry_type().is_file())
+            .ok_or_else(|| anyhow::anyhow!("unexpected entry '{name}' in the bundle"))?;
+        write_verified_blob(blobstore, &name, entry, is_compressed(digest))?;
+    }
+    if !pending.is_empty() {
+        anyhow::bail!("bundle is missing {:?}", pending.values().collect::<Vec<_>>());
+    }
+    Ok(())
+}
+
+/// Hex SHA-256 of a file.
+pub fn hash_file(path: &Path) -> anyhow::Result<String> {
+    hash_reader(std::fs::File::open(path)?)
+}
+
+/// Hex SHA-256 of staged chunks `0..total` in order.
+pub fn hash_chunks(chunks_dir: &Path, total: u64) -> anyhow::Result<String> {
+    hash_reader(ChunkReader { dir: chunks_dir.to_path_buf(), index: 0, total, current: None })
+}
+
+fn hash_reader(mut reader: impl Read) -> anyhow::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hex::encode(hasher.finalize()));
+        }
+        hasher.update(&buf[..n]);
+    }
 }

@@ -257,8 +257,7 @@ async fn deploy_existing(
         is_first,
         existing_node,
         current_public,
-        ship_opts.force_build,
-        ship_opts.force_pull,
+        ship_opts,
     )
     .await?;
     print_deploy_result(url.as_deref(), project.is_background, Some(&timer));
@@ -385,8 +384,7 @@ async fn new_project_flow(
         true,
         None,
         None,
-        ship_opts.force_build,
-        ship_opts.force_pull,
+        ship_opts,
     )
     .await?;
 
@@ -846,7 +844,8 @@ pub(super) fn resolve_upload_mode(
         && n.public_ip.as_deref().filter(|s| !s.is_empty()).is_some()
     {
         let items = ["Direct to agent (recommended)", "Relay via master"];
-        let idx = pausing(|| Select::new().with_prompt("Upload path").items(items).default(0).interact()).unwrap_or(0);
+        let picked = pausing(|| Select::new().with_prompt("Upload path").items(items).default(0).interact());
+        let idx = crate::live::answer_or(picked, 0);
         return if idx == 0 { UploadMode::Direct } else { UploadMode::Relay };
     }
     UploadMode::Auto

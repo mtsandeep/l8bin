@@ -17,14 +17,14 @@ pub async fn ensure_railpack(ci_mode: bool) -> Result<(PathBuf, String)> {
     }
 
     if !ci_mode {
-        println!("  {} Railpack not found, downloading...", "::".dimmed());
+        crate::live::say(format!("  {} Railpack not found, downloading...", "::".dimmed()));
     }
 
     for attempt in 1..=MAX_RETRIES {
         match download_railpack(&bin_path, ci_mode).await {
             Ok(version) => {
                 if !ci_mode {
-                    println!("  {} Railpack {} installed", "✔".green(), version);
+                    crate::live::say(format!("  {} Railpack {} installed", "✔".green(), version));
                 }
                 return Ok((bin_path, version));
             }
@@ -32,7 +32,13 @@ pub async fn ensure_railpack(ci_mode: bool) -> Result<(PathBuf, String)> {
                 let _ = std::fs::remove_file(&bin_path);
                 if attempt < MAX_RETRIES {
                     if !ci_mode {
-                        println!("  {} Download failed (attempt {}/{}): {}", "!".yellow(), attempt, MAX_RETRIES, e);
+                        crate::live::say(format!(
+                            "  {} Download failed (attempt {}/{}): {}",
+                            "!".yellow(),
+                            attempt,
+                            MAX_RETRIES,
+                            e
+                        ));
                     }
                 } else {
                     anyhow::bail!("Railpack download failed after {} attempts: {}", MAX_RETRIES, e);
@@ -90,7 +96,7 @@ async fn download_railpack(bin_path: &Path, ci_mode: bool) -> Result<String> {
     let archive_path = temp_dir.join(&name);
 
     if !ci_mode {
-        println!("  {} Downloading Railpack {}...", "::".dimmed(), version);
+        crate::live::say(format!("  {} Downloading Railpack {}...", "::".dimmed(), version));
     }
     let bytes = client
         .get(download_url)

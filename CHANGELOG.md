@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 - **Imported projects behave like deployed ones from day one** — the import grants requested capabilities (`raw-ports`, `host-network`; review-screen toggles) server-side before any Docker work, applies the instance's default sleep timeout, snapshots the `.env` so it doesn't read as pending, stores each service's `depends_on`, warns on locally-built images that can't be re-pulled, and keeps the agent's project meta in sync for remote nodes.
 - **Import failure rollback** — a group whose Docker work fails entirely is reverted automatically instead of leaving a partial project; if the node is unreachable, rows are kept so the orphan reaper can't sweep renamed containers.
 - **Import review confirmation** — the review step shows what the import changes and what stays, requires a confirm checkbox before importing, and offers a per-project "Sleep when idle" toggle (`auto_stop`, default on).
+- **Compose healthcheck `start_interval`** — now passed to Docker (needs Docker 25+ on the node).
 - **Compose `restart: on-failure[:N]`** — now mapped with the retry count; unrecognized restart values fail validation instead of silently becoming `restart: no`.
 - **Compose `labels:` applied to containers** — map and list forms; `litebin.*` and `com.docker.compose.*` prefixes are reserved.
 - **Compose long-syntax `ports:` and ranges** — `- target:/published:/protocol:/host_ip:` entries and ranges like `"3000-3005"` now parse (normalized to short syntax) instead of failing or being dropped.
@@ -27,6 +28,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Faster `l8b ship`** — the next service builds while the previous one uploads, and missing layers go up as one file in 16 MiB chunks (update the server and agents too).
+- **Clearer `l8b ship` output** — one live status line per service, ending with its size and times; `--verbose` prints every step, and Ctrl+C cancels cleanly.
 - **Faster cold `/projects/stats`** — volume `du` checks now run in the background (matching the agent), duplicate disk and DB lookups are removed, local and remote stats run in parallel, the agent caches container disk usage, and `stats_cache` warms on startup so the initial call doesn't stall for several seconds.
 - **Import review shows what you're getting into** — a kept / converted / consent split: every group stored as a reconstruction is labeled "converted to compose" with the per-container `docker run` settings LiteBin cannot carry listed (`--privileged`, `--sysctls`, `--user`, custom networks…), the confirm step shows them before import, and the docs promise only the verified carry set.
 - **Faster project lists** — `GET /projects` and `GET /project-backup/projects` load the per-project lookups in one batch of queries per request instead of per project.
@@ -48,6 +51,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Interrupted and long uploads** — partial uploads no longer mix with the next build, and the 90-minute limit counts from the last chunk. Older CLIs can no longer resume an upload by running again.
 - **App containers can no longer reach Caddy's admin API** — the unauthenticated API moved from port 2019, open to every container on a shared network, to a Unix socket only Caddy and the orchestrator/agent mount. Existing masters switch when the update's `docker-compose.yml` change is accepted, agents on their next update; until then a startup warning says so. Host port 2019 is no longer reserved, so apps with raw ports can publish it.
 - **Direct container calls can no longer bypass login rate limits or spoof waker `Host` headers** — the orchestrator persists a random `X-LiteBin-Proxy` secret in the `settings` table and configures Caddy to overwrite it on every route targeting the orchestrator; `proxy_url()` strips it before forwarding requests upstream so app containers never receive it. `X-Forwarded-For` is trusted for auth/device rate limiting only when the header matches, falling back to the TCP peer IP otherwise, and direct non-platform `Host` requests to the waker are rejected with `403`.
 - **A failed image pull no longer takes the running app down** — deploys, compose deploys and "redeploy with pull" fetch images before removing any container, on the master and on agents. Partial compose redeploys now pull their images too, and an agent reports a failed pull instead of logging it and failing at container create.

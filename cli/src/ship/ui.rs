@@ -26,11 +26,14 @@ fn run_buildkit_stop() {
         .status();
 }
 
-/// Starts the stop early, so it overlaps upload and start.
-pub(super) fn start_buildkit_stop() {
+/// Starts the stop early, so it overlaps upload and start. `silent` when live status lines
+/// own the terminal.
+pub(super) fn start_buildkit_stop(silent: bool) {
     let Ok(mut slot) = BUILDKIT_STOP.lock() else { return };
     if slot.is_none() {
-        println!("  🧹 Stopping BuildKit...");
+        if !silent {
+            println!("  🧹 Stopping BuildKit...");
+        }
         *slot = Some(std::thread::spawn(run_buildkit_stop));
     }
 }
@@ -164,6 +167,8 @@ pub(super) struct ShipTimer {
     pub build: std::time::Duration,
     pub upload: std::time::Duration,
     pub start: std::time::Duration,
+    /// Real time those phases took, which is less than their sum when builds and uploads overlap.
+    timed: std::time::Duration,
 }
 
 impl Default for ShipTimer {
@@ -175,6 +180,7 @@ impl Default for ShipTimer {
             build: std::time::Duration::ZERO,
             upload: std::time::Duration::ZERO,
             start: std::time::Duration::ZERO,
+            timed: std::time::Duration::ZERO,
         }
     }
 }
@@ -182,14 +188,29 @@ impl Default for ShipTimer {
 impl ShipTimer {
     pub(super) fn add_build(&mut self, d: std::time::Duration) {
         self.build += d;
+        self.timed += d;
     }
 
     pub(super) fn add_upload(&mut self, d: std::time::Duration) {
         self.upload += d;
+        self.timed += d;
+    }
+
+    /// Several services, each with its build and upload time. One uploads while the next
+    /// builds, so the sums can exceed `elapsed`, the real time for all of them.
+    pub(super) fn add_services(
+        &mut self,
+        times: &[(std::time::Duration, std::time::Duration)],
+        elapsed: std::time::Duration,
+    ) {
+        self.build += sum_as_shown(times.iter().map(|(build, _)| *build));
+        self.upload += sum_as_shown(times.iter().map(|(_, upload)| *upload));
+        self.timed += elapsed;
     }
 
     pub(super) fn add_start(&mut self, d: std::time::Duration) {
         self.start += d;
+        self.timed += d;
     }
 
     /// The app is live.
@@ -197,13 +218,13 @@ impl ShipTimer {
         self.finished = Some(std::time::Instant::now());
     }
 
-    // Everything outside the three timed phases.
+    // Everything outside the timed phases.
     pub(super) fn other(&self) -> std::time::Duration {
-        self.active().saturating_sub(self.build + self.upload + self.start)
+        self.active().saturating_sub(self.timed)
     }
 
     pub(super) fn total(&self) -> std::time::Duration {
-        self.build + self.upload + self.start + self.other()
+        self.timed + self.other()
     }
 
     fn active(&self) -> std::time::Duration {
@@ -215,18 +236,24 @@ impl ShipTimer {
     /// Plain-text `(total, detail)` breakdown for the post-deploy summary.
     /// Returns `None` when no active phase was timed.
     pub(super) fn summary_parts(&self) -> Option<(String, String)> {
-        breakdown(self.build, self.upload, self.start, self.other())
+        breakdown(self.total(), self.build, self.upload, self.start, self.other())
     }
+}
+
+/// Sum in whole seconds, so it matches the per-service times on screen.
+fn sum_as_shown(times: impl Iterator<Item = std::time::Duration> + Clone) -> std::time::Duration {
+    let secs = times.clone().map(|d| d.as_secs()).sum();
+    if secs == 0 { times.sum() } else { std::time::Duration::from_secs(secs) }
 }
 
 // `other` only shows once it rounds to a second.
 fn breakdown(
+    total: std::time::Duration,
     build: std::time::Duration,
     upload: std::time::Duration,
     start: std::time::Duration,
     other: std::time::Duration,
 ) -> Option<(String, String)> {
-    let total = build + upload + start + other;
     if total.is_zero() {
         return None;
     }
@@ -625,22 +652,39 @@ mod tests {
         let s = Duration::from_secs;
         let zero = Duration::ZERO;
 
-        assert_eq!(breakdown(zero, zero, zero, zero), None);
+        assert_eq!(breakdown(zero, zero, zero, zero, zero), None);
         assert_eq!(
-            breakdown(s(112), s(31), s(8), zero),
+            breakdown(s(151), s(112), s(31), s(8), zero),
             Some(("2m31s".into(), "build 1m52s · upload 31s · start 8s".into()))
         );
-        assert_eq!(breakdown(zero, zero, s(8), zero), Some(("8s".into(), String::new())));
+        assert_eq!(breakdown(s(8), zero, zero, s(8), zero), Some(("8s".into(), String::new())));
 
         // `other` hides under a second.
         assert_eq!(
-            breakdown(s(5), zero, s(6), Duration::from_millis(999)),
+            breakdown(s(11), s(5), zero, s(6), Duration::from_millis(999)),
             Some(("11s".into(), "build 5s · start 6s".into()))
         );
-        assert_eq!(breakdown(s(5), zero, s(6), s(2)), Some(("13s".into(), "build 5s · start 6s · other 2s".into())));
+        assert_eq!(
+            breakdown(s(13), s(5), zero, s(6), s(2)),
+            Some(("13s".into(), "build 5s · start 6s · other 2s".into()))
+        );
 
         assert_eq!(elapsed_icon(Duration::from_secs(119)), "⚡");
         assert_eq!(elapsed_icon(Duration::from_secs(120)), "🕒");
+    }
+
+    #[test]
+    fn ship_timer_sums_overlapping_services() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+
+        let mut timer = ShipTimer::default();
+        timer.add_services(&[(ms(8900), ms(30900)), (ms(11900), ms(6900))], ms(44000));
+        timer.add_start(ms(8000));
+        assert_eq!((timer.build, timer.upload), (ms(19000), ms(36000)));
+        assert_eq!(timer.timed, ms(52000));
+
+        assert_eq!(sum_as_shown([ms(400), ms(300)].into_iter()), ms(700));
     }
 
     // Shares process-wide pause state, so the pause checks sit in one test.

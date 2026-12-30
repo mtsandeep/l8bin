@@ -32,7 +32,7 @@ pub(super) async fn build_with_docker(
     let spinner = if ci_mode {
         None
     } else if quiet {
-        Some(create_build_spinner())
+        Some(create_build_spinner(image_tag))
     } else {
         None
     };
@@ -49,16 +49,16 @@ pub(super) async fn build_with_docker(
             if !ci_mode {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                eprintln!("{}", stdout);
-                eprintln!("{}", stderr);
+                crate::live::say_err(stdout);
+                crate::live::say_err(stderr);
             }
             anyhow::bail!("docker build failed with exit code {:?}", output.status.code());
         }
 
-        if let Some(s) = &spinner {
+        if spinner.is_some() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             if let Some(summary) = parse_docker_summary(&stdout) {
-                s.suspend(|| println!("  {}", summary));
+                crate::live::say(format!("  {}", summary));
             }
         }
     } else {
@@ -75,15 +75,35 @@ pub(super) async fn build_with_docker(
     Ok(result)
 }
 
-pub(super) fn create_build_spinner() -> indicatif::ProgressBar {
+/// The spinner of the build in progress, so output from a concurrent upload can go above it.
+static ACTIVE_SPINNER: std::sync::Mutex<Option<indicatif::WeakProgressBar>> = std::sync::Mutex::new(None);
+
+pub(super) fn register_spinner(spinner: &indicatif::ProgressBar) {
+    *ACTIVE_SPINNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(spinner.downgrade());
+}
+
+/// Run `print` without garbling the build spinner, if one is showing.
+pub(crate) fn print_above_spinner(print: impl FnOnce()) {
+    let active = ACTIVE_SPINNER.lock().unwrap_or_else(|e| e.into_inner());
+    match active.as_ref().and_then(|s| s.upgrade()).filter(|s| !s.is_finished()) {
+        Some(spinner) => spinner.suspend(print),
+        None => print(),
+    }
+}
+
+pub(super) fn create_build_spinner(image_tag: &str) -> indicatif::ProgressBar {
+    if crate::live::is_live() {
+        return indicatif::ProgressBar::hidden();
+    }
     let spinner = indicatif::ProgressBar::new_spinner();
     spinner.set_style(
         indicatif::ProgressStyle::default_spinner()
             .template("  🔨 {spinner} {msg}")
             .unwrap_or_else(|_| indicatif::ProgressStyle::default_spinner()),
     );
+    register_spinner(&spinner);
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
-    spinner.set_message("Building image...");
+    spinner.set_message(format!("Building {image_tag}..."));
     spinner
 }
 
@@ -129,6 +149,8 @@ pub(super) fn save_tar(image_tag: &str) -> Result<SavedImage> {
     // and OCI format tars may have a different manifest digest than the local config digest.
     let image_id = image_tag.to_string();
 
+    crate::live::status("Exporting the image");
+    let export_started = std::time::Instant::now();
     // docker save → uncompressed tar
     let output = Command::new("docker")
         .args(["save", "-o", &tar_path_str, image_tag])
@@ -155,7 +177,13 @@ pub(super) fn save_tar(image_tag: &str) -> Result<SavedImage> {
         }
     };
 
-    Ok(SavedImage { path: tar_path.to_string_lossy().to_string(), image_id, image_size, assets })
+    Ok(SavedImage {
+        path: tar_path.to_string_lossy().to_string(),
+        image_id,
+        image_size,
+        export_time: export_started.elapsed(),
+        assets,
+    })
 }
 
 pub(super) fn ensure_buildkit(quiet: bool, ci_mode: bool) -> Result<String> {

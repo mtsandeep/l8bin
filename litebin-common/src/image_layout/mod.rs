@@ -11,7 +11,10 @@ pub use archive::{
     capture_image_stream_sync, capture_image_sync, extract_layers_from_save_tar, missing_layer_diff_ids,
     write_image_bundle_tar, write_partial_image_tar,
 };
-pub use assets::{LayerAsset, UploadAssets, gzip_file, prepare_upload_assets, verify_store_artifact_sync};
+pub use assets::{
+    LayerAsset, UploadAssets, gzip_file, hash_chunks, hash_file, prepare_upload_assets, unpack_upload_bundle,
+    verify_store_artifact_sync, write_upload_bundle,
+};
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};

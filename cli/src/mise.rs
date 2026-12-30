@@ -48,21 +48,27 @@ pub async fn ensure_mise_for_railpack(railpack_tag: &str, ci_mode: bool) -> Resu
     }
 
     if !ci_mode {
-        println!("  {} Setting up mise for Railpack...", "::".dimmed());
+        crate::live::say(format!("  {} Setting up mise for Railpack...", "::".dimmed()));
     }
 
     for attempt in 1..=MAX_RETRIES {
         match download_and_install(&mise_version, &binary_name, ci_mode).await {
             Ok(()) => {
                 if !ci_mode {
-                    println!("  {} mise v{} installed", "✔".green(), mise_version);
+                    crate::live::say(format!("  {} mise v{} installed", "✔".green(), mise_version));
                 }
                 return Ok(());
             }
             Err(e) => {
                 if attempt < MAX_RETRIES {
                     if !ci_mode {
-                        println!("  {} Download failed (attempt {}/{}): {}", "!".yellow(), attempt, MAX_RETRIES, e);
+                        crate::live::say(format!(
+                            "  {} Download failed (attempt {}/{}): {}",
+                            "!".yellow(),
+                            attempt,
+                            MAX_RETRIES,
+                            e
+                        ));
                     }
                 } else {
                     anyhow::bail!("mise download failed after {} attempts: {}", MAX_RETRIES, e);
@@ -93,7 +99,7 @@ async fn download_and_install(version: &str, binary_name: &str, ci_mode: bool) -
     let download_url = format!("{}/v{version}/{name}", crate::config::MISE_RELEASE_BASE,);
 
     if !ci_mode {
-        println!("  {} Downloading mise v{}...", "::".dimmed(), version);
+        crate::live::say(format!("  {} Downloading mise v{}...", "::".dimmed(), version));
     }
     let bytes = client
         .get(&download_url)

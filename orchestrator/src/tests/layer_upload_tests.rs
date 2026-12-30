@@ -81,3 +81,46 @@ async fn layer_blob_routes_verify_and_store_artifacts() {
     let res = server.get(&format!("/images/upload/{}/blob/sha256:other/status", session.token)).await;
     assert!(!res.status_code().is_success());
 }
+
+#[tokio::test]
+async fn chunk_routes_resume_only_the_named_payload() {
+    let (state, server) = server_with_state().await;
+    assert_eq!(state.upload_store.chunk_size(), 16 * 1024 * 1024);
+    let mint = || state.upload_store.mint("p1", "img", "local", 600).unwrap().token;
+    let received = async |token: &str, hash: &str| -> serde_json::Value {
+        server
+            .get(&format!("/images/upload/{token}/status"))
+            .add_header("x-payload-sha256", hash)
+            .add_header("x-total-chunks", "2")
+            .await
+            .json()
+    };
+    let (old, new) = ("a".repeat(64), "b".repeat(64));
+
+    let first = mint();
+    let res = server
+        .post(&format!("/images/upload/{first}/chunk/0"))
+        .add_header("x-payload-sha256", old.as_str())
+        .add_header("x-total-chunks", "2")
+        .bytes("old build".into())
+        .await;
+    assert_eq!(res.status_code(), StatusCode::OK, "{:?}", res.text());
+
+    // A restarted client resumes, and learns that the server knows the chunk count.
+    let body = received(&mint(), &old).await;
+    assert_eq!((&body["received"], &body["total"]), (&serde_json::json!([0]), &serde_json::json!(2)));
+    // The next build starts clean.
+    assert_eq!(received(&mint(), &new).await["received"], serde_json::json!([]));
+
+    // Committing early is refused and keeps the partial upload.
+    let res = server.post(&format!("/images/upload/{first}/commit")).await;
+    assert_eq!(res.status_code(), StatusCode::CONFLICT);
+    assert_eq!(received(&mint(), &old).await["received"], serde_json::json!([0]));
+
+    let res = server
+        .post(&format!("/images/upload/{}/chunk/0", mint()))
+        .add_header("x-payload-sha256", "../escape")
+        .bytes("x".into())
+        .await;
+    assert_eq!(res.status_code(), StatusCode::BAD_REQUEST);
+}

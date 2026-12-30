@@ -5,6 +5,7 @@
 ```bash
 l8b ship                 # from the project directory
 l8b ship --path ../api   # or point elsewhere
+l8b ship --verbose       # print every build and upload step
 ```
 
 ## Where it deploys: anchor and destinations
@@ -103,7 +104,22 @@ After the target is known, ship walks the same stages every time.
 
 **4. Capabilities** — a compose that needs raw-ports, docker-observe or host-network prompts *How should the deploy proceed?* (grant / strip host ports / defer / abort). Details in the [FAQ](faq.md#why-is-my-deploy-asking-for-raw-ports-host-ports).
 
-**5. Build, upload, start** — services build (identical contexts share one image), upload, then: first deploy waits for your *Start containers now*; a redeploy auto-starts and polls to `running`. Services that define both `build:` and `image:` default to using `image:` — on redeploy `ship` asks whether to build locally instead (or pass `--build`), and `--pull` forces pulling mutable registry tags even when present on the node. One-shot services (migrations, seeders) run in dependency order — see [multi-service](multi-service.md#dependency-conditions).
+**5. Build, upload, start** — services build one after another (identical contexts share one image), each uploading while the next one builds, then: first deploy waits for your *Start containers now*; a redeploy auto-starts and polls to `running`. Services that define both `build:` and `image:` default to using `image:` — on redeploy `ship` asks whether to build locally instead (or pass `--build`), and `--pull` forces pulling mutable registry tags even when present on the node. One-shot services (migrations, seeders) run in dependency order — see [multi-service](multi-service.md#dependency-conditions).
+
+### Build and upload output
+
+Each service gets one line that updates in place and ends with its image size, build time and what was uploaded:
+
+```
+    backend   ✓ 166.71 MiB · built in 8s · uploaded 58.54 MiB in 30s
+    frontend  ✓ 47.56 MiB · built in 11s · uploaded 69.04 KiB in 6s
+
+  ⚡ Shipped in 54s  (build 19s · upload 36s · start 8s)
+```
+
+The build and upload times can add up to more than the total, because one service uploads while the next one builds.
+
+Pass `--verbose` to print every step on its own line instead: how many layers the server already had, what was compressed and sent, and how long the export, transfer and load on the server took. Use it to see why a deploy is slow, or to keep a log. The same full output appears when it is redirected to a file, and for a service that fails.
 
 ## Credentials
 

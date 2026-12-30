@@ -218,7 +218,7 @@ pub(crate) fn push_image(image_tag: &str, user: Option<&str>, pass: Option<&str>
     cmd.arg(format!("docker-daemon:{image_tag}"));
     cmd.arg(format!("docker://{image_tag}"));
 
-    let status = cmd.status().context("failed to push image with skopeo")?;
+    let status = crate::live::run_command(&mut cmd).context("failed to push image with skopeo")?;
     if !status.success() {
         bail!("skopeo copy failed with exit code {:?}", status.code());
     }

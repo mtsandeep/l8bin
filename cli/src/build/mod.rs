@@ -11,6 +11,7 @@ use anyhow::Result;
 pub use context::cleanup_build_artifacts;
 pub(crate) use context::gitignored_dirs;
 pub use detect::{ProjectInfo, detect_project};
+pub(crate) use dockerbuild::print_above_spinner;
 
 /// Docker bind-mount source for `project_dir`: absolute, forward slashes —
 /// a relative `-v` source parses as a named volume, blanking the build context.
@@ -29,6 +30,8 @@ pub struct SavedImage {
     /// Tag the image was saved under (the whole-tar path resolves the id from it).
     pub image_id: String,
     pub image_size: u64,
+    /// Time spent exporting and hashing the image after the build itself.
+    pub export_time: std::time::Duration,
     /// Incremental-upload assets carved from the save tar; `None` = full-tar only.
     pub assets: Option<litebin_common::image_layout::UploadAssets>,
 }

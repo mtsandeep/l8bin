@@ -398,6 +398,13 @@ pub(crate) async fn run(
                     built.assets.as_ref(),
                 )
                 .await?;
+                ci_mode.println(&match &uploaded.sent {
+                    None => format!("  {} Image already on the target node — nothing to upload", "✓".green()),
+                    Some(sent) => {
+                        let detail = sent.describe().map(|d| format!(" — {d}")).unwrap_or_default();
+                        format!("  {} Upload complete{detail}", "✓".green())
+                    }
+                });
                 // Echo the broker's node so the deploy lands where the image did.
                 (uploaded.image_id, uploaded.node_id.or(effective_node), Some(built.path))
             }

@@ -76,34 +76,50 @@ POST /images/upload-target {
   layers: [diffID…], config_digest, manifest_digest
 }
 → { …upload target…,
-    layers: { image_present, image_id?, missing_layers, artifacts } }  (field absent = full tar)
+    layers: { image_present, image_id?, missing_layers, artifacts },   (field absent = full tar)
+    bundle: true }                                                     (artifacts can go up as one bundle)
 ```
 
 **Who decides:** `plan_layer_upload` in the master first checks whether `config_digest` or `manifest_digest` (containerd-backed Docker indexes OCI images by manifest digest) is already on the target node — the tag is never used, since a node can hold an older build under the same tag. If present, `image_present` is true (with the resolved `image_id`) and the CLI uploads nothing. Otherwise it reads the node's layer inventory (above) and returns `missing_layers` plus `artifacts` = missing layers + config digest + manifest digest. When `0` layers match on the node (or in relay mode when the image isn't already present), the master mints a plain session and the CLI sends the full tar directly. Docker's store on the node is the source of truth.
 
-**Upload:** the same token session as the whole-tar flow, with per-artifact routes:
+**Upload:** the CLI packs the artifacts into one bundle, a plain tar whose entries are named by digest hex (layers gzip-compressed, config and manifest raw), and sends it through the whole-tar chunk routes. A change that fits one 16 MiB chunk takes three requests in total: `upload-target`, one chunk, `commit`.
 
 ```
-GET  {base}/{token}/blob/{digest}/status
-POST {base}/{token}/blob/{digest}/chunk/{index}      (same chunk size, resume and retry as the tar)
+GET  {base}/{token}/status                            (only when there is more than one chunk)
+POST {base}/{token}/chunk/{index}
+POST {base}/{token}/commit                            (unpack + verify, assemble + load)
+→ { image_id, timings: { unpack_ms, export_ms, rebuild_ms, load_ms } }
+```
+
+- `commit` unpacks the bundle into `<staging>/<key>-layers/blobs/<hex>`. Layers are gunzipped, sha256-hashed and compared with the diffID; config and manifest are checked against their sha256. An unexpected, missing or mismatching entry refuses the whole bundle.
+- Chunks carry `x-payload-sha256`, the hash of the whole payload. Staging is named by project, image, that hash and the chunk size, so a rerun resumes the same content and never mixes in chunks of another build. After a failed commit, staged chunks that don't match the hash are discarded.
+- `timings` separates the export of layers the node already had, the rebuild of the image tar and `docker load`; the CLI prints them next to the sending time. `l8b ship` shows that line only in its [full output](ship.md#build-and-upload-output), such as with `--verbose`.
+
+Without `bundle: true` (older master or agent) the CLI sends each artifact on its own:
+
+```
+GET  {base}/{token}/blob/{digest}/status              (only when there is more than one chunk)
+POST {base}/{token}/blob/{digest}/chunk/{index}
 POST {base}/{token}/blob/{digest}/commit
 POST {base}/{token}/commit                            (image commit: assemble + load)
 ```
 
 - `blob/commit` verifies the artifact before keeping it: layer chunks are gunzipped, sha256-hashed and compared with the diffID, then stored decompressed under `<staging>/<key>-layers/blobs/<hex>`; config and manifest are stored raw against their sha256. Digests outside the session's `artifacts` are refused.
-- Chunks live under `<staging>/<key>-layers/<hex>/<i>`; verified blobs under `<staging>/<key>-layers/blobs/<hex>`. The entire `<key>-layers` directory is removed when `purge` runs after a successful image commit.
+- Chunks live under `<staging>/<key>-layers/<hex>/<i>`; verified blobs under `<staging>/<key>-layers/blobs/<hex>`. `<key>` includes the upload token here, so attempts never share a directory. The entire `<key>-layers` directory is removed when `purge` runs after a successful image commit.
 
-**Assembly and load:** the final commit calls `DockerManager::hydrate_layers_to_blobstore` to export any already-present layers from the node's local Docker store into the session's `blobs/` directory, then `image_layout::write_partial_image_tar` packs `oci-layout`, a single-manifest `index.json`, a docker-compat `manifest.json`, the manifest/config blobs, and all layer blobs (matching either compressed `blob_hex` or uncompressed `diffID`, rewriting the tar's OCI manifest/index to `diffID`s when needed). The receiver then runs `load_partial_image`, which loads the tar via `docker load` and resolves the image ID Docker reports back (falling back to `config_digest`). Local masters assemble in `commit_layers_local`; direct-upload agents assemble in their own commit handler (relay uploads use full tar unless `image_present` is true).
+**Assembly and load:** the final commit calls `DockerManager::hydrate_layers_to_blobstore` to export any already-present layers from the node's local Docker store into the session's `blobs/` directory, then `image_layout::write_partial_image_tar` packs `oci-layout`, a single-manifest `index.json`, a docker-compat `manifest.json`, the manifest/config blobs, and all layer blobs (matching either compressed `blob_hex` or uncompressed `diffID`, rewriting the tar's OCI manifest/index to `diffID`s when needed). The receiver then runs `load_partial_image`, which loads the tar via `docker load` and resolves the image ID Docker reports back (falling back to `config_digest`). Masters (local uploads) and agents (direct uploads) share this code, `upload::commit_to_docker` (relay uploads use full tar unless `image_present` is true).
 
-**Fallback (never an error):**
+**Fallback:**
 
 | Situation | Behaviour |
 |---|---|
 | old CLI → any master | request has no `layers` field → unchanged whole-tar upload |
 | new CLI → old master | response has no `layers` field (or 404) → full tar |
 | old agent (no `/images/layers/all`) or unreachable node | inventory unavailable → no plan → full tar |
+| new CLI → master or agent without bundle support | response has no `bundle: true` → one upload per artifact |
 | client built no assets (unsupported save layout, railpack fallback) | full tar |
 | any failure inside the layer path (chunk, verify, commit, assemble, load) | CLI requests a fresh plain target and uploads the full tar; nothing is left half-loaded |
+| connection lost while sending a bundle | the CLI stops; running the same command again resumes from the chunks already received |
 
 **Scope:** savings are transfer-only — the node still runs `docker load`. Registry pushes (`push_reg`) remain the incremental path when a registry push target is configured; layer upload is for the default no-registry flow.
 
@@ -141,8 +157,8 @@ POST {base}/{token}/commit                            (image commit: assemble + 
 | layer manifest + inventory helpers | `litebin-common/src/docker/image.rs` (`inspect_image_layers`, `node_layer_inventory`) |
 | agent layer endpoints | `agent/src/routes/images.rs`, `litebin-common/src/agent_api.rs` |
 | master layer endpoints + cache | `orchestrator/src/routes/nodes/images.rs`, `orchestrator/src/routes/images.rs` |
-| OCI layout, upload assets, partial tar, blob verify/store | `litebin-common/src/image_layout/{mod,archive,assets}.rs` |
-| upload store (layer sessions, blob routes) | `litebin-common/src/upload.rs` |
-| upload target plan, blob handlers, assembled commit | `orchestrator/src/routes/images.rs`, `agent/src/routes/upload.rs` |
+| OCI layout, upload assets, bundle, partial tar, blob verify/store | `litebin-common/src/image_layout/{mod,archive,assets}.rs` |
+| upload store (sessions, staging, shared commit) | `litebin-common/src/upload.rs` |
+| upload target plan, chunk and blob handlers | `orchestrator/src/routes/images.rs`, `agent/src/routes/upload.rs` |
 | export bundle pipeline (staging, tree capture, manifests, OCI image capture), `/exports` | `orchestrator/src/copy_engine/{bundle,staging,tree,manifest}.rs`, `orchestrator/src/routes/manage/handlers/export.rs`, `orchestrator/src/routes/exports.rs` |
 | CLI build assets + upload flow | `cli/src/build/{mod,dockerbuild}.rs`, `cli/src/upload.rs`, `cli/src/auth.rs` |

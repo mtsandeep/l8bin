@@ -159,7 +159,7 @@ The orchestrator pushes per-project metadata to agents via `POST /internal/proje
 
 ## Image Upload
 
-Built images are shipped to a node as a **chunked, resumable** upload (32 MiB chunks). The client asks the master where to upload (`POST /images/upload-target`), then chunks the tar to `{base}/{token}/{status|chunk/{i}|commit}`. A dropped chunk is resent; uploads resume from the chunks the server already confirmed (across retries, re-mints, and client restarts). Three destinations share one protocol:
+Built images are shipped to a node as a **chunked, resumable** upload (16 MiB chunks). The client asks the master where to upload (`POST /images/upload-target`), then chunks the tar to `{base}/{token}/{status|chunk/{i}|commit}`. A dropped chunk is resent; uploads resume from the chunks the server already confirmed (across retries, re-mints, and client restarts). Each request carries the payload's SHA-256 (`x-payload-sha256`), and staging is named by that hash and the chunk size, so only chunks of the same content are resumed. A session expires 90 minutes after its last chunk (24 hours at most). Three destinations share one protocol:
 
 | Mode | When | Client talks to | Stages on | Loads on |
 |---|---|---|---|---|

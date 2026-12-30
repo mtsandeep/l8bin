@@ -187,9 +187,11 @@ fn parse_healthcheck(hc: &serde_yaml::Value) -> Option<HealthConfig> {
     let interval = hc.get("interval").and_then(parse_duration);
     let timeout = hc.get("timeout").and_then(parse_duration);
     let start_period = hc.get("start_period").and_then(parse_duration);
+    // Docker 25+; only takes effect during `start_period`.
+    let start_interval = hc.get("start_interval").and_then(parse_duration);
     let retries = hc.get("retries").and_then(|v| v.as_u64()).map(|r| r as i64);
 
-    Some(HealthConfig { test: Some(test_vec), interval, timeout, start_period, start_interval: None, retries })
+    Some(HealthConfig { test: Some(test_vec), interval, timeout, start_period, start_interval, retries })
 }
 
 /// Parse a compose duration string ("2s", "1m", "100ms") into nanoseconds.
@@ -398,6 +400,18 @@ mod tests {
         assert!(env.contains(&"DB=postgres://local".to_string()));
         // Override adds new vars
         assert!(env.contains(&"NEW=value".to_string()));
+    }
+
+    #[test]
+    fn healthcheck_carries_start_interval() {
+        let parse = |yaml: &str| parse_healthcheck(&serde_yaml::from_str(yaml).unwrap()).unwrap();
+
+        let hc = parse("test: [CMD, 'true']\ninterval: 10s\nstart_period: 20s\nstart_interval: 500ms\n");
+        assert_eq!(hc.interval, Some(10_000_000_000));
+        assert_eq!(hc.start_period, Some(20_000_000_000));
+        assert_eq!(hc.start_interval, Some(500_000_000));
+
+        assert_eq!(parse("test: [CMD, 'true']\ninterval: 10s\n").start_interval, None);
     }
 
     #[test]

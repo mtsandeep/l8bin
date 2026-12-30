@@ -18,6 +18,8 @@ pub struct ShipOpts {
     pub force_build: bool,
     /// Force pulling registry images even when the tag exists locally.
     pub force_pull: bool,
+    /// Print every build and upload step instead of one status line per service.
+    pub verbose: bool,
 }
 
 /// Options for non-interactive compose deploy (used by `deploy` command).

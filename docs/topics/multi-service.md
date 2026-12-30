@@ -303,7 +303,7 @@ Denormalized fields on `projects` for the fast health-check path (no JOINs neede
 | `ports` | Short syntax strings (`"8080"`, `"80:3000"`, `"9090/udp"`), long syntax (`target:`/`published:`/`protocol:`/`host_ip:` — normalized to short form; `mode`/`app_protocol` ignored), and ranges (`"3000-3005"`, expanded). Container-only entries are never published on the host — services reach each other over the managed network. An explicit `HOST:CONTAINER` mapping publishes that host port (requires the `raw-ports` capability; reserved ports are refused) — the deploy prompt can rewrite such mappings to container-only for you. See the [capability reference](capabilities.md). See [FAQ: LiteBin-reserved ports](faq.md#litebin-reserved-ports-even-with-allow-raw-ports). |
 | `depends_on` | List form or map form with conditions |
 | `volumes` | Supported |
-| `healthcheck` | List form and string form (`CMD`/`CMD-SHELL`) |
+| `healthcheck` | List form and string form (`CMD`/`CMD-SHELL`), with `interval`, `timeout`, `retries`, `start_period` and `start_interval`. |
 | `labels` | Applied to the container (map and `KEY=VALUE` list forms); `litebin.*` and `com.docker.compose.*` prefixes are reserved — `litebin.public=true` / `litebin.oneshot=true` steer LiteBin behavior |
 | `memory` / `cpus` | Supported (`"512m"`, `"1g"`, `"1.5"`) |
 | `cap_add` / `cap_drop` | Supported |

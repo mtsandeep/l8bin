@@ -9,6 +9,7 @@ mod config;
 mod deploy;
 mod fs;
 mod http;
+mod live;
 mod mcp;
 mod mise;
 mod out;
@@ -220,6 +221,10 @@ enum Commands {
         /// Force pulling registry images even when the tag already exists on the target node
         #[arg(long)]
         pull: bool,
+
+        /// Print every build and upload step instead of one status line per service
+        #[arg(long)]
+        verbose: bool,
     },
     /// List all projects with live status
     List,
@@ -659,6 +664,9 @@ async fn async_main() -> i32 {
     let ci_mode = ci::CiMode::from_flag(cli.ci || out.json);
 
     if let Err(e) = run(cli, &out, &ci_mode).await {
+        if live::is_cancelled(&e) {
+            live::cancel();
+        }
         let (message, hint) = out::split_hint(&e);
         if out.json {
             println!("{}", serde_json::json!({"ok": false, "error": {"message": message, "hint": hint}}));
@@ -780,13 +788,14 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
             )
             .await?;
         }
-        Commands::Ship { path, compose, port, secret, no_env, build, pull } => {
+        Commands::Ship { path, compose, port, secret, no_env, build, pull, verbose } => {
             if ci_mode.enabled {
                 bail!(crate::out::fail(
                     "'ship' is interactive and cannot run in CI/JSON mode",
                     "use `l8b deploy --project <id>`"
                 ));
             }
+            live::exit_cleanly_on_ctrl_c();
             let dir = std::path::Path::new(&path);
 
             let mut cfg = config::CliConfig::load(cli.server.as_deref(), None);
@@ -844,7 +853,7 @@ async fn run(cli: Cli, out: &out::Out, ci_mode: &ci::CiMode) -> Result<()> {
                 secret,
                 no_env,
                 !has_session,
-                ship::ShipOpts { force_build: build, force_pull: pull },
+                ship::ShipOpts { force_build: build, force_pull: pull, verbose },
             )
             .await?;
         }

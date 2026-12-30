@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use super::SavedImage;
 use super::context::gitignored_dirs;
-use super::dockerbuild::{create_build_spinner, ensure_buildkit, save_tar};
+use super::dockerbuild::{create_build_spinner, ensure_buildkit, register_spinner, save_tar};
 
 type EnvPairs<'a> = &'a BTreeMap<String, String>;
 
@@ -81,7 +81,8 @@ ENTRYPOINT ["railpack"]
         }
         output.status
     } else {
-        cmd.status().context("failed to build Railpack image")?
+        crate::live::status("Preparing Railpack (first run only)");
+        crate::live::run_command(&mut cmd).context("failed to build Railpack image")?
     };
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -106,13 +107,15 @@ pub(super) async fn build_with_railpack_docker(
 ) -> Result<SavedImage> {
     let client = crate::http::builder().timeout(std::time::Duration::from_secs(10)).build()?;
 
-    let railpack_spinner = if !ci_mode {
+    crate::live::status("Preparing Railpack");
+    let railpack_spinner = if !ci_mode && !crate::live::is_live() {
         let s = indicatif::ProgressBar::new_spinner();
         s.set_style(
             indicatif::ProgressStyle::default_spinner()
                 .template("  ⚙️  {spinner} {msg}")
                 .unwrap_or_else(|_| indicatif::ProgressStyle::default_spinner()),
         );
+        register_spinner(&s);
         s.enable_steady_tick(std::time::Duration::from_millis(100));
         s.set_message("Loading Railpack...");
         Some(s)
@@ -134,6 +137,7 @@ pub(super) async fn build_with_railpack_docker(
 
     ensure_railpack_image(railpack_tag, &mise_version, quiet, ci_mode)?;
     ensure_buildkit(quiet, ci_mode)?;
+    crate::live::status("Building");
 
     if let Some(s) = &railpack_spinner {
         s.finish_and_clear();
@@ -142,7 +146,7 @@ pub(super) async fn build_with_railpack_docker(
     let spinner = if ci_mode {
         None
     } else if quiet {
-        Some(create_build_spinner())
+        Some(create_build_spinner(image_tag))
     } else {
         None
     };
@@ -178,7 +182,13 @@ pub(super) async fn build_with_railpack_docker(
         }
 
         if attempt < max_retries && !ci_mode {
-            println!("  {} Build failed (attempt {}/{}), retrying...", "!".yellow(), attempt, max_retries);
+            crate::live::say(format!(
+                "  {} Build failed (attempt {}/{}), retrying...",
+                "!".yellow(),
+                attempt,
+                max_retries
+            ));
+            crate::live::status(format!("Building (attempt {} of {max_retries})", attempt + 1));
         }
     }
 
@@ -198,15 +208,17 @@ pub(super) async fn build_with_railpack_native(
     ci_mode: bool,
     platform: Option<&str>,
 ) -> Result<SavedImage> {
+    crate::live::status("Preparing Railpack");
     let (railpack_bin, railpack_tag) = crate::railpack::ensure_railpack(ci_mode).await?;
     crate::mise::ensure_mise_for_railpack(&railpack_tag, ci_mode).await?;
 
     let buildkit_host = ensure_buildkit(quiet, ci_mode)?;
+    crate::live::status("Building");
 
     let spinner = if ci_mode {
         None
     } else if quiet {
-        Some(create_build_spinner())
+        Some(create_build_spinner(image_tag))
     } else {
         None
     };
@@ -242,7 +254,7 @@ pub(super) async fn build_with_railpack_native(
                 if !ci_mode {
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     if let Some(summary) = parse_railpack_summary(&stdout) {
-                        println!("  {}", summary);
+                        crate::live::say(format!("  {}", summary));
                     }
                 }
                 return Ok(result);
@@ -261,7 +273,13 @@ pub(super) async fn build_with_railpack_native(
         }
 
         if attempt < max_retries && !ci_mode {
-            println!("  {} Build failed (attempt {}/{}), retrying...", "!".yellow(), attempt, max_retries);
+            crate::live::say(format!(
+                "  {} Build failed (attempt {}/{}), retrying...",
+                "!".yellow(),
+                attempt,
+                max_retries
+            ));
+            crate::live::status(format!("Building (attempt {} of {max_retries})", attempt + 1));
         }
     }
 
@@ -334,8 +352,8 @@ fn railpack_failure(last_output: &Option<(String, String)>, ci_mode: bool, attem
         return anyhow::anyhow!(msg);
     };
     if !ci_mode {
-        eprintln!("{stdout}");
-        eprintln!("{stderr}");
+        crate::live::say_err(stdout.as_str());
+        crate::live::say_err(stderr.as_str());
     }
     let detail = output_tail(stdout, stderr, 40);
     match railpack_hint(stdout, stderr) {

@@ -156,7 +156,7 @@ Variant stacks (`docker-compose.*.yml`) get a picker — or `--compose <file>` �
 l8b ship [options]
 ```
 
-Flags (`--path`, `--port` to skip the prompt, `--secret`, `--no-env`): see the [CLI Reference](../reference/cli-reference.md).
+Flags (`--path`, `--port` to skip the prompt, `--secret`, `--no-env`, `--verbose` to print every build and upload step instead of [one status line per service](../topics/ship.md#build-and-upload-output)): see the [CLI Reference](../reference/cli-reference.md).
 
 #### Flow
 
@@ -181,12 +181,10 @@ $ l8b ship
   ! L8B_TOKEN=a1b2c3d4...
 
 ? App port [3000]:
-  🔍 Detected: Node.js
-  :: Building with Docker...
-  ✔ Image built
-  :: Uploading image...
-  ✔ Upload complete
-  :: Staging deployment...
+  🔍 Analyzing project...
+  🔍 Detected Node.js (using Dockerfile)
+  :: Target platform: linux/amd64
+    my-app  ✓ 166.71 MiB · built in 42s · uploaded 58.54 MiB in 30s
   ✔ Deployment staged
 
   ⏸ Awaiting runtime configuration

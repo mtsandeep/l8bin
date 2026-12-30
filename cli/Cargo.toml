@@ -16,7 +16,7 @@ litebin-common = { path = "../litebin-common" }
 clap = { workspace = true, features = ["derive", "env"] }
 clap-markdown = { workspace = true }
 reqwest = { workspace = true, features = ["json", "stream", "rustls-tls", "multipart"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "fs", "io-std", "io-util", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "fs", "io-std", "io-util", "signal", "sync", "time"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 webbrowser = { workspace = true }
@@ -40,6 +40,9 @@ rustls = { workspace = true, features = ["ring"] }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [package.metadata.release]
 # The changelog cut runs on stable releases only (prerelease defaults to false):

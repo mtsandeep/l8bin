@@ -168,6 +168,8 @@ pub struct UploadTargetResponse {
     /// Present when the broker accepted the layer path; absent = upload the full tar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layers: Option<LayerUploadPlan>,
+    /// The token accepts all planned artifacts as one bundle through the plain chunk routes.
+    pub bundle: bool,
 }
 
 /// Broker's incremental-upload decision for one image on one node.
@@ -248,6 +250,7 @@ pub async fn upload_target(
             base_url: None,
             ca_pem: None,
             layers: plan,
+            bundle: layered.is_some(),
         }));
     }
 
@@ -290,6 +293,7 @@ pub async fn upload_target(
             base_url: Some(format!("https://{public_ip}{AGENT_UPLOAD_PREFIX}")),
             ca_pem,
             layers: plan,
+            bundle: mint_resp.bundle,
         }));
     }
 
@@ -307,6 +311,7 @@ pub async fn upload_target(
         base_url: None,
         ca_pem: None,
         layers: relay_plan,
+        bundle: false,
     }))
 }
 
@@ -384,7 +389,13 @@ async fn remote_agent(state: &AppState, node_id: &str) -> Result<nodes::client::
 pub async fn chunk_status(
     State(state): State<AppState>,
     Path(token): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<UploadStatusResponse>, ApiError> {
+    state.upload_store.bind_payload(
+        &token,
+        upload::payload_hash_header(&headers),
+        upload::total_chunks_header(&headers),
+    )?;
     let (received, total, expires_at) = state.upload_store.status(&token)?;
     Ok(Json(UploadStatusResponse {
         received: upload::sorted_indices(received),
@@ -402,6 +413,7 @@ pub async fn chunk_upload(
     body: Bytes,
 ) -> Result<Json<UploadChunkResponse>, ApiError> {
     let total = upload::total_chunks_header(&headers);
+    state.upload_store.bind_payload(&token, upload::payload_hash_header(&headers), total)?;
     let (received, total) = state.upload_store.write_chunk(&token, index, total, body).await?;
     Ok(Json(UploadChunkResponse { received: upload::sorted_indices(received), total }))
 }
@@ -411,30 +423,24 @@ pub async fn chunk_commit(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Result<Json<UploadCommitResponse>, ApiError> {
-    if state.upload_store.session_is_layered(&token)? {
-        let prep = state.upload_store.prepare_layers_commit(&token)?;
-        let resolved = if prep.node_id == "local" {
-            commit_layers_local(&state, &prep).await?
-        } else {
-            commit_layers_relay(&state, &prep).await?
-        };
-        state.upload_store.mark_committed(&token);
-        state.upload_store.purge(&token).await;
-        return Ok(Json(UploadCommitResponse { image_id: resolved }));
-    }
-    let prep = state.upload_store.prepare_commit(&token)?;
-
-    let resolved = if prep.node_id == "local" {
-        upload::load_staged(&state.docker, prep.dir.clone(), prep.total, &prep.image_id)
-            .await
-            .map_err(|e| ApiError::internal(format!("image load failed: {e}")))?
+    let result = if state.upload_store.node_id(&token)? == "local" {
+        upload::commit_to_docker(&state.upload_store, &state.docker, &token).await
     } else {
-        relay_load_to_agent(&state, &prep.node_id, prep.dir.clone(), prep.total, &prep.image_id).await?
+        commit_relay(&state, &token).await
     };
+    Ok(Json(upload::finish_commit(&state.upload_store, &token, result).await?))
+}
 
-    state.upload_store.mark_committed(&token);
-    state.upload_store.purge(&token).await;
-    Ok(Json(UploadCommitResponse { image_id: resolved }))
+async fn commit_relay(state: &AppState, token: &str) -> Result<UploadCommitResponse, ApiError> {
+    let started = std::time::Instant::now();
+    let image_id = if state.upload_store.session_is_layered(token)? {
+        commit_layers_relay(state, &state.upload_store.prepare_layers_commit(token)?).await?
+    } else {
+        let prep = state.upload_store.prepare_commit(token)?;
+        relay_load_to_agent(state, &prep.node_id, prep.dir.clone(), prep.total, &prep.image_id).await?
+    };
+    let timings = upload::CommitTimings { load_ms: upload::elapsed_ms(started), ..Default::default() };
+    Ok(UploadCommitResponse { image_id, timings })
 }
 
 /// Concatenate staged chunks and stream them to a remote agent's `/images/load`,
@@ -528,38 +534,6 @@ pub async fn blob_commit(
     .map_err(|e| ApiError::bad_request(format!("artifact verification failed: {e}")))?;
     state.upload_store.mark_artifact_done(&token, &verified);
     Ok(Json(ArtifactCommitResponse { digest: verified }))
-}
-
-/// Hydrate any cached layers from local Docker, assemble the tar, and load it.
-async fn commit_layers_local(state: &AppState, prep: &upload::PreparedLayersCommit) -> Result<String, ApiError> {
-    state
-        .docker
-        .hydrate_layers_to_blobstore(&prep.blobstore, &prep.config_digest)
-        .await
-        .map_err(|e| ApiError::internal(format!("layer hydration failed: {e}")))?;
-    let tar_path = prep.blobstore.join(format!("load-{}.tar", uuid::Uuid::new_v4().simple()));
-    let blobstore = prep.blobstore.clone();
-    let manifest_digest = prep.manifest_digest.clone();
-    let out = tar_path.clone();
-    tokio::task::spawn_blocking(move || {
-        litebin_common::image_layout::write_partial_image_tar(&blobstore, &manifest_digest, &out)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("assemble task failed: {e}")))?
-    .map_err(|e| ApiError::internal(format!("image assemble failed: {e}")))?;
-
-    let res = state.docker.load_partial_image(&tar_path, &prep.config_digest).await;
-    let _ = tokio::fs::remove_file(&tar_path).await;
-    let resolved = res.map_err(|e| ApiError::internal(format!("image load failed: {e}")))?;
-    // Partial tars load untagged; move the service tag onto the new build so
-    // project-delete image cleanup and `docker images` reflect the live image.
-    if !prep.image_id.is_empty()
-        && !prep.image_id.starts_with("sha256:")
-        && let Err(e) = state.docker.tag_image(&resolved, &prep.image_id).await
-    {
-        tracing::warn!(image = %prep.image_id, error = %e, "layered commit: service tag not updated");
-    }
-    Ok(resolved)
 }
 
 /// Assemble the partial image tar and stream it to the target agent's `/images/load`.

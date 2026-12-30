@@ -23,7 +23,11 @@ impl BuildContextGuard {
         // A user-authored ignore file wins; a marked leftover from an interrupted build is ours to replace.
         if target_ignore.exists() && !is_l8b_generated(&target_ignore) {
             if !ci_mode {
-                println!("  {} Using your existing {}.dockerignore", "::".dimmed(), dockerfile_basename);
+                crate::live::say(format!(
+                    "  {} Using your existing {}.dockerignore",
+                    "::".dimmed(),
+                    dockerfile_basename
+                ));
             }
             return Ok(Self { ignore_path: None });
         }
@@ -44,11 +48,11 @@ impl BuildContextGuard {
             let inside_ctx = file.parent() == Some(project_dir);
             match (file.file_name(), inside_ctx) {
                 (Some(name), true) => negations.push(format!("!{}", name.to_string_lossy())),
-                _ if !ci_mode => println!(
+                _ if !ci_mode => crate::live::say(format!(
                     "  {} {} is outside the build context — Dockerfile builds cannot include it",
                     "!".yellow(),
                     file.display()
-                ),
+                )),
                 _ => {}
             }
         }
@@ -81,7 +85,12 @@ impl Drop for BuildContextGuard {
             return; // marker gone — the file is no longer ours, leave it
         }
         if let Err(e) = std::fs::remove_file(path) {
-            eprintln!("  {} Could not remove {}: {} — run `l8b cleanup`", "!".yellow(), path.display(), e);
+            crate::live::say_err(format!(
+                "  {} Could not remove {}: {} — run `l8b cleanup`",
+                "!".yellow(),
+                path.display(),
+                e
+            ));
         }
     }
 }

@@ -630,6 +630,9 @@ pub struct UploadTarget {
     /// Incremental-upload plan; absent = upload the full tar (old server / unavailable inventory).
     #[serde(default)]
     pub layers: Option<LayerPlanClient>,
+    /// The planned artifacts can go up as one bundle. Absent from older servers.
+    #[serde(default)]
+    pub bundle: bool,
 }
 
 /// Server's answer to "which artifacts do I need to send?" for the layer path.

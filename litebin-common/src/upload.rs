@@ -2,11 +2,16 @@
 //! (local + relay uploads) and the agent (direct uploads).
 //!
 //! A client splits an image tar into fixed-size chunks and POSTs them to
-//! `{base}/{token}/chunk/{index}`. The server stages each chunk to disk under a
-//! directory keyed deterministically by `(project_id, image_id)`, so a re-minted
-//! token or a restarted client resumes the same partial upload. `commit`
-//! concatenates the chunks in order and either loads them into local Docker
+//! `{base}/{token}/chunk/{index}`. A client that sends [`PAYLOAD_HASH_HEADER`] has its
+//! chunks staged under a directory named by project, image, content hash and chunk
+//! size, so a restarted client resumes the same partial upload and chunks of different
+//! content or sizes never mix. Without the header, staging belongs to that one token.
+//! `commit` concatenates the chunks in order and either loads them into local Docker
 //! (local/direct) or streams them to a remote agent's `/images/load` (relay).
+//!
+//! A layer session takes its missing layers, config and manifest either as one bundle
+//! through the same chunk routes ([`crate::image_layout::write_upload_bundle`]) or, from
+//! older clients, one artifact at a time through the `blob/{digest}` routes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,13 +27,17 @@ use tokio::io::AsyncReadExt;
 use crate::docker::DockerManager;
 use crate::error::ApiError;
 
-/// Default chunk size: 32 MiB. Large enough to keep request count sane on a
-/// 894 MiB image (~28 chunks), small enough that a dropped chunk is cheap to resend.
-pub const DEFAULT_CHUNK_SIZE: usize = 32 * 1024 * 1024;
+/// Default chunk size: 16 MiB. A chunk is held in memory while its request is handled,
+/// so this bounds server memory; a 5 GiB image is 320 chunks, and a dropped one is
+/// cheap to resend.
+pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
-/// Default session lifetime: 90 minutes — comfortably longer than the slowest
-/// expected upload, short enough to bound orphaned staging.
+/// Default idle lifetime of a session: 90 minutes since its last chunk. Short enough to
+/// bound orphaned staging, while an upload that keeps moving is never cut off.
 pub const DEFAULT_TTL_SECS: i64 = 90 * 60;
+
+/// Hard cap on a session's age, however active it is.
+const MAX_SESSION_SECS: i64 = 24 * 60 * 60;
 
 /// Max accepted request body for chunk uploads (3× the chunk size, so a full chunk
 /// plus headroom always fits under axum's body limit).
@@ -54,6 +63,8 @@ pub const SEG_COMMIT: &str = "commit";
 
 /// Request header carrying the total chunk count on each chunk POST.
 pub const TOTAL_CHUNKS_HEADER: &str = "x-total-chunks";
+/// Request header carrying the hex SHA-256 of the whole payload being chunked.
+pub const PAYLOAD_HASH_HEADER: &str = "x-payload-sha256";
 
 /// Build a server-side route pattern (`{prefix}/{token}/{seg}`) for axum registration.
 fn route_pattern(prefix: &str, seg: &str) -> String {
@@ -144,6 +155,11 @@ pub fn total_chunks_header(headers: &HeaderMap) -> Option<u64> {
     headers.get(TOTAL_CHUNKS_HEADER).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok())
 }
 
+/// Read the `X-Payload-Sha256` header from a request.
+pub fn payload_hash_header(headers: &HeaderMap) -> Option<&str> {
+    headers.get(PAYLOAD_HASH_HEADER).and_then(|v| v.to_str().ok())
+}
+
 /// Sort a chunk-index set into a stable ascending Vec for JSON responses.
 pub fn sorted_indices(set: HashSet<u64>) -> Vec<u64> {
     let mut v: Vec<u64> = set.into_iter().collect();
@@ -192,6 +208,9 @@ pub struct MintResponse {
     pub token: String,
     pub expires_at: i64,
     pub chunk_size: u64,
+    /// The token accepts all artifacts as one bundle. Absent from older agents.
+    #[serde(default)]
+    pub bundle: bool,
 }
 
 /// `GET …/status` response.
@@ -214,6 +233,31 @@ pub struct UploadChunkResponse {
 #[derive(Debug, Serialize)]
 pub struct UploadCommitResponse {
     pub image_id: String,
+    pub timings: CommitTimings,
+}
+
+/// Where the time of a commit went, in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommitTimings {
+    /// Unpacking and verifying a bundle.
+    pub unpack_ms: u64,
+    /// Exporting layers the node already had out of its Docker store.
+    pub export_ms: u64,
+    /// Putting the image tar back together.
+    pub rebuild_ms: u64,
+    /// `docker load`; for relay uploads this includes streaming to the agent.
+    pub load_ms: u64,
+}
+
+impl CommitTimings {
+    pub fn total_ms(&self) -> u64 {
+        self.unpack_ms + self.export_ms + self.rebuild_ms + self.load_ms
+    }
+}
+
+pub fn elapsed_ms(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// In-memory record of an in-progress (or completed) upload session.
@@ -230,6 +274,12 @@ pub struct UploadSession {
     pub committed: bool,
     pub created_at: i64,
     pub expires_at: i64,
+    /// Idle lifetime; every chunk moves `expires_at` this far ahead.
+    pub ttl_secs: i64,
+    /// Hex SHA-256 of the payload, once the client named it.
+    pub payload_sha256: Option<String>,
+    /// Name of the chunk staging dir under the staging root.
+    pub staging: String,
     #[serde(default)]
     pub layer_artifacts: Option<LayerArtifacts>,
 }
@@ -237,6 +287,16 @@ pub struct UploadSession {
 impl UploadSession {
     pub fn is_expired(&self, now: i64) -> bool {
         now >= self.expires_at
+    }
+
+    fn touch(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        self.expires_at = (now + self.ttl_secs).min(self.created_at + MAX_SESSION_SECS).max(self.expires_at);
+    }
+
+    /// Staging dir of the per-artifact chunks and the verified blobs.
+    fn layers_dir_name(&self) -> String {
+        format!("{}-layers", token_dir_name(&self.project_id, &self.image_id, &self.token))
     }
 }
 
@@ -258,6 +318,15 @@ pub struct PreparedLayerArtifact {
     pub digest: String,
     pub compressed: bool,
     pub blobstore: PathBuf,
+}
+
+/// Resolved context for unpacking a bundle into the session's blob store.
+#[derive(Debug)]
+struct PreparedBundle {
+    chunks_dir: PathBuf,
+    total: u64,
+    artifacts: LayerArtifacts,
+    blobstore: PathBuf,
 }
 
 /// Resolved context for the layer-mode image commit (assemble + load).
@@ -283,6 +352,8 @@ pub enum UploadError {
     AlreadyCommitted,
     #[error("missing chunks: {0}")]
     MissingChunks(String),
+    #[error("{0}")]
+    Invalid(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -297,6 +368,7 @@ impl UploadError {
             UploadError::NotFound => StatusCode::NOT_FOUND,
             UploadError::Expired => StatusCode::GONE,
             UploadError::AlreadyCommitted | UploadError::MissingChunks(_) => StatusCode::CONFLICT,
+            UploadError::Invalid(_) => StatusCode::BAD_REQUEST,
             UploadError::Io(_) | UploadError::Other(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -312,10 +384,9 @@ impl From<UploadError> for ApiError {
 
 /// In-memory store of upload sessions, backed by on-disk chunk staging.
 ///
-/// `staging_root` is created lazily. Sessions are keyed by token in memory; the
-/// on-disk staging dir is keyed deterministically by `(project_id, image_id)` so
-/// a re-minted token (e.g. after the previous one expired) resumes the same
-/// partial upload — the `received` set is rebuilt from disk at mint time.
+/// Sessions are keyed by token in memory. A session starts with a staging dir of its
+/// own; once the client names its payload ([`Self::bind_payload`]) it moves to the dir
+/// for that content, and `received` is rebuilt from what is already on disk.
 pub struct UploadStore {
     sessions: Arc<DashMap<String, UploadSession>>,
     staging_root: PathBuf,
@@ -333,9 +404,7 @@ impl UploadStore {
         self.chunk_size
     }
 
-    /// Mint a new session. If staging for `(project_id, image_id)` already exists
-    /// (e.g. a prior attempt), `received` is rebuilt from disk so the client
-    /// resumes instead of restarting.
+    /// Mint a whole-tar session.
     pub fn mint(
         &self,
         project_id: &str,
@@ -343,33 +412,11 @@ impl UploadStore {
         node_id: &str,
         ttl_secs: i64,
     ) -> Result<UploadSession, UploadError> {
-        let now = chrono::Utc::now().timestamp();
-        let staging_dir = self.session_dir(project_id, image_id);
-        std::fs::create_dir_all(&staging_dir)?;
-        let received = scan_received(&staging_dir)?;
-
-        // 32 random bytes → hex (64 chars). Opaque, unforgeable, URL-safe.
-        let token_bytes: [u8; 32] = rand::random();
-        let token = hex::encode(token_bytes);
-
-        let session = UploadSession {
-            token: token.clone(),
-            project_id: project_id.to_string(),
-            image_id: image_id.to_string(),
-            node_id: node_id.to_string(),
-            received,
-            total: None,
-            committed: false,
-            created_at: now,
-            expires_at: now + ttl_secs.max(60),
-            layer_artifacts: None,
-        };
-        self.sessions.insert(token.clone(), session.clone());
-        Ok(session)
+        Ok(self.insert_session(project_id, image_id, node_id, ttl_secs, None))
     }
 
-    /// Mint a layer-mode session: one token authorizing per-artifact chunk uploads for
-    /// `artifacts` (missing layer diffIDs + config + manifest digests).
+    /// Mint a layer-mode session: one token authorizing upload of `artifacts` (missing
+    /// layer diffIDs + config + manifest digests), as one bundle or one by one.
     #[allow(clippy::too_many_arguments)]
     pub fn mint_layers(
         &self,
@@ -381,10 +428,31 @@ impl UploadStore {
         config_digest: String,
         manifest_digest: String,
     ) -> Result<UploadSession, UploadError> {
+        let layer_artifacts = LayerArtifacts {
+            allowed: artifacts,
+            totals: HashMap::new(),
+            done: HashSet::new(),
+            config_digest,
+            manifest_digest,
+        };
+        Ok(self.insert_session(project_id, image_id, node_id, ttl_secs, Some(layer_artifacts)))
+    }
+
+    fn insert_session(
+        &self,
+        project_id: &str,
+        image_id: &str,
+        node_id: &str,
+        ttl_secs: i64,
+        layer_artifacts: Option<LayerArtifacts>,
+    ) -> UploadSession {
         let now = chrono::Utc::now().timestamp();
+        // 32 random bytes → hex (64 chars). Opaque, unforgeable, URL-safe.
         let token_bytes: [u8; 32] = rand::random();
         let token = hex::encode(token_bytes);
+        let ttl_secs = ttl_secs.max(60);
         let session = UploadSession {
+            staging: token_dir_name(project_id, image_id, &token),
             token: token.clone(),
             project_id: project_id.to_string(),
             image_id: image_id.to_string(),
@@ -393,17 +461,48 @@ impl UploadStore {
             total: None,
             committed: false,
             created_at: now,
-            expires_at: now + ttl_secs.max(60),
-            layer_artifacts: Some(LayerArtifacts {
-                allowed: artifacts,
-                totals: HashMap::new(),
-                done: HashSet::new(),
-                config_digest,
-                manifest_digest,
-            }),
+            expires_at: now + ttl_secs,
+            ttl_secs,
+            payload_sha256: None,
+            layer_artifacts,
         };
-        self.sessions.insert(token.clone(), session.clone());
-        Ok(session)
+        self.sessions.insert(token, session.clone());
+        session
+    }
+
+    /// Tie the session to the content the client is about to send, so it picks up chunks
+    /// an earlier attempt at the same content left behind. Does nothing without a hash
+    /// (older clients) or once bound.
+    pub fn bind_payload(
+        &self,
+        token: &str,
+        payload_sha256: Option<&str>,
+        total: Option<u64>,
+    ) -> Result<(), UploadError> {
+        let mut s = self.live_mut(token)?;
+        if let Some(hash) = payload_sha256 {
+            if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(UploadError::Invalid(format!("{PAYLOAD_HASH_HEADER} is not a hex SHA-256")));
+            }
+            match s.payload_sha256.as_deref() {
+                Some(bound) if bound == hash => {}
+                None if s.received.is_empty() => {
+                    s.staging = payload_dir_name(&s.project_id, &s.image_id, hash, self.chunk_size);
+                    s.received = scan_received(&self.staging_root.join(&s.staging))?;
+                    s.payload_sha256 = Some(hash.to_string());
+                }
+                _ => return Err(UploadError::Invalid("this upload already started with other content".into())),
+            }
+        }
+        if total.is_some() {
+            s.total = total;
+        }
+        Ok(())
+    }
+
+    /// Node the session's image goes to (`local` = this machine).
+    pub fn node_id(&self, token: &str) -> Result<String, UploadError> {
+        Ok(self.live(token)?.node_id.clone())
     }
 
     /// Whether the session is layer-mode.
@@ -413,7 +512,7 @@ impl UploadStore {
     }
 
     fn layer_session_dir(&self, s: &UploadSession) -> PathBuf {
-        self.staging_root.join(format!("{}-layers", session_dir_name(&s.project_id, &s.image_id)))
+        self.staging_root.join(s.layers_dir_name())
     }
 
     fn layer_blobstore_dir(&self, s: &UploadSession) -> PathBuf {
@@ -458,9 +557,9 @@ impl UploadStore {
             self.require_artifact(&s, digest)?;
             self.artifact_chunks_dir(&s, digest)
         };
-        tokio::fs::create_dir_all(&dir).await?;
-        tokio::fs::write(chunk_file(&dir, index), &bytes[..]).await?;
+        write_chunk_file(&dir, index, &bytes).await?;
         let mut s = self.live_mut(token)?;
+        s.touch();
         if let Some(t) = total
             && let Some(la) = s.layer_artifacts.as_mut()
         {
@@ -506,7 +605,7 @@ impl UploadStore {
 
     /// Validate that every artifact of the layer session was finalized.
     pub fn prepare_layers_commit(&self, token: &str) -> Result<PreparedLayersCommit, UploadError> {
-        let s = self.live(token)?.clone();
+        let s = self.touched(token)?;
         let la = s
             .layer_artifacts
             .clone()
@@ -524,6 +623,22 @@ impl UploadStore {
             image_id: s.image_id,
             node_id: s.node_id,
         })
+    }
+
+    /// The bundle to unpack before a layer commit; `None` when the session is not
+    /// layer-mode or its artifacts came one by one.
+    fn prepare_bundle(&self, token: &str) -> Result<Option<PreparedBundle>, UploadError> {
+        let s = self.touched(token)?;
+        let Some(artifacts) = s.layer_artifacts.clone().filter(|_| !s.received.is_empty()) else {
+            return Ok(None);
+        };
+        let total = complete_total(&s)?;
+        Ok(Some(PreparedBundle {
+            chunks_dir: self.staging_root.join(&s.staging),
+            total,
+            artifacts,
+            blobstore: self.layer_blobstore_dir(&s),
+        }))
     }
 
     /// Path of a verified artifact blob (`<session>-layers/blobs/<hex>`).
@@ -556,6 +671,13 @@ impl UploadStore {
         Ok(s)
     }
 
+    /// Extend a live session and return a copy of it.
+    fn touched(&self, token: &str) -> Result<UploadSession, UploadError> {
+        let mut s = self.live_mut(token)?;
+        s.touch();
+        Ok(s.clone())
+    }
+
     pub fn status(&self, token: &str) -> Result<(HashSet<u64>, Option<u64>, i64), UploadError> {
         let s = self.live(token)?;
         Ok((s.received.clone(), s.total, s.expires_at))
@@ -573,12 +695,12 @@ impl UploadStore {
         // Validate first so we don't write bytes for an invalid session.
         let dir = {
             let s = self.live(token)?;
-            self.session_dir(&s.project_id, &s.image_id)
+            self.staging_root.join(&s.staging)
         };
-        tokio::fs::create_dir_all(&dir).await?;
-        tokio::fs::write(chunk_file(&dir, index), &bytes[..]).await?;
+        write_chunk_file(&dir, index, &bytes).await?;
         // Re-acquire and update totals in place.
         let mut s = self.live_mut(token)?;
+        s.touch();
         if let Some(t) = total {
             s.total = Some(t);
         }
@@ -592,16 +714,10 @@ impl UploadStore {
     /// caller needs to load/stream + route the commit. Does not mark committed
     /// (the caller does, after a successful load/stream).
     pub fn prepare_commit(&self, token: &str) -> Result<PreparedCommit, UploadError> {
-        let s = self.live(token)?.clone();
-        let total = s
-            .total
-            .ok_or_else(|| UploadError::Other(anyhow::anyhow!("total chunk count unknown; send X-Total-Chunks")))?;
-        let missing: Vec<u64> = (0..total).filter(|i| !s.received.contains(i)).collect();
-        if !missing.is_empty() {
-            return Err(UploadError::MissingChunks(format!("{:?}", missing)));
-        }
+        let s = self.touched(token)?;
+        let total = complete_total(&s)?;
         Ok(PreparedCommit {
-            dir: self.session_dir(&s.project_id, &s.image_id),
+            dir: self.staging_root.join(&s.staging),
             total,
             project_id: s.project_id,
             image_id: s.image_id,
@@ -615,60 +731,112 @@ impl UploadStore {
         }
     }
 
-    /// Remove a session and its staging dir (best-effort). Called after a
-    /// successful commit or when abandoning a session.
+    /// Remove a session and its staging (best-effort). Called after a successful commit:
+    /// the content is loaded, so the chunks go even if an abandoned earlier attempt at
+    /// the same content still points at them.
     pub async fn purge(&self, token: &str) {
         if let Some((_, s)) = self.sessions.remove(token) {
-            let dir = self.session_dir(&s.project_id, &s.image_id);
-            let _ = tokio::fs::remove_dir_all(&dir).await;
+            self.drop_chunks(&s.staging).await;
             if s.layer_artifacts.is_some() {
-                let ldir = self.layer_session_dir(&s);
-                let _ = tokio::fs::remove_dir_all(&ldir).await;
+                let _ = tokio::fs::remove_dir_all(self.layer_session_dir(&s)).await;
             }
         }
     }
 
-    /// Evict expired sessions and orphaned staging dirs. Intended to be called
-    /// periodically from a background task.
+    /// Delete a chunk staging dir and forget its chunks in every session using it.
+    async fn drop_chunks(&self, staging: &str) {
+        for mut s in self.sessions.iter_mut().filter(|s| s.staging == staging) {
+            s.received.clear();
+        }
+        let _ = tokio::fs::remove_dir_all(self.staging_root.join(staging)).await;
+    }
+
+    /// After a failed commit: free the unpacked blobs of a bundle, and discard staged
+    /// chunks that do not match the payload hash, since a rerun would resume from them
+    /// and fail the same way. Intact chunks stay. Returns whether they were discarded.
+    pub async fn clean_failed_commit(&self, token: &str) -> bool {
+        let Some(s) = self.sessions.get(token).map(|s| s.clone()) else {
+            return false;
+        };
+        if s.layer_artifacts.is_some() && !s.received.is_empty() {
+            let _ = tokio::fs::remove_dir_all(self.layer_session_dir(&s)).await;
+        }
+        // An incomplete upload has nothing to check yet, only chunks still to come.
+        let (Some(expected), Ok(total)) = (s.payload_sha256.clone(), complete_total(&s)) else {
+            return false;
+        };
+        let dir = self.staging_root.join(&s.staging);
+        let actual = tokio::task::spawn_blocking(move || crate::image_layout::hash_chunks(&dir, total)).await;
+        if matches!(actual, Ok(Ok(hash)) if hash == expected) {
+            return false;
+        }
+        tracing::warn!(project = %s.project_id, image = %s.image_id, "staged upload does not match its hash; discarded");
+        self.drop_chunks(&s.staging).await;
+        true
+    }
+
+    /// Evict expired sessions, then sweep staging dirs no live session uses. Intended
+    /// to be called periodically from a background task.
     pub async fn gc(&self) {
         let now = chrono::Utc::now().timestamp();
-        let expired: Vec<String> =
-            self.sessions.iter().filter(|s| s.is_expired(now)).map(|s| s.token.clone()).collect();
-        for token in expired {
-            self.purge(&token).await;
-        }
-        // Also sweep staging dirs with no live session (e.g. left by a crash).
+        self.sessions.retain(|_, s| !s.is_expired(now));
         if let Ok(mut entries) = tokio::fs::read_dir(&self.staging_root).await {
-            let mut live: HashSet<String> = HashSet::new();
-            live.insert("blobs".to_string());
-            for s in self.sessions.iter() {
-                let base = session_dir_name(&s.project_id, &s.image_id);
-                if s.layer_artifacts.is_some() {
-                    live.insert(format!("{base}-layers"));
-                } else {
-                    live.insert(base);
-                }
-            }
             while let Ok(Some(entry)) = entries.next_entry().await {
+                // Checked per entry: a session may start while the sweep is running.
                 if let Some(name) = entry.file_name().to_str()
-                    && !live.contains(name)
+                    && name != "blobs"
+                    && !self.sessions.iter().any(|s| s.staging == name || s.layers_dir_name() == name)
                 {
                     let _ = tokio::fs::remove_dir_all(entry.path()).await;
                 }
             }
         }
     }
-
-    fn session_dir(&self, project_id: &str, image_id: &str) -> PathBuf {
-        self.staging_root.join(session_dir_name(project_id, image_id))
-    }
 }
 
-/// Deterministic per-(project, image) dir name so re-mints resume the same staging.
-fn session_dir_name(project_id: &str, image_id: &str) -> String {
-    let slug =
-        |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>();
-    format!("{}-{}", slug(project_id), slug(image_id))
+/// The session's chunk count, once every chunk `0..total` is staged.
+fn complete_total(s: &UploadSession) -> Result<u64, UploadError> {
+    let total =
+        s.total.ok_or_else(|| UploadError::Other(anyhow::anyhow!("total chunk count unknown; send X-Total-Chunks")))?;
+    let missing: Vec<u64> = (0..total).filter(|i| !s.received.contains(i)).collect();
+    if !missing.is_empty() {
+        return Err(UploadError::MissingChunks(format!("{missing:?}")));
+    }
+    Ok(total)
+}
+
+/// Filename-safe `project-image` prefix, bounded so a full dir name fits a path segment.
+fn dir_prefix(project_id: &str, image_id: &str) -> String {
+    format!("{project_id}-{image_id}")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .take(120)
+        .collect()
+}
+
+/// Staging dir of one session's own chunks.
+fn token_dir_name(project_id: &str, image_id: &str, token: &str) -> String {
+    format!("{}-{}", dir_prefix(project_id, image_id), token.get(..32).unwrap_or(token))
+}
+
+/// Staging dir shared by every attempt at sending the same content in the same chunk size.
+fn payload_dir_name(project_id: &str, image_id: &str, sha256: &str, chunk_size: u64) -> String {
+    format!("{}-{sha256}-{chunk_size}", dir_prefix(project_id, image_id))
+}
+
+/// Write a chunk so that only a complete one ever has its final name.
+async fn write_chunk_file(dir: &Path, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::fs::create_dir_all(dir).await?;
+    let tmp = dir.join(format!(".tmp-{:016x}", rand::random::<u64>()));
+    let res = async {
+        tokio::fs::write(&tmp, bytes).await?;
+        tokio::fs::rename(&tmp, chunk_file(dir, index)).await
+    }
+    .await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    res
 }
 
 /// Path- and filename-safe form of an artifact digest (`sha256:<hex>` → `<hex>`).
@@ -765,6 +933,111 @@ pub async fn load_staged(docker: &DockerManager, dir: PathBuf, total: u64, image
     docker.inspect_image_id(image_id).await
 }
 
+/// Commit a session into local Docker: unpack its bundle if it sent one, then load the
+/// image. Used for local-node and direct-to-agent uploads; the caller purges on success.
+pub async fn commit_to_docker(
+    store: &UploadStore,
+    docker: &DockerManager,
+    token: &str,
+) -> Result<UploadCommitResponse, ApiError> {
+    let mut timings = CommitTimings::default();
+    let image_id = if store.session_is_layered(token)? {
+        if let Some(bundle) = store.prepare_bundle(token)? {
+            let started = std::time::Instant::now();
+            let digests = bundle.artifacts.allowed.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::image_layout::unpack_upload_bundle(
+                    &bundle.chunks_dir,
+                    bundle.total,
+                    &bundle.artifacts.allowed,
+                    |digest| bundle.artifacts.is_compressed(digest),
+                    &bundle.blobstore,
+                )
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("bundle unpack task failed: {e}")))?
+            .map_err(|e| ApiError::bad_request(format!("bundle verification failed: {e}")))?;
+            for digest in &digests {
+                store.mark_artifact_done(token, digest);
+            }
+            timings.unpack_ms = elapsed_ms(started);
+        }
+        load_layers(docker, &store.prepare_layers_commit(token)?, &mut timings).await?
+    } else {
+        let prep = store.prepare_commit(token)?;
+        let started = std::time::Instant::now();
+        let id = load_staged(docker, prep.dir, prep.total, &prep.image_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("image load failed: {e}")))?;
+        timings.load_ms = elapsed_ms(started);
+        id
+    };
+    Ok(UploadCommitResponse { image_id, timings })
+}
+
+/// Export the layers the node already has from its Docker store, put the image tar back
+/// together, and load it.
+async fn load_layers(
+    docker: &DockerManager,
+    prep: &PreparedLayersCommit,
+    timings: &mut CommitTimings,
+) -> Result<String, ApiError> {
+    let started = std::time::Instant::now();
+    docker
+        .hydrate_layers_to_blobstore(&prep.blobstore, &prep.config_digest)
+        .await
+        .map_err(|e| ApiError::internal(format!("layer hydration failed: {e}")))?;
+    timings.export_ms = elapsed_ms(started);
+
+    let started = std::time::Instant::now();
+    let tar_path = prep.blobstore.join(format!("load-{:016x}.tar", rand::random::<u64>()));
+    let blobstore = prep.blobstore.clone();
+    let manifest_digest = prep.manifest_digest.clone();
+    let out = tar_path.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::image_layout::write_partial_image_tar(&blobstore, &manifest_digest, &out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("assemble task failed: {e}")))?
+    .map_err(|e| ApiError::internal(format!("image assemble failed: {e}")))?;
+    timings.rebuild_ms = elapsed_ms(started);
+
+    let started = std::time::Instant::now();
+    let res = docker.load_partial_image(&tar_path, &prep.config_digest).await;
+    let _ = tokio::fs::remove_file(&tar_path).await;
+    let resolved = res.map_err(|e| ApiError::internal(format!("image load failed: {e}")))?;
+    // Partial tars load untagged; move the service tag onto the new build so
+    // project-delete image cleanup and `docker images` reflect the live image.
+    if !prep.image_id.is_empty()
+        && !prep.image_id.starts_with("sha256:")
+        && let Err(e) = docker.tag_image(&resolved, &prep.image_id).await
+    {
+        tracing::warn!(image = %prep.image_id, error = %e, "layered commit: service tag not updated");
+    }
+    timings.load_ms = elapsed_ms(started);
+    Ok(resolved)
+}
+
+/// Finish a commit: drop the session's staging on success, clean up after a failure.
+pub async fn finish_commit(
+    store: &UploadStore,
+    token: &str,
+    result: Result<UploadCommitResponse, ApiError>,
+) -> Result<UploadCommitResponse, ApiError> {
+    match result {
+        Ok(done) => {
+            store.mark_committed(token);
+            store.purge(token).await;
+            tracing::info!(image = %done.image_id, timings = ?done.timings, "image upload committed");
+            Ok(done)
+        }
+        Err(e) => {
+            store.clean_failed_commit(token).await;
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,22 +1051,173 @@ mod tests {
         UploadStore::new(&dir, 1024).unwrap()
     }
 
+    const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
     #[tokio::test]
-    async fn mint_creates_session_and_rebuilds_from_disk_on_re_mint() {
+    async fn resumes_only_the_same_payload_in_the_same_chunk_size() {
         let store = temp_store();
         let s1 = store.mint("proj", "l8b/proj-web", "node1", 60).unwrap();
-        // Write chunks 0 and 2 (out of order, skipping 1).
+        store.bind_payload(&s1.token, Some(HASH_A), Some(3)).unwrap();
         store.write_chunk(&s1.token, 0, Some(3), Bytes::from_static(&[1; 5])).await.unwrap();
         store.write_chunk(&s1.token, 2, Some(3), Bytes::from_static(&[2; 5])).await.unwrap();
 
-        let (received, total, _) = store.status(&s1.token).unwrap();
-        assert_eq!(total, Some(3));
-        assert_eq!(received, [0, 2].into_iter().collect::<HashSet<_>>());
-
-        // Re-mint for the same (project, image) must resume from disk.
+        // Same content: picks up both chunks, and the total is known from the start.
         let s2 = store.mint("proj", "l8b/proj-web", "node1", 60).unwrap();
         assert_ne!(s1.token, s2.token, "re-mint should issue a fresh token");
-        assert_eq!(s2.received, [0, 2].into_iter().collect::<HashSet<_>>(), "received rebuilt from disk");
+        store.bind_payload(&s2.token, Some(HASH_A), Some(3)).unwrap();
+        let (received, total, _) = store.status(&s2.token).unwrap();
+        assert_eq!((received, total), ([0, 2].into_iter().collect::<HashSet<_>>(), Some(3)));
+
+        // New build of the same image: nothing carried over.
+        let s3 = store.mint("proj", "l8b/proj-web", "node1", 60).unwrap();
+        store.bind_payload(&s3.token, Some(HASH_B), Some(3)).unwrap();
+        assert!(store.status(&s3.token).unwrap().0.is_empty());
+
+        // Older clients name no payload and never see anyone else's chunks.
+        let s4 = store.mint("proj", "l8b/proj-web", "node1", 60).unwrap();
+        store.bind_payload(&s4.token, None, Some(3)).unwrap();
+        assert!(store.status(&s4.token).unwrap().0.is_empty());
+
+        // Same content cut into other sizes (a server update between attempts).
+        let other = UploadStore::new(&store.staging_root, 2048).unwrap();
+        let s5 = other.mint("proj", "l8b/proj-web", "node1", 60).unwrap();
+        other.bind_payload(&s5.token, Some(HASH_A), Some(2)).unwrap();
+        assert!(other.status(&s5.token).unwrap().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn payload_hash_is_validated_and_fixed_per_session() {
+        let store = temp_store();
+        let s = store.mint("p", "img", "n", 60).unwrap();
+        for bad in ["", "../../etc", &HASH_A[1..], &HASH_A.to_uppercase()] {
+            assert!(matches!(store.bind_payload(&s.token, Some(bad), None), Err(UploadError::Invalid(_))), "{bad}");
+        }
+        store.bind_payload(&s.token, Some(HASH_A), None).unwrap();
+        store.bind_payload(&s.token, Some(HASH_A), None).unwrap();
+        assert!(matches!(store.bind_payload(&s.token, Some(HASH_B), None), Err(UploadError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn chunks_extend_the_expiry_up_to_the_cap() {
+        let store = temp_store();
+        let s = store.mint("p", "img", "n", 600).unwrap();
+        // Nearly expired, as after a long upload.
+        let now = chrono::Utc::now().timestamp();
+        store.sessions.get_mut(&s.token).unwrap().expires_at = now + 5;
+        store.write_chunk(&s.token, 0, Some(2), Bytes::from_static(b"x")).await.unwrap();
+        assert!(store.status(&s.token).unwrap().2 >= now + 600);
+
+        let created = now - MAX_SESSION_SECS + 30;
+        {
+            let mut s = store.sessions.get_mut(&s.token).unwrap();
+            s.created_at = created;
+            s.expires_at = now + 5;
+        }
+        store.write_chunk(&s.token, 1, Some(2), Bytes::from_static(b"x")).await.unwrap();
+        assert_eq!(store.status(&s.token).unwrap().2, created + MAX_SESSION_SECS);
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_staging_a_live_session_shares_with_an_expired_one() {
+        let store = temp_store();
+        let old = store.mint("p", "img", "n", 60).unwrap();
+        store.bind_payload(&old.token, Some(HASH_A), Some(2)).unwrap();
+        store.write_chunk(&old.token, 0, Some(2), Bytes::from_static(b"x")).await.unwrap();
+        let new = store.mint("p", "img", "n", 60).unwrap();
+        store.bind_payload(&new.token, Some(HASH_A), Some(2)).unwrap();
+        let dir = store.staging_root.join(&store.sessions.get(&new.token).unwrap().staging);
+
+        store.sessions.get_mut(&old.token).unwrap().expires_at = 0;
+        store.gc().await;
+        assert!(matches!(store.status(&old.token), Err(UploadError::NotFound)));
+        assert!(chunk_file(&dir, 0).exists(), "live session still needs it");
+
+        store.sessions.get_mut(&new.token).unwrap().expires_at = 0;
+        store.gc().await;
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn failed_commit_discards_only_damaged_chunks() {
+        use sha2::Digest;
+        let store = temp_store();
+        let good = hex::encode(sha2::Sha256::digest(b"abcd"));
+        let s = store.mint("p", "img", "n", 60).unwrap();
+        store.bind_payload(&s.token, Some(&good), Some(2)).unwrap();
+        store.write_chunk(&s.token, 0, Some(2), Bytes::from_static(b"ab")).await.unwrap();
+        assert!(!store.clean_failed_commit(&s.token).await, "an early commit keeps what arrived");
+        store.write_chunk(&s.token, 1, Some(2), Bytes::from_static(b"cd")).await.unwrap();
+        assert!(!store.clean_failed_commit(&s.token).await, "intact chunks stay for a rerun");
+        assert_eq!(store.status(&s.token).unwrap().0.len(), 2);
+
+        store.write_chunk(&s.token, 1, Some(2), Bytes::from_static(b"cX")).await.unwrap();
+        assert!(store.clean_failed_commit(&s.token).await);
+        assert!(store.status(&s.token).unwrap().0.is_empty(), "a rerun sends everything again");
+    }
+
+    #[tokio::test]
+    async fn bundle_is_unpacked_and_verified() {
+        use sha2::Digest;
+        let store = temp_store();
+        let digest = |b: &[u8]| format!("sha256:{}", hex::encode(sha2::Sha256::digest(b)));
+        let (layer, config, manifest) = (vec![7u8; 5000], b"{\"config\":1}".to_vec(), b"{\"manifest\":1}".to_vec());
+        let src = store.staging_root.with_extension("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = src.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let layer_gz = src.join("layer.gz");
+        crate::image_layout::gzip_file(&file("layer", &layer), &layer_gz).unwrap();
+        let files = vec![
+            (digest(&layer), layer_gz),
+            (digest(&config), file("config", &config)),
+            (digest(&manifest), file("manifest", &manifest)),
+        ];
+        let allowed: Vec<String> = files.iter().map(|(d, _)| d.clone()).collect();
+
+        let unpack = async |files: &[(String, PathBuf)]| -> anyhow::Result<PathBuf> {
+            let bundle = src.join("bundle.tar");
+            crate::image_layout::write_upload_bundle(files, &bundle)?;
+            let bytes = std::fs::read(&bundle)?;
+            let hash = crate::image_layout::hash_file(&bundle)?;
+            let s = store.mint_layers("p", "img", "local", 60, allowed.clone(), digest(&config), digest(&manifest))?;
+            let chunks: Vec<&[u8]> = bytes.chunks(1024).collect();
+            store.bind_payload(&s.token, Some(&hash), Some(chunks.len() as u64))?;
+            for (i, chunk) in chunks.iter().enumerate() {
+                store.write_chunk(&s.token, i as u64, None, Bytes::copy_from_slice(chunk)).await?;
+            }
+            let prep = store.prepare_bundle(&s.token)?.expect("bundle session");
+            let (gz, blobs) = (prep.artifacts.clone(), prep.blobstore.clone());
+            crate::image_layout::unpack_upload_bundle(
+                &prep.chunks_dir,
+                prep.total,
+                &allowed,
+                |d| gz.is_compressed(d),
+                &blobs,
+            )?;
+            Ok(blobs)
+        };
+
+        let blobs = unpack(&files).await.unwrap();
+        assert_eq!(std::fs::read(blobs.join(digest_slug(&digest(&layer)))).unwrap(), layer, "stored decompressed");
+        assert_eq!(std::fs::read(blobs.join(digest_slug(&digest(&config)))).unwrap(), config);
+
+        let err = unpack(&files[..2]).await.unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
+
+        let mut wrong = files.clone();
+        wrong[1].1 = file("other", b"tampered");
+        let err = unpack(&wrong).await.unwrap_err();
+        assert!(err.to_string().contains("digest mismatch"), "{err}");
+
+        let mut extra = files.clone();
+        extra.push((digest(b"extra"), file("extra", b"extra")));
+        let err = unpack(&extra).await.unwrap_err();
+        assert!(err.to_string().contains("unexpected entry"), "{err}");
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     #[tokio::test]
@@ -846,7 +1270,7 @@ mod tests {
         let store = temp_store();
         let s = store.mint("p", "img", "n", 60).unwrap();
         store.write_chunk(&s.token, 0, Some(1), Bytes::from_static(&[1; 3])).await.unwrap();
-        let dir = store.session_dir("p", "img");
+        let dir = store.staging_root.join(&s.staging);
         assert!(dir.exists());
         store.purge(&s.token).await;
         assert!(!dir.exists());

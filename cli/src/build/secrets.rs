@@ -52,11 +52,11 @@ pub(super) fn railpack_env_pairs(
 /// Warn (non-CI) about env names skipped because Railpack cannot take them.
 pub(super) fn warn_skipped(names: &[String], ci_mode: bool) {
     if !names.is_empty() && !ci_mode {
-        println!(
+        crate::live::say(format!(
             "  {} Skipping vars Railpack cannot accept (invalid names): {}",
             "!".yellow(),
             names.join(", ").dimmed()
-        );
+        ));
     }
 }
 

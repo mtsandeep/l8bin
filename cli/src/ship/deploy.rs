@@ -3,14 +3,15 @@ use std::path::Path;
 use anyhow::Result;
 use colored::Colorize;
 use dialoguer::{MultiSelect, Select};
-use indicatif::HumanBytes;
 use litebin_common::types::ProjectStatus;
 
 use crate::auth;
+use crate::live::Board;
 
 use super::ComposeDeployOpts;
 use super::build_upload::{
-    collect_build_infos, prepare_compose_deployment, services_with_build_and_image, submit_compose,
+    Delivery, ImageJob, build_image, collect_build_infos, deliver_image, prepare_compose_deployment,
+    services_with_build_and_image, submit_compose,
 };
 use super::env::EnvSource;
 use super::flow::{await_runtime_config_and_start, poll_deploy_status, resolve_upload_mode, select_target_node};
@@ -47,25 +48,29 @@ fn offer_save_destination(project_dir: &Path, project_id: &str, node: Option<&st
         return;
     }
 
-    let confirmed = dialoguer::Confirm::new()
-        .with_prompt(format!("Save '{}' as a destination for this repo?", server))
-        .default(true)
-        .interact()
-        .unwrap_or(false);
+    let confirmed = crate::live::answer_or(
+        dialoguer::Confirm::new()
+            .with_prompt(format!("Save '{}' as a destination for this repo?", server))
+            .default(true)
+            .interact(),
+        false,
+    );
     if !confirmed {
         println!("  {} Not saved — rerun ship to target it again", "::".dimmed());
         return;
     }
 
     let default_name = crate::project_config::destination_name_from_url(server);
-    let name: String = dialoguer::Input::new()
-        .with_prompt("Destination name")
-        .default(default_name)
-        .validate_with(|s: &String| {
-            if crate::config::is_valid_slug(s) { Ok(()) } else { Err("lowercase letters, digits, hyphens only") }
-        })
-        .interact_text()
-        .unwrap_or_default();
+    let name: String = crate::live::answer_or(
+        dialoguer::Input::new()
+            .with_prompt("Destination name")
+            .default(default_name)
+            .validate_with(|s: &String| {
+                if crate::config::is_valid_slug(s) { Ok(()) } else { Err("lowercase letters, digits, hyphens only") }
+            })
+            .interact_text(),
+        String::new(),
+    );
     if name.is_empty() {
         return;
     }
@@ -99,8 +104,7 @@ pub(super) async fn build_and_deploy(
     is_new_project: bool,
     node_id: Option<&str>,
     current_public_service: Option<&str>,
-    force_build: bool,
-    force_pull: bool,
+    opts: super::ShipOpts,
 ) -> Result<(Option<String>, ShipTimer)> {
     let mut timer = ShipTimer::default();
     // Sticky project node wins; else destination node for this server.
@@ -125,8 +129,7 @@ pub(super) async fn build_and_deploy(
             platform.as_deref(),
             upload_mode,
             current_public_service,
-            force_build,
-            force_pull,
+            opts,
             &mut timer,
         )
         .await?;
@@ -183,38 +186,40 @@ pub(super) async fn build_and_deploy(
     };
 
     let build_env = crate::build::BuildEnv { context_files: env_files, external_files: Vec::new() };
-    let build_started = std::time::Instant::now();
-    let image =
-        crate::build::build_project(project_dir, None, &image_tag, build_env, false, platform.as_deref()).await?;
-    timer.add_build(build_started.elapsed());
-
-    println!("  📦 Image built — {}", HumanBytes(image.image_size));
-    // Image is in Docker's store, so BuildKit is no longer needed.
-    start_buildkit_stop();
-
-    let upload_started = std::time::Instant::now();
-    let (image_id, selected_node) = if let Some(ref pd) = push_reg {
-        let (user, pass) = pd.credentials();
-        println!("  {} Pushing {} to registry...", "::".dimmed(), image_tag.cyan());
-        crate::commands::build::push_image_with_latest(&image_tag, user.as_deref(), pass.as_deref(), pd.insecure)?;
-        (image_tag, selected_node)
-    } else {
-        let uploaded = crate::upload::upload_image(
-            client,
-            server,
-            project_id,
-            Path::new(&image.path),
-            &image.image_id,
-            selected_node.as_deref(),
-            upload_mode,
-            false,
-            image.assets.as_ref(),
-        )
-        .await?;
-        // Echo the broker's node so the deploy lands where the image did.
-        (uploaded.image_id, uploaded.node_id.or(selected_node))
+    let job = ImageJob {
+        names: project_id.to_string(),
+        shared: false,
+        dir: project_dir.to_path_buf(),
+        dockerfile: None,
+        image_tag,
+        env: build_env,
     };
-    timer.add_upload(upload_started.elapsed());
+    let delivery = Delivery {
+        client,
+        server,
+        project_id,
+        node_id: selected_node.as_deref(),
+        mode: upload_mode,
+        push_reg: push_reg.as_ref(),
+        ci_mode: false,
+    };
+    let board = Board::open(&[project_id.to_string()], !opts.verbose);
+    let delivered = async {
+        let build_started = std::time::Instant::now();
+        let built = build_image(board.row(0), job, platform.as_deref(), false).await?;
+        timer.add_build(build_started.elapsed());
+        // Image is in Docker's store, so BuildKit is no longer needed.
+        start_buildkit_stop(board.is_live());
+
+        let (image_id, node, took) = deliver_image(board.row(0), &built, &delivery).await?;
+        timer.add_upload(took);
+        Ok::<_, anyhow::Error>((image_id, node))
+    }
+    .await;
+    board.close();
+    let (image_id, uploaded_node) = delivered?;
+    // Deploy where the broker put the image.
+    let selected_node = uploaded_node.or(selected_node);
 
     let deploy_spinner = spinner("  🚢 {spinner} {msg}");
     deploy_spinner.set_message(if is_new_project { "Staging deployment..." } else { "Deploying..." });
@@ -252,7 +257,6 @@ pub(super) async fn build_and_deploy(
         "Deployment staged",
         "Deploy successful!",
         &format!("Deploy failed for project '{}'", project_id),
-        Some(image.path.as_str()),
         None,
         false,
         &mut timer,
@@ -279,7 +283,6 @@ pub(super) async fn finish_deploy_response(
     staged_label: &str,
     success_label: &str,
     fail_label: &str,
-    cleanup_tar: Option<&str>,
     compose_override: Option<&[String]>,
     env_files_synced: bool,
     timer: &mut ShipTimer,
@@ -299,9 +302,6 @@ pub(super) async fn finish_deploy_response(
             timer,
         )
         .await?;
-        if let Some(path) = cleanup_tar {
-            let _ = std::fs::remove_file(path);
-        }
         stop_buildkit();
         timer.finish();
         if !started {
@@ -326,9 +326,6 @@ pub(super) async fn finish_deploy_response(
     }
     println!();
 
-    if let Some(path) = cleanup_tar {
-        let _ = std::fs::remove_file(path);
-    }
     stop_buildkit();
     timer.finish();
 
@@ -353,10 +350,10 @@ async fn deploy_compose(
     platform: Option<&str>,
     upload_flag: crate::upload::UploadMode,
     current_public_service: Option<&str>,
-    force_build: bool,
-    force_pull: bool,
+    opts: super::ShipOpts,
     timer: &mut ShipTimer,
 ) -> Result<Option<String>> {
+    let super::ShipOpts { force_build, force_pull, verbose } = opts;
     let compose = super::ui::load_compose_files(project_dir, compose_files)?;
     let selected_public = if is_background { None } else { pick_public_service(&compose, current_public_service)? };
     let mut build_infos = collect_build_infos(&compose, force_build);
@@ -442,6 +439,7 @@ async fn deploy_compose(
         platform,
         upload_mode,
         false,
+        !verbose,
         Some(timer),
     )
     .await?;
@@ -509,7 +507,6 @@ async fn deploy_compose(
             "Compose deployment staged",
             "Compose deploy successful!",
             &format!("Compose deploy failed for project '{}'", project_id),
-            None,
             Some(compose_files),
             // The redeploy path synced compose env files before submit
             // (maybe_update_runtime_env) — skip the duplicate upload.
@@ -603,6 +600,7 @@ pub async fn deploy_compose_noninteractive(
         platform,
         opts.upload,
         true,
+        false,
         None,
     )
     .await?;

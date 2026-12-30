@@ -3,26 +3,31 @@
 //! The client asks the master for an upload target (`/images/upload-target`), then
 //! chunks to `{base}/{token}/...`. For local/relay uploads the base is the master;
 //! for direct uploads it is the agent's public URL with a pinned CA-trust client.
-//! Each chunk retries automatically; a terminal failure offers a manual retry that
-//! resumes from the server-confirmed chunk set — the image is never rebuilt.
+//! Each chunk retries automatically; running the command again resumes from the chunks the
+//! server already has.
 //!
 //! Incremental layer upload: when the build produced layer assets, the target
 //! request carries the diffID list and the server answers with a plan of missing
-//! artifacts. Only those are uploaded — via `…/blob/{digest}/chunk/…`, same token
-//! and resume logic — then the image commit assembles and loads on the node. Any
-//! failure or absent plan falls back to the whole-tar upload.
+//! artifacts. Only those are uploaded, packed into one bundle that goes through the same
+//! chunk routes as a full tar (servers without bundle support take them one by one via
+//! `…/blob/{digest}/chunk/…`), then the image commit assembles and loads on the node.
+//! A refused bundle or an absent plan falls back to the whole-tar upload.
+//!
+//! Chunk requests name the SHA-256 of the whole payload, so the server resumes only from
+//! chunks of the same content.
 
 use anyhow::{Context, Result};
 use colored::Colorize;
 use indicatif::HumanBytes;
 use litebin_common::image_layout::UploadAssets;
 use litebin_common::upload::{
-    AGENT_UPLOAD_PREFIX, MASTER_UPLOAD_PREFIX, TOTAL_CHUNKS_HEADER, blob_chunk_url, blob_commit_url, blob_status_url,
-    chunk_url, commit_url, status_url,
+    AGENT_UPLOAD_PREFIX, CommitTimings, MASTER_UPLOAD_PREFIX, PAYLOAD_HASH_HEADER, TOTAL_CHUNKS_HEADER, blob_chunk_url,
+    blob_commit_url, blob_status_url, chunk_url, commit_url, status_url,
 };
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::auth::{self, UploadTarget};
 
@@ -50,32 +55,68 @@ pub struct UploadHandle {
     pub image_id: String,
     /// Node the broker placed the image on — echo it in the deploy request.
     pub node_id: Option<String>,
+    /// What sending took; `None` when the node already had this exact image.
+    pub sent: Option<Sent>,
 }
 
-/// One chunked upload target: the whole tar or a single layer/config/manifest artifact.
+/// Time spent on an upload after compression.
+pub struct Sent {
+    /// Size of what was sent.
+    pub bytes: u64,
+    /// The chunk requests.
+    pub transfer: Duration,
+    /// The commit, as measured by the server. `None` from servers that don't report it.
+    pub load: Option<CommitTimings>,
+}
+
+impl Sent {
+    /// e.g. `sent in 1.2s, loaded on the server in 4.6s (export 2.1s, rebuild 0.4s, load 2.0s)`.
+    /// Without server timings this is empty: transfer time alone would hide the load.
+    pub fn describe(&self) -> Option<String> {
+        let load = self.load?;
+        let secs = |ms: u64| format!("{:.1}s", Duration::from_millis(ms).as_secs_f64());
+        let steps = [
+            ("unpack", load.unpack_ms),
+            ("export", load.export_ms),
+            ("rebuild", load.rebuild_ms),
+            ("load", load.load_ms),
+        ];
+        let steps: Vec<String> =
+            steps.iter().filter(|(_, ms)| *ms >= 50).map(|(name, ms)| format!("{name} {}", secs(*ms))).collect();
+        let detail = if steps.len() > 1 { format!(" ({})", steps.join(", ")) } else { String::new() };
+        Some(format!(
+            "sent in {:.1}s, loaded on the server in {}{detail}",
+            self.transfer.as_secs_f64(),
+            secs(load.total_ms())
+        ))
+    }
+}
+
+/// One chunked upload target: a whole payload (full tar or bundle, with its hex SHA-256)
+/// or a single layer/config/manifest artifact.
 #[derive(Clone, Copy)]
 enum Scope<'a> {
-    Tar,
+    Payload(&'a str),
     Blob(&'a str),
 }
 
 fn status_url_for(base: &str, token: &str, scope: Scope<'_>) -> String {
     match scope {
-        Scope::Tar => status_url(base, token),
+        Scope::Payload(_) => status_url(base, token),
         Scope::Blob(digest) => blob_status_url(base, token, digest),
     }
 }
 
 fn commit_url_for(base: &str, token: &str, scope: Scope<'_>) -> String {
     match scope {
-        Scope::Tar => commit_url(base, token),
+        Scope::Payload(_) => commit_url(base, token),
         Scope::Blob(digest) => blob_commit_url(base, token, digest),
     }
 }
 
 fn chunk_url_for(base: &str, token: &str, scope: Scope<'_>, index: u64) -> String {
     match scope {
-        Scope::Tar => chunk_url(base, token, index),
+        Scope::Payload(_) => chunk_url(base, token, index),
         Scope::Blob(digest) => blob_chunk_url(base, token, digest, index),
     }
 }
@@ -102,9 +143,16 @@ fn resolve_target_client(
     }
 }
 
+/// One progress line, silent in CI.
+fn progress(ci_mode: bool, icon: impl std::fmt::Display, text: impl std::fmt::Display) {
+    if !ci_mode {
+        crate::live::step(icon, text);
+    }
+}
+
 /// High-level entry: ask the master where to upload, build the right client for
 /// that target, and run the chunked upload (layer-incremental when a plan comes back,
-/// whole-tar otherwise).
+/// whole-tar otherwise). The caller prints the closing line.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_image(
     client: &reqwest::Client,
@@ -117,6 +165,7 @@ pub async fn upload_image(
     ci_mode: bool,
     assets: Option<&UploadAssets>,
 ) -> Result<UploadHandle> {
+    crate::live::status("Checking what the server already has");
     let target =
         auth::request_upload_target(client, server, project_id, image_id, node_id, mode.hint(), assets).await?;
     let (upload_client, base) = resolve_target_client(client, server, &target)?;
@@ -124,111 +173,104 @@ pub async fn upload_image(
     // Incremental path: the server told us which artifacts the node lacks.
     if let (Some(plan), Some(assets)) = (&target.layers, assets) {
         if plan.image_present {
-            if !ci_mode {
-                println!("  🔍 Checking litebin master — all layers present");
-                println!("  {} Image already on the target node — nothing to upload", "✓".green());
-            }
+            progress(ci_mode, "🔍", "Checking litebin master — all layers present");
             let resolved_id = plan.image_id.clone().unwrap_or_else(|| assets.image_id.clone());
-            return Ok(UploadHandle { image_id: resolved_id, node_id: target.node_id.clone() });
+            return Ok(UploadHandle { image_id: resolved_id, node_id: target.node_id.clone(), sent: None });
         }
         let needed = plan.missing_layers.len();
         let total_layers = assets.layers.len();
         if needed == total_layers && total_layers > 0 {
-            if !ci_mode {
-                println!("  🔍 Checking litebin master — 0 of {total_layers} layers already there, sending full image");
-            }
-            let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
-            if !ci_mode {
-                println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(&gz_path)));
-                let label = match target.mode.as_str() {
-                    "direct" => "direct to agent",
-                    "relay" => "via master (relay)",
-                    _ => "to master",
-                };
-                eprintln!("  {} Uploading {} ({})", "↑".dimmed(), label, gz_path.display());
-            }
-            let image_id =
-                chunked_upload(&upload_client, &base, &target, &gz_path, ci_mode, Scope::Tar, !ci_mode).await?;
-            if !ci_mode {
-                println!("  {} Upload complete", "✓".green());
-            }
-            return Ok(UploadHandle { image_id, node_id: target.node_id.clone() });
-        }
-        if !ci_mode {
-            println!(
-                "  🔍 Checking litebin master — {} of {} layers already there, {} needed",
-                total_layers.saturating_sub(needed),
-                total_layers,
-                needed
+            progress(
+                ci_mode,
+                "🔍",
+                format!(
+                    "Checking litebin master — 0 of {} already there, sending full image",
+                    layer_count(total_layers)
+                ),
             );
+            let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
+            progress(ci_mode, "🗜️ ", format!("Compressed full image — {}", HumanBytes(tar_size(&gz_path))));
+            progress(ci_mode, "↑".dimmed(), format!("Uploading {}", mode_label(&target.mode)));
+            let (image_id, sent) = upload_payload(&upload_client, &base, &target, &gz_path).await?;
+            return Ok(UploadHandle { image_id, node_id: target.node_id.clone(), sent: Some(sent) });
+        }
+        progress(
+            ci_mode,
+            "🔍",
+            format!(
+                "Checking litebin master — {} of {} already there, {needed} needed",
+                total_layers.saturating_sub(needed),
+                layer_count(total_layers)
+            ),
+        );
+        if needed > 0 {
+            crate::live::status(format!("Compressing {}", layer_count(needed)));
         }
         let materialized = materialize_artifacts(assets, &plan.artifacts);
         if let Ok(ref files) = materialized {
             let total_bytes: u64 = files.iter().filter_map(|(_, p)| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
-            if !ci_mode {
-                if needed == 0 {
-                    println!("  ⏭️  Skipping layers (0 needed)");
-                    println!("  ↑  Updating image config + manifest ({})", HumanBytes(total_bytes));
-                } else {
-                    println!("  🗜️  Compressed required layers — {}", HumanBytes(total_bytes));
-                    println!("  ↑  Uploading {needed} layers + config + manifest");
-                }
+            if needed == 0 {
+                progress(ci_mode, "⏭️ ", "Skipping layers (0 needed)");
+                progress(ci_mode, "↑ ", format!("Updating image config + manifest ({})", HumanBytes(total_bytes)));
+            } else {
+                progress(ci_mode, "🗜️ ", format!("Compressed {} — {}", layer_count(needed), HumanBytes(total_bytes)));
+                progress(ci_mode, "↑ ", format!("Uploading {} + config + manifest", layer_count(needed)));
             }
         }
         let incremental_result = match materialized {
-            Ok(files) => upload_artifacts(&upload_client, &base, &target, &files, ci_mode).await,
+            Ok(files) if target.bundle => upload_bundle(&upload_client, &base, &target, &files, &assets.dir).await,
+            Ok(files) => upload_artifacts(&upload_client, &base, &target, &files).await,
             Err(e) => Err(e),
         };
         match incremental_result {
-            Ok(resolved) => {
-                if !ci_mode {
-                    println!("  {} Upload complete", "✓".green());
-                }
-                return Ok(UploadHandle { image_id: resolved, node_id: target.node_id.clone() });
+            Ok((image_id, sent)) => {
+                return Ok(UploadHandle { image_id, node_id: target.node_id.clone(), sent: Some(sent) });
+            }
+            // The server never answered, so a bigger upload won't fare better, and what it
+            // already has of this one can be resumed.
+            Err(e) if target.bundle && e.chain().any(|cause| cause.is::<reqwest::Error>()) => {
+                return Err(e.context("upload interrupted; run the same command again to continue where it stopped"));
             }
             Err(e) => {
-                if !ci_mode {
-                    eprintln!("  {} incremental upload failed ({e}); falling back to full image upload", "!".yellow());
-                }
+                progress(
+                    ci_mode,
+                    "!".yellow(),
+                    format!("incremental upload failed ({e}); falling back to full image upload"),
+                );
                 // Fresh plain target — the server mints a whole-tar session for it.
                 let fresh =
                     auth::request_upload_target(client, server, project_id, image_id, node_id, mode.hint(), None)
                         .await?;
                 let (upload_client, base) = resolve_target_client(client, server, &fresh)?;
                 let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
-                if !ci_mode {
-                    println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(&gz_path)));
-                    println!("  ↑  Uploading full image");
-                }
-                let resolved =
-                    chunked_upload(&upload_client, &base, &fresh, &gz_path, ci_mode, Scope::Tar, !ci_mode).await?;
-                if !ci_mode {
-                    println!("  {} Upload complete", "✓".green());
-                }
-                return Ok(UploadHandle { image_id: resolved, node_id: fresh.node_id.clone() });
+                progress(ci_mode, "🗜️ ", format!("Compressed full image — {}", HumanBytes(tar_size(&gz_path))));
+                progress(ci_mode, "↑ ", "Uploading full image");
+                let (image_id, sent) = upload_payload(&upload_client, &base, &fresh, &gz_path).await?;
+                return Ok(UploadHandle { image_id, node_id: fresh.node_id.clone(), sent: Some(sent) });
             }
         }
     }
 
-    if !ci_mode {
-        println!("  🔍 Checking litebin master — layer data unavailable, sending full image");
-    }
+    progress(ci_mode, "🔍", "Checking litebin master — layer data unavailable, sending full image");
     let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
-    if !ci_mode {
-        println!("  🗜️  Compressed full image — {}", HumanBytes(tar_size(&gz_path)));
-        let label = match target.mode.as_str() {
-            "direct" => "direct to agent",
-            "relay" => "via master (relay)",
-            _ => "to master",
-        };
-        eprintln!("  {} Uploading {} ({})", "↑".dimmed(), label, gz_path.display());
-    }
+    progress(ci_mode, "🗜️ ", format!("Compressed full image — {}", HumanBytes(tar_size(&gz_path))));
+    progress(ci_mode, "↑".dimmed(), format!("Uploading {}", mode_label(&target.mode)));
 
-    let image_id = chunked_upload(&upload_client, &base, &target, &gz_path, ci_mode, Scope::Tar, !ci_mode).await?;
-    if !ci_mode {
-        println!("  {} Upload complete", "✓".green());
+    let (image_id, sent) = upload_payload(&upload_client, &base, &target, &gz_path).await?;
+    Ok(UploadHandle { image_id, node_id: target.node_id.clone(), sent: Some(sent) })
+}
+
+/// `1 layer`, `2 layers`.
+fn layer_count(n: usize) -> String {
+    format!("{n} layer{}", if n == 1 { "" } else { "s" })
+}
+
+fn mode_label(mode: &str) -> &'static str {
+    match mode {
+        "direct" => "direct to agent",
+        "relay" => "via master (relay)",
+        _ => "to master",
     }
-    Ok(UploadHandle { image_id, node_id: target.node_id.clone() })
 }
 
 /// Remove a lazily created temporary `.tar.gz` when dropped.
@@ -249,6 +291,7 @@ fn ensure_full_tar_gz(tar_path: &Path) -> Result<(std::path::PathBuf, TempFileGu
     }
     let gz_name = format!("{}.gz", tar_path.file_name().unwrap_or_default().to_string_lossy());
     let gz_path = tar_path.with_file_name(gz_name);
+    crate::live::status("Compressing the image");
     litebin_common::image_layout::gzip_file(tar_path, &gz_path)
         .with_context(|| format!("failed to compress image tar: {}", tar_path.display()))?;
     Ok((gz_path.clone(), TempFileGuard(Some(gz_path))))
@@ -277,18 +320,69 @@ fn materialize_artifacts(assets: &UploadAssets, artifacts: &[String]) -> Result<
     Ok(out)
 }
 
-/// Upload every planned artifact under the layer token, then commit the image.
+/// Send one payload (full tar or bundle) in chunks and commit the image.
+async fn upload_payload(
+    client: &reqwest::Client,
+    base: &str,
+    target: &UploadTarget,
+    path: &Path,
+) -> Result<(String, Sent)> {
+    let bytes = tar_size(path);
+    crate::live::status(format!("Uploading {} {}", HumanBytes(bytes), mode_label(&target.mode)));
+    let sha256 = litebin_common::image_layout::hash_file(path)
+        .with_context(|| format!("failed to hash upload: {}", path.display()))?;
+    let outcome = chunked_upload(client, base, target, path, Scope::Payload(&sha256)).await?;
+    let (image_id, load) = outcome.committed;
+    Ok((image_id, Sent { bytes, transfer: outcome.transfer, load }))
+}
+
+/// Pack the planned artifacts into one bundle and send it as a single payload.
+async fn upload_bundle(
+    client: &reqwest::Client,
+    base: &str,
+    target: &UploadTarget,
+    artifacts: &[(String, std::path::PathBuf)],
+    dir: &Path,
+) -> Result<(String, Sent)> {
+    let bundle = dir.join("bundle.tar");
+    let _guard = TempFileGuard(Some(bundle.clone()));
+    litebin_common::image_layout::write_upload_bundle(artifacts, &bundle).context("failed to pack the layers")?;
+    upload_payload(client, base, target, &bundle).await
+}
+
+/// For servers without bundle support: upload every planned artifact under the layer
+/// token, then commit the image.
 async fn upload_artifacts(
     client: &reqwest::Client,
     base: &str,
     target: &UploadTarget,
     artifacts: &[(String, std::path::PathBuf)],
-    ci_mode: bool,
-) -> Result<String> {
+) -> Result<(String, Sent)> {
+    let bytes = artifacts.iter().map(|(_, path)| tar_size(path)).sum();
+    crate::live::status(format!("Uploading {} {}", HumanBytes(bytes), mode_label(&target.mode)));
+    let started = Instant::now();
     for (digest, path) in artifacts {
-        chunked_upload(client, base, target, path, ci_mode, Scope::Blob(digest.as_str()), true).await?;
+        chunked_upload(client, base, target, path, Scope::Blob(digest.as_str())).await?;
     }
-    commit(client, base, &target.token).await
+    let transfer = started.elapsed();
+    let (image_id, load) = commit(client, base, &target.token).await?;
+    Ok((image_id, Sent { bytes, transfer, load }))
+}
+
+/// Result of a finished chunk loop: time spent sending, and what the commit returned
+/// (no image id for a single artifact).
+struct ChunkedOutcome {
+    transfer: Duration,
+    committed: (String, Option<CommitTimings>),
+}
+
+/// Attach the headers the server needs to match chunks of this payload.
+fn payload_headers(request: reqwest::RequestBuilder, scope: Scope<'_>, total: u64) -> reqwest::RequestBuilder {
+    let request = request.header(TOTAL_CHUNKS_HEADER, total);
+    match scope {
+        Scope::Payload(sha256) => request.header(PAYLOAD_HASH_HEADER, sha256),
+        Scope::Blob(_) => request,
+    }
 }
 
 /// Read the bytes of chunk `index` (0-based) from the file.
@@ -297,143 +391,50 @@ fn read_chunk(path: &Path, index: u64, chunk_size: usize) -> Result<Vec<u8>> {
     let mut f = std::fs::File::open(path).with_context(|| format!("open tar file: {}", path.display()))?;
     let offset = index.checked_mul(chunk_size as u64).context("chunk offset overflow")?;
     f.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; chunk_size];
-    let n = f.read(&mut buf)?;
-    buf.truncate(n);
+    let mut buf = Vec::with_capacity(chunk_size);
+    f.take(chunk_size as u64).read_to_end(&mut buf)?;
     Ok(buf)
 }
 
-/// The chunk loop. Talks to either master or agent (same protocol), for the whole
-/// tar or one blob artifact. Resumes from the server-confirmed chunk set; per-chunk
-/// auto-retry; terminal failure offers a manual retry that resumes (silent scope
-/// uploads return the error instead — the caller falls back to the full tar).
+/// The chunk loop. Talks to either master or agent (same protocol), for a whole payload
+/// or one blob artifact. Sends the chunks the server does not have yet, each with a few
+/// retries, then commits. Another run at the same payload picks up from the staged chunks.
 async fn chunked_upload(
     client: &reqwest::Client,
     base: &str,
     target: &UploadTarget,
-    tar_path: &Path,
-    ci_mode: bool,
+    path: &Path,
     scope: Scope<'_>,
-    silent: bool,
-) -> Result<String> {
-    use indicatif::{ProgressBar, ProgressStyle};
-
-    let interactive = !ci_mode && !silent;
-    let file_size = std::fs::metadata(tar_path)?.len();
+) -> Result<ChunkedOutcome> {
+    let file_size = std::fs::metadata(path)?.len();
     let chunk_size = usize::try_from(target.chunk_size).context("upload chunk size does not fit this platform")?;
     let total_chunks = file_size.div_ceil(chunk_size as u64);
 
-    let pb = if interactive {
-        let pb = ProgressBar::new(file_size);
-        pb.set_style(
-            ProgressStyle::default_bar()
-                .template("  {spinner:.green} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})")
-                .unwrap_or_else(|_| ProgressStyle::default_bar())
-                .progress_chars("=>-"),
-        );
-        pb.set_message("Uploading");
-        Some(pb)
+    let started = Instant::now();
+    // Asking costs as much as resending when there is only one chunk.
+    let (received, mut server_knows_total) = if total_chunks > 1 {
+        fetch_status(client, base, &target.token, scope, total_chunks).await.unwrap_or_default()
     } else {
-        None
+        Default::default()
     };
-
-    loop {
-        // Seed the bar from the server-confirmed received set (never falsely 0).
-        let (received, server_knows_total) = fetch_status(client, base, &target.token, scope).await.unwrap_or_default();
-        let mut received_bytes: u64 = received.iter().map(|&i| chunk_bytes(i, chunk_size, file_size)).sum();
-        if let Some(pb) = &pb {
-            pb.set_position(received_bytes);
+    for index in 0..total_chunks {
+        // The server learns the chunk count from a chunk, so at least one must go up.
+        if received.contains(&index) && server_knows_total {
+            continue;
         }
-
-        let mut last_err: Option<anyhow::Error> = None;
-        let mut sent_any = server_knows_total;
-
-        for index in 0..total_chunks {
-            if received.contains(&index) && sent_any {
-                continue;
-            }
-            sent_any = true;
-            match post_chunk_with_retry(client, base, &target.token, scope, index, total_chunks, tar_path, chunk_size)
-                .await
-            {
-                Ok(n) => {
-                    received_bytes = received_bytes.saturating_add(n).min(file_size);
-                    if let Some(pb) = &pb {
-                        pb.set_position(received_bytes);
-                    }
-                }
-                Err(e) => {
-                    if interactive {
-                        eprintln!("  {} chunk {} failed: {}", "!".yellow(), index, e);
-                    }
-                    last_err = Some(e);
-                    break;
-                }
-            }
-        }
-
-        if last_err.is_none() {
-            let committed = match scope {
-                Scope::Tar => commit(client, base, &target.token).await,
-                Scope::Blob(_) => commit_blob(client, base, &target.token, scope).await.map(|()| String::new()),
-            };
-            match committed {
-                Ok(image_id) => {
-                    if let Some(pb) = &pb {
-                        pb.finish_and_clear();
-                    }
-                    return Ok(image_id);
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-
-        // Terminal failure → manual retry (resume from confirmed chunks, no rebuild).
-        let err_msg = last_err.as_ref().map(|e| e.to_string()).unwrap_or_else(|| "unknown error".to_string());
-        let at_bytes = received_bytes;
-
-        if !interactive {
-            if let Some(pb) = &pb {
-                pb.finish_and_clear();
-            }
-            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("upload failed")));
-        }
-
-        if let Some(pb) = &pb {
-            pb.set_message(format!("failed at {}", HumanBytes(at_bytes)));
-        }
-        let retry = {
-            let prompt_msg = format!(
-                "Upload failed at {} ({}). Retry from the last received chunk? (the image won't be rebuilt)",
-                HumanBytes(at_bytes),
-                err_msg
-            );
-            let pb_ref = &pb;
-            match pb_ref {
-                Some(pb) => pb.suspend(|| dialoguer::Confirm::new().with_prompt(prompt_msg).default(true).interact()),
-                None => dialoguer::Confirm::new().with_prompt(prompt_msg).default(true).interact(),
-            }
-            .map_err(|e| anyhow::anyhow!("failed to read retry response: {}", e))?
-        };
-        if !retry {
-            if let Some(pb) = &pb {
-                pb.finish_and_clear();
-            }
-            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("upload failed")));
-        }
-        if let Some(pb) = &pb {
-            pb.set_message("Uploading");
-        }
+        post_chunk_with_retry(client, base, &target.token, scope, index, total_chunks, path, chunk_size).await?;
+        server_knows_total = true;
     }
-}
+    let transfer = started.elapsed();
 
-/// Byte length of chunk `index`, accounting for the (shorter) final chunk.
-fn chunk_bytes(index: u64, chunk_size: usize, file_size: u64) -> u64 {
-    let start = index * chunk_size as u64;
-    if start >= file_size {
-        return 0;
-    }
-    std::cmp::min(chunk_size as u64, file_size - start)
+    let committed = match scope {
+        Scope::Payload(_) => commit(client, base, &target.token).await?,
+        Scope::Blob(_) => {
+            commit_blob(client, base, &target.token, scope).await?;
+            (String::new(), None)
+        }
+    };
+    Ok(ChunkedOutcome { transfer, committed })
 }
 
 async fn fetch_status(
@@ -441,9 +442,10 @@ async fn fetch_status(
     base: &str,
     token: &str,
     scope: Scope<'_>,
+    total: u64,
 ) -> Result<(HashSet<u64>, bool)> {
     let url = status_url_for(base, token, scope);
-    let resp = client.get(&url).send().await.context("status request failed")?;
+    let resp = payload_headers(client.get(&url), scope, total).send().await.context("status request failed")?;
     if !resp.status().is_success() {
         anyhow::bail!("status {} failed: {}", url, resp.status());
     }
@@ -453,7 +455,7 @@ async fn fetch_status(
     Ok((set, knows_total))
 }
 
-/// POST one chunk with up to 3 automatic attempts. Returns the byte count on success.
+/// POST one chunk with up to 3 automatic attempts.
 #[allow(clippy::too_many_arguments)]
 async fn post_chunk_with_retry(
     client: &reqwest::Client,
@@ -464,16 +466,15 @@ async fn post_chunk_with_retry(
     total: u64,
     tar_path: &Path,
     chunk_size: usize,
-) -> Result<u64> {
+) -> Result<()> {
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..3u8 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
         let chunk = read_chunk(tar_path, index, chunk_size)?;
-        let n = chunk.len() as u64;
         match post_chunk(client, base, token, scope, index, total, chunk).await {
-            Ok(()) => return Ok(n),
+            Ok(()) => return Ok(()),
             Err(e) => last_err = Some(e),
         }
     }
@@ -491,10 +492,8 @@ async fn post_chunk(
     chunk: Vec<u8>,
 ) -> Result<()> {
     let url = chunk_url_for(base, token, scope, index);
-    let resp = client
-        .post(&url)
+    let resp = payload_headers(client.post(&url), scope, total)
         .header("Content-Type", "application/octet-stream")
-        .header(TOTAL_CHUNKS_HEADER, total)
         .body(chunk)
         .send()
         .await
@@ -507,7 +506,8 @@ async fn post_chunk(
     Ok(())
 }
 
-async fn commit(client: &reqwest::Client, base: &str, token: &str) -> Result<String> {
+async fn commit(client: &reqwest::Client, base: &str, token: &str) -> Result<(String, Option<CommitTimings>)> {
+    crate::live::status("Loading the image on the server");
     let url = commit_url(base, token);
     let resp = client.post(&url).send().await.context("commit request failed")?;
     let status = resp.status();
@@ -516,10 +516,11 @@ async fn commit(client: &reqwest::Client, base: &str, token: &str) -> Result<Str
     if !status.is_success() {
         anyhow::bail!("commit failed ({status}): {}", v["error"].as_str().unwrap_or(&body));
     }
-    v["image_id"]
+    let image_id = v["image_id"]
         .as_str()
-        .map(|s| s.to_string())
-        .with_context(|| format!("missing image_id in commit response (status {status}, body: {body})"))
+        .with_context(|| format!("missing image_id in commit response (status {status}, body: {body})"))?;
+    let timings = v.get("timings").and_then(|t| serde_json::from_value(t.clone()).ok());
+    Ok((image_id.to_string(), timings))
 }
 
 /// Finalize one uploaded artifact (server verifies it and stores the blob).
@@ -533,4 +534,31 @@ async fn commit_blob(client: &reqwest::Client, base: &str, token: &str, scope: S
         anyhow::bail!("artifact commit failed ({status}): {}", v["error"].as_str().unwrap_or(&body));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_count_follows_the_number() {
+        assert_eq!([0, 1, 2].map(layer_count), ["0 layers", "1 layer", "2 layers"]);
+    }
+
+    #[test]
+    fn sent_describes_server_steps_only_when_reported() {
+        let transfer = Duration::from_millis(1240);
+        assert_eq!(Sent { bytes: 1, transfer, load: None }.describe(), None);
+
+        let load = CommitTimings { unpack_ms: 12, export_ms: 2100, rebuild_ms: 400, load_ms: 2000 };
+        assert_eq!(
+            Sent { bytes: 1, transfer, load: Some(load) }.describe().unwrap(),
+            "sent in 1.2s, loaded on the server in 4.5s (export 2.1s, rebuild 0.4s, load 2.0s)"
+        );
+        let load = CommitTimings { load_ms: 3000, ..Default::default() };
+        assert_eq!(
+            Sent { bytes: 1, transfer, load: Some(load) }.describe().unwrap(),
+            "sent in 1.2s, loaded on the server in 3.0s"
+        );
+    }
 }
