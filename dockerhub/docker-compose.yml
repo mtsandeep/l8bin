@@ -1,6 +1,6 @@
 services:
   orchestrator:
-    image: mtsandeep/l8bin:${L8B_VERSION:-v0.5.5-beta.4}-orchestrator
+    image: mtsandeep/l8bin:${L8B_VERSION:-v0.5.5-beta.5}-orchestrator
     container_name: litebin-orchestrator
     restart: unless-stopped
     logging:
@@ -25,7 +25,7 @@ services:
       - litebin-network
 
   dashboard:
-    image: mtsandeep/l8bin:${L8B_VERSION:-v0.5.5-beta.4}-dashboard
+    image: mtsandeep/l8bin:${L8B_VERSION:-v0.5.5-beta.5}-dashboard
     container_name: litebin-dashboard
     restart: unless-stopped
     logging:
