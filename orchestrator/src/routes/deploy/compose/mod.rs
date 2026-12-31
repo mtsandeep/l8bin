@@ -208,6 +208,7 @@ pub async fn deploy_compose(
     let now = chrono::Utc::now().timestamp();
 
     let p = persist_compose_deploy(&state, &user_id, &form, &mut v, now).await?;
+    crate::https::prepare(&state, &form.project_id, None).await;
 
     // First-deploy staging: prepare compose + runtime .env, do not start containers.
     if v.stage_only {

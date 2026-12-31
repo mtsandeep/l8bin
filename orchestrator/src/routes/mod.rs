@@ -13,6 +13,7 @@ pub mod github;
 pub mod global_settings;
 pub mod health;
 pub mod heartbeat;
+pub mod https;
 pub mod images;
 pub mod imports;
 pub mod manage;

@@ -20,7 +20,7 @@ Route groups in [`orchestrator/src/app.rs`](../../orchestrator/src/app.rs) — s
 
 | Scope | Allows | Routes |
 |---|---|---|
-| `read` | see state | GET `/projects`, `/projects/{id}`, `/stats`, `/logs`, `/deploy-logs`, `/disk-usage`, `/env` (masked only), `/nodes`, `/meta`, `/whoami` |
+| `read` | see state | GET `/projects`, `/projects/{id}`, `/stats`, `/logs`, `/deploy-logs`, `/https`, `/disk-usage`, `/env` (masked only), `/nodes`, `/meta`, `/whoami` |
 | `deploy` | + ship code | `/deploy` POST/PUT, `/deploy/compose`, `/compose/validate`, `/images/*` |
 | `manage` | + operate apps | PUT `/env`, stop/start/recreate, service start/stop/restart, project + service settings, routes, capabilities |
 | `admin` | + destructive/platform | project delete, volume deletes, node lifecycle, global settings + DNS/domain ops, system stats, scan |

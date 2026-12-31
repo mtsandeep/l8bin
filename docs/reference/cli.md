@@ -201,6 +201,7 @@ $ l8b ship
 
   :: Wrote l8b.toml — future ships default to this project
   🌐 Live at: https://my-app.l8b.in
+  ✔ HTTPS ready
 
   💡 Use this token to redeploy from CI/CD:
      L8B_TOKEN=a1b2c3d4... l8b deploy --project my-app --port 3000
@@ -339,6 +340,8 @@ stdout with progress suppressed:
 ```json
 {"ok": true, "project_id": "myapp", "status": "running", "url": "https://myapp.example.com"}
 ```
+
+`deploy` also reports `https`: `ready`, `pending` (still being set up), `dns` (the address doesn't point to the server yet) or `failed`. It is left out for background projects and on servers that don't report it. See [HTTPS](../topics/ship.md#https).
 
 Failures print `{"ok": false, "error": {"message": "...", "hint": "<recovery command>"}}` and exit 1. `status --wait` and `--healthy` exit non-zero when the project isn't up — designed for scripts and coding agents.
 

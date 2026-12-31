@@ -203,6 +203,9 @@ pub(super) async fn build_and_deploy(
         push_reg: push_reg.as_ref(),
         ci_mode: false,
     };
+    if !is_background {
+        crate::https::begin(client, server, project_id, selected_node.as_deref());
+    }
     let board = Board::open(&[project_id.to_string()], !opts.verbose);
     let delivered = async {
         let build_started = std::time::Instant::now();
@@ -422,6 +425,9 @@ async fn deploy_compose(
         super::flow::maybe_update_runtime_env(client, server, project_id, Some(compose_files)).await?;
     }
 
+    if !is_background {
+        crate::https::begin(client, server, project_id, node_id);
+    }
     print_building_services(&build_infos);
 
     let upload_mode = resolve_upload_mode(nodes, node_id, false, upload_flag);
@@ -586,6 +592,9 @@ pub async fn deploy_compose_noninteractive(
     };
 
     print_compose_build_summary(&compose, &build_infos);
+    if !opts.is_background {
+        crate::https::begin(client, server, project_id, opts.node_id.as_deref());
+    }
     print_building_services(&build_infos);
 
     let root_env_paths = super::env::resolve_env_files(project_dir, &opts.env_source, false, true)?;

@@ -419,6 +419,8 @@ pub(super) async fn execute_deploy(
         tracing::warn!(project_id = %payload.project_id, error = %e, "deploy: failed to persist node_id");
     }
 
+    crate::https::prepare(&state, &payload.project_id, None).await;
+
     // Apply optional runtime env vars before staging or starting containers.
     if let Some(ref env) = payload.env {
         crate::routes::env::apply_deploy_env(&state, &payload.project_id, &node_id, env).await?;

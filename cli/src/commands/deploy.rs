@@ -11,6 +11,7 @@ use crate::build;
 use crate::ci::CiMode;
 use crate::config;
 use crate::deploy as deploy_cmd;
+use crate::https;
 use crate::out::Out;
 use crate::project_config;
 use crate::ship;
@@ -23,6 +24,9 @@ struct DeployOutcome {
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
+    /// ready, pending, dns or failed. Absent when there is no HTTPS to set up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    https: Option<&'static str>,
     background: bool,
     duration_secs: u64,
 }
@@ -30,13 +34,17 @@ struct DeployOutcome {
 /// Report a finished (or still-in-progress) deploy: JSON payload in --json mode,
 /// human lines otherwise. `deploying` after the poll timeout is not an error —
 /// agents read the `status` field.
-fn finish_deploy(
+#[allow(clippy::too_many_arguments)]
+async fn finish_deploy(
+    client: &reqwest::Client,
+    server: &str,
     out: &Out,
     project: &str,
     final_status: Option<ProjectStatus>,
     url: Option<String>,
     background: bool,
     started: std::time::Instant,
+    https_max: std::time::Duration,
 ) -> Result<()> {
     let duration = started.elapsed().as_secs();
     let status_label = match final_status {
@@ -51,18 +59,29 @@ fn finish_deploy(
         Some(ProjectStatus::Unconfigured) => "staged",
         _ => "deploying",
     };
+    let https = if status_label == "running" && url.is_some() && !background {
+        https::wait(client, server, project, https_max, out.json).await
+    } else {
+        None
+    };
 
     out.ok(&DeployOutcome {
         project_id: project.to_string(),
         status: status_label.to_string(),
         url: url.clone(),
+        https: https.as_ref().map(https::Https::label),
         background,
         duration_secs: duration,
     });
 
     match status_label {
         "running" => match (&url, background) {
-            (Some(u), false) => out.note(&format!("Deployed! {u}")),
+            (Some(u), false) => {
+                out.note(&format!("Deployed! {u}"));
+                for line in https.iter().flat_map(https::Https::lines) {
+                    out.note(&line);
+                }
+            }
             _ => out.note("Deployed! No managed URL (background project)."),
         },
         "stopped" => out.note("Deployed, but the project is now stopped."),
@@ -304,14 +323,36 @@ pub(crate) async fn run(
             } else {
                 Some(auth::project_public_url(&client, &server, &project).await)
             };
-            finish_deploy(out, &project, final_status, url, effective_background, started)?;
+            finish_deploy(
+                &client,
+                &server,
+                out,
+                &project,
+                final_status,
+                url,
+                effective_background,
+                started,
+                https::WAIT_MAX,
+            )
+            .await?;
         } else {
             // Deferred: the deploy staged synchronously — nothing to poll.
             out.note(&format!(
                 "Staged without granting: {}. Grant them (Settings → Capabilities), then start the project.",
                 outcome.deferred_capabilities.join(", ")
             ));
-            finish_deploy(out, &project, Some(ProjectStatus::Unconfigured), None, effective_background, started)?;
+            finish_deploy(
+                &client,
+                &server,
+                out,
+                &project,
+                Some(ProjectStatus::Unconfigured),
+                None,
+                effective_background,
+                started,
+                https::WAIT_MAX,
+            )
+            .await?;
             // Staged without granting: the start stays blocked, but the env
             // can land now so the grant-then-start flow sees it.
             if !env_pushed_early {
@@ -370,6 +411,9 @@ pub(crate) async fn run(
 
             let env_files = ship::resolve_env_files(&path, &env_source, false, ci_mode.enabled)?;
             let build_env = build::BuildEnv { context_files: env_files, external_files: Vec::new() };
+            if !effective_background {
+                https::begin(&client, &server, &project, effective_node.as_deref());
+            }
             let built = build::build_project(
                 &path,
                 dockerfile.as_deref(),
@@ -434,6 +478,8 @@ pub(crate) async fn run(
             out.note("Wrote l8b.toml — future deploys reuse this project automatically.");
         }
 
+        // The env push still restarts the app below, so don't hold it up.
+        let https_max = if env_file.is_some() { std::time::Duration::ZERO } else { https::WAIT_MAX };
         if response.status == ProjectStatus::Deploying {
             // Poll for completion (2 min timeout, non-interactive)
             let final_status = status::poll_project_status(&client, &server, &project, 120, out.json).await?;
@@ -442,7 +488,8 @@ pub(crate) async fn run(
             } else {
                 Some(auth::project_public_url_with(&client, &server, &project, response.custom_domain.as_deref()).await)
             };
-            finish_deploy(out, &project, final_status, url, effective_background, started)?;
+            finish_deploy(&client, &server, out, &project, final_status, url, effective_background, started, https_max)
+                .await?;
             apply_env_file(&client, &server, &project, env_file.as_ref(), out).await?;
         } else {
             let final_status = Some(response.status);
@@ -451,7 +498,8 @@ pub(crate) async fn run(
             } else {
                 Some(auth::project_public_url_with(&client, &server, &project, response.custom_domain.as_deref()).await)
             };
-            finish_deploy(out, &project, final_status, url, effective_background, started)?;
+            finish_deploy(&client, &server, out, &project, final_status, url, effective_background, started, https_max)
+                .await?;
             apply_env_file(&client, &server, &project, env_file.as_ref(), out).await?;
         }
 

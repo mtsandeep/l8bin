@@ -15,6 +15,7 @@ mod demo;
 mod dns_ledger;
 mod dns_sidecar;
 mod github;
+mod https;
 mod nodes;
 mod openapi;
 mod platform;
@@ -71,6 +72,8 @@ pub struct AppState {
     pub port_mismatches: Arc<DashMap<String, (u16, Vec<u16>)>>,
     // In-memory deploy log buffers (project_id -> log lines)
     pub deploy_logs: Arc<DashMap<String, std::sync::Mutex<Vec<String>>>>,
+    /// Certificate status per host.
+    pub https_checks: https::HttpsChecks,
     /// In-flight platform domain change jobs (job_id -> job).
     pub domain_jobs: Arc<DashMap<String, platform::DomainJob>>,
     /// Export bundle jobs (job_id -> job); artifacts live in the exports folder.
@@ -440,6 +443,7 @@ async fn main() -> anyhow::Result<()> {
         multi_svc_health_check: Arc::new(DashMap::new()),
         port_mismatches: Arc::new(DashMap::new()),
         deploy_logs: Arc::new(DashMap::new()),
+        https_checks: Arc::new(DashMap::new()),
         domain_jobs: Arc::new(DashMap::new()),
         export_jobs: Arc::new(DashMap::new()),
         upload_store: Arc::new(litebin_common::upload::UploadStore::new(

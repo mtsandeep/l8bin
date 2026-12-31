@@ -9,6 +9,7 @@ mod config;
 mod deploy;
 mod fs;
 mod http;
+mod https;
 mod live;
 mod mcp;
 mod mise;

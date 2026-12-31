@@ -25,6 +25,8 @@ pub async fn stop_project_route(State(state): State<AppState>, Path(project_id):
 
 /// `POST /projects/{id}/start`
 pub async fn start_project_route(State(state): State<AppState>, Path(project_id): Path<String>) -> Response {
+    // DNS or the domain may have changed since the deploy was staged.
+    crate::https::prepare(&state, &project_id, None).await;
     start_project(State(state), Path(project_id)).await.into_response()
 }
 

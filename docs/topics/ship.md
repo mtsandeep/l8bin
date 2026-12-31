@@ -121,6 +121,24 @@ The build and upload times can add up to more than the total, because one servic
 
 Pass `--verbose` to print every step on its own line instead: how many layers the server already had, what was compressed and sent, and how long the export, transfer and load on the server took. Use it to see why a deploy is slow, or to keep a log. The same full output appears when it is redirected to a file, and for a service that fails.
 
+### HTTPS
+
+LiteBin starts getting the app's HTTPS certificate when the build begins, so it is usually ready before the first visit. `ship` and `deploy` show the result under the live URL:
+
+```
+  🌐 Live at: https://myapp.example.com
+  ✔ HTTPS ready
+```
+
+- **Not ready yet** — the CLI waits up to a minute, then says HTTPS is still being set up. The app is already live, and HTTPS follows by itself.
+- **DNS doesn't point to the server** — nothing is requested, and the CLI shows the A record to add.
+- **You cancel** — cancelling at the menus requests nothing. If you cancel later, the certificate is kept and used by the next deploy.
+- **Redeploys** use the certificate they have.
+
+Only the main address is prepared: the custom domain if one is set, otherwise `myapp.example.com`. Aliases and addresses of other services get their certificate on the first visit. So does a custom domain behind a CDN proxy, such as Cloudflare's orange cloud. HTTPS never delays or fails the deploy itself. After a failed request, LiteBin waits 30 minutes before it asks early again, because Let's Encrypt limits failed attempts.
+
+The first `l8b deploy` of a new project and deploys from the dashboard start this when the server receives the deploy.
+
 ## Credentials
 
 Ship talks to one server per run. When stored credentials are rejected (expired token, revoked session), it offers to fix it inline:

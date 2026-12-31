@@ -90,6 +90,7 @@ async fn live_orchestrator_state() -> anyhow::Result<AppState> {
         multi_svc_health_check: Arc::new(DashMap::new()),
         port_mismatches: Arc::new(DashMap::new()),
         deploy_logs: Arc::new(DashMap::new()),
+        https_checks: Arc::new(DashMap::new()),
         domain_jobs: Arc::new(DashMap::new()),
         export_jobs: Arc::new(DashMap::new()),
         destination_health: Arc::new(std::sync::RwLock::new(None)),

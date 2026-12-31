@@ -197,6 +197,7 @@ pub(crate) async fn build_test_state(config: Config) -> (AppState, SqlitePool) {
         multi_svc_health_check: Arc::new(DashMap::new()),
         port_mismatches: Arc::new(DashMap::new()),
         deploy_logs: Arc::new(DashMap::new()),
+        https_checks: Arc::new(DashMap::new()),
         domain_jobs: Arc::new(DashMap::new()),
         export_jobs: Arc::new(DashMap::new()),
         destination_health: Arc::new(std::sync::RwLock::new(None)),
@@ -267,6 +268,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/projects/{id}/stats", get(routes::stats::project_stats))
         .route("/projects/{id}/logs", get(routes::stats::project_logs))
         .route("/projects/{id}/deploy-logs", get(routes::stats::deploy_logs))
+        .route("/projects/{id}/https", get(routes::https::project_https))
         .route("/projects/{id}/env", get(routes::env::get_project_env))
         .route("/nodes", get(routes::nodes::list_nodes))
         .route("/nodes/{id}/layers", get(routes::nodes::node_layers))
@@ -326,6 +328,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/deploy", post(routes::deploy::single::deploy_create))
         .route("/deploy", put(routes::deploy::single::deploy_update))
         .route("/deploy/compose", post(routes::deploy::compose::deploy_compose))
+        .route("/projects/{id}/https", post(routes::https::prepare_project_https))
         .route("/images/upload", post(routes::images::upload_image))
         .route("/images/upload-target", post(routes::images::upload_target))
         .route(&litebin_common::upload::master_status_route(), get(routes::images::chunk_status))

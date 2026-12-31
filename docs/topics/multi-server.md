@@ -68,7 +68,7 @@ User → Cloudflare (per-project A record) → Agent IP → Agent Caddy → Cont
 ```
 
 - DNS: Per-project A records managed via Cloudflare API (automatic)
-- Agent Caddy handles TLS via on-demand cert provisioning (Caddy auto-provisions certs via Let's Encrypt on first request, with permission check via `/internal/caddy-ask`)
+- Agent Caddy handles TLS via on-demand cert provisioning (Caddy auto-provisions certs via Let's Encrypt, with permission check via `/internal/caddy-ask`). A deploy requests the certificate ahead of the first visit: at the build for an app already on the agent, and once the server receives the deploy for a new one. A new custom domain follows when the app runs
 - Master bandwidth: zero for app traffic
 - Works even if master goes down (agent serves from persisted config)
 

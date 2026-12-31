@@ -260,15 +260,23 @@ async fn deploy_existing(
         ship_opts,
     )
     .await?;
-    print_deploy_result(url.as_deref(), project.is_background, Some(&timer));
+    print_deploy_result(client, server, &project.id, url.as_deref(), project.is_background, &timer).await;
     Ok(())
 }
 
-fn print_deploy_result(url: Option<&str>, is_background: bool, timer: Option<&ShipTimer>) {
+async fn print_deploy_result(
+    client: &reqwest::Client,
+    server: &str,
+    project_id: &str,
+    url: Option<&str>,
+    is_background: bool,
+    timer: &ShipTimer,
+) {
     if let Some(url) = url {
-        print_live_url(url, timer);
+        let https = crate::https::wait(client, server, project_id, crate::https::WAIT_MAX, false).await;
+        print_live_url(url, https.as_ref(), Some(timer));
     } else if is_background {
-        print_no_managed_url(timer);
+        print_no_managed_url(Some(timer));
     }
 }
 
@@ -293,15 +301,12 @@ async fn resume_existing(client: &reqwest::Client, server: &str, project: &Proje
     .await?;
     timer.finish();
     if started {
-        if project.is_background {
-            print_no_managed_url(Some(&timer));
-        } else {
-            let live_url = match project.custom_domain.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-                Some(d) => format!("https://{d}"),
-                None => auth::project_live_url(&project.id, &auth::fetch_platform_domain(client, server).await),
-            };
-            print_live_url(&live_url, Some(&timer));
-        }
+        let live_url = match project.custom_domain.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            _ if project.is_background => None,
+            Some(d) => Some(format!("https://{d}")),
+            None => Some(auth::project_live_url(&project.id, &auth::fetch_platform_domain(client, server).await)),
+        };
+        print_deploy_result(client, server, &project.id, live_url.as_deref(), project.is_background, &timer).await;
     }
     Ok(())
 }
@@ -388,7 +393,7 @@ async fn new_project_flow(
     )
     .await?;
 
-    print_deploy_result(url.as_deref(), is_background, Some(&timer));
+    print_deploy_result(client, server, &name, url.as_deref(), is_background, &timer).await;
     if let Some(token) = minted_token {
         println!("  {} Use this token to redeploy from CI/CD:", "💡".dimmed());
         println!("  {}", format!("L8B_TOKEN={token} l8b deploy --project {name}").dimmed());

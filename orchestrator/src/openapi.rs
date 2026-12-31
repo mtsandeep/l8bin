@@ -44,6 +44,8 @@ use utoipa::OpenApi;
         crate::routes::projects::get_project,
         crate::routes::projects::get_project_compose,
         crate::routes::projects::list_projects,
+        crate::routes::https::project_https,
+        crate::routes::https::prepare_project_https,
         crate::routes::projects::list_routes,
         crate::routes::projects::create_route,
         crate::routes::projects::delete_route,
@@ -252,6 +254,9 @@ use utoipa::OpenApi;
             crate::routes::device_auth::DeviceTokenResponse,
             // Projects
             crate::routes::projects::CreateProjectRequest,
+            crate::https::HttpsResponse,
+            crate::routes::https::PrepareHttpsRequest,
+            crate::https::HttpsStatus,
             crate::routes::projects::ProjectResponse,
             crate::routes::projects::PortMismatch,
             crate::routes::projects::CreateRouteRequest,

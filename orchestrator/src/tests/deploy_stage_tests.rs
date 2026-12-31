@@ -230,3 +230,18 @@ async fn compose_project_rejects_single_image_redeploy() {
     resp.assert_status(StatusCode::CONFLICT);
     cleanup_project_dir(project_id);
 }
+
+/// Only a login or this project's own deploy token may start a certificate request.
+#[tokio::test]
+async fn preparing_https_needs_a_login() {
+    let (server, _db) = logged_in_server_with_db("httpsuser").await;
+    server.post("/projects").json(&json!({"id": "https-1"})).await.assert_status(StatusCode::CREATED);
+
+    // Test servers run on localhost, where there is no certificate to get.
+    server.post("/projects/https-1/https").json(&json!({"node_id": "local"})).await.assert_status(StatusCode::ACCEPTED);
+    let body: Value = server.get("/projects/https-1/https").await.json();
+    assert_eq!(body, json!({"host": null, "status": "none"}));
+
+    server.post("/auth/logout").await;
+    server.post("/projects/https-1/https").json(&json!({})).await.assert_status(StatusCode::UNAUTHORIZED);
+}

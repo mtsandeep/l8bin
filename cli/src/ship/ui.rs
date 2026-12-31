@@ -320,9 +320,12 @@ fn print_elapsed_line(timer: Option<&ShipTimer>) {
     }
 }
 
-pub(super) fn print_live_url(url: &str, timer: Option<&ShipTimer>) {
+pub(super) fn print_live_url(url: &str, https: Option<&crate::https::Https>, timer: Option<&ShipTimer>) {
     println!();
     println!("  {} Live at: {}", "🌐".dimmed(), url.green().bold());
+    for line in https.iter().flat_map(|https| https.lines()) {
+        println!("  {line}");
+    }
     print_elapsed_line(timer);
     println!();
 }
