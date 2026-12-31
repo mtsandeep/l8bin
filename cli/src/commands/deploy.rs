@@ -279,6 +279,7 @@ pub(crate) async fn run(
                 stage_only: stage_for_env,
                 force_build: build,
                 force_pull: pull,
+                auto_stop_enabled: if no_auto_stop { Some(false) } else { None },
             },
             platform.as_deref(),
         )

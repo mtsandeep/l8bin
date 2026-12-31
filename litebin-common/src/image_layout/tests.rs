@@ -273,11 +273,11 @@ fn gzipped_oci_hydrate_and_partial_tar_matches_diff_ids() {
     std::fs::copy(&assets.manifest_path, blobstore.join(manifest_hex)).unwrap();
 
     // 3. Server detects missing diffIDs in blobstore and hydrates them from local docker save.
-    let missing = missing_layer_diff_ids(&blobstore, &assets.image_id).unwrap();
+    let missing = missing_layer_diff_ids(&blobstore, &assets.manifest_digest).unwrap();
     assert_eq!(missing.len(), 2);
     let wanted: std::collections::HashSet<String> = missing.into_iter().collect();
     extract_layers_from_save_tar(&save, &wanted, &blobstore).unwrap();
-    assert!(missing_layer_diff_ids(&blobstore, &assets.image_id).unwrap().is_empty());
+    assert!(missing_layer_diff_ids(&blobstore, &assets.manifest_digest).unwrap().is_empty());
 
     // 4. Server builds the loadable tar: manifest.json and OCI ImageManifest both point to diffIDs.
     let out = dir.join("load.tar");
@@ -392,4 +392,27 @@ fn stream_capture_error_cleans_up_created_blobs() {
     let blobs: Vec<_> = std::fs::read_dir(images.join(OCI_BLOBS_DIR)).unwrap().flatten().collect();
     assert!(blobs.is_empty(), "failed stream capture must clean up newly created blobs");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn full_tar_is_tagged_and_named_by_the_manifest_the_server_looks_for() {
+    let dir = tmp();
+    let save = dir.join("save.tar");
+    legacy_save_tar(&save, &[layer_tar("base"), layer_tar("app")]);
+    let assets = prepare_upload_assets(&save, &dir.join("assets")).unwrap();
+    let (first, second) = (dir.join("1.tar.gz"), dir.join("2.tar.gz"));
+    assets.write_full_tar_gz("l8b/app-web", &first).unwrap();
+    assets.write_full_tar_gz("l8b/app-web", &second).unwrap();
+    assert_eq!(hash_file(&first).unwrap(), hash_file(&second).unwrap(), "a rerun can resume");
+
+    let tar = dir.join("full.tar");
+    let mut plain = flate2::read::GzDecoder::new(std::fs::File::open(&first).unwrap());
+    std::io::copy(&mut plain, &mut std::fs::File::create(&tar).unwrap()).unwrap();
+    let index: ImageIndex = serde_json::from_slice(&read_tar_member(&tar, OCI_INDEX_FILE).unwrap().unwrap()).unwrap();
+    assert_eq!(index.manifests[0].digest, assets.manifest_digest);
+    assert_eq!(index.manifests[0].annotations["io.containerd.image.name"], "docker.io/l8b/app-web:latest");
+    let docker: serde_json::Value =
+        serde_json::from_slice(&read_tar_member(&tar, OCI_MANIFEST_FILE).unwrap().unwrap()).unwrap();
+    assert_eq!(docker[0]["RepoTags"], serde_json::json!(["l8b/app-web:latest"]));
+    let _ = std::fs::remove_dir_all(&dir);
 }

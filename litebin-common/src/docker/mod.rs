@@ -11,6 +11,7 @@ use crate::sync;
 mod backup;
 mod container;
 mod image;
+pub(crate) use image::split_repo_tag;
 mod scan;
 mod transfer;
 

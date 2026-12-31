@@ -481,6 +481,8 @@ async fn deploy_compose(
         &capability_choice.deferred,
         capability_choice.strip_host_ports,
         force_pull,
+        // Ship has no sleep options: a redeploy keeps what the project has.
+        None,
     )
     .await?;
     timer.add_start(start_started.elapsed());
@@ -636,6 +638,7 @@ pub async fn deploy_compose_noninteractive(
         &capability_choice.deferred,
         capability_choice.strip_host_ports,
         opts.force_pull,
+        opts.auto_stop_enabled,
     )
     .await?;
 

@@ -321,19 +321,44 @@ pub fn capture_image_stream_sync(
 /// Pack one stored image as a `docker load`-able bundle entry tar (OCI layout files +
 /// docker-compat `manifest.json`), holding only that image's blobs.
 pub fn write_image_bundle_tar(images_root: &Path, manifest_digest: &str, out_path: &Path) -> anyhow::Result<()> {
-    write_oci_tar(&images_root.join(OCI_BLOBS_DIR), manifest_digest, out_path, false)
+    write_oci_tar(&images_root.join(OCI_BLOBS_DIR), manifest_digest, None, std::fs::File::create(out_path)?, false)?;
+    Ok(())
+}
+
+/// Write one stored image as a gzipped `docker load`-able tar tagged `image_ref`.
+///
+/// Unlike `docker save`, which names a Dockerfile build by an index that changes on every
+/// build, the containerd image store then knows the image by its manifest digest.
+pub fn write_tagged_image_tar_gz(
+    images_root: &Path,
+    manifest_digest: &str,
+    image_ref: &str,
+    out_path: &Path,
+) -> anyhow::Result<()> {
+    let out = std::io::BufWriter::new(std::fs::File::create(out_path)?);
+    let gz = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+    let gz = write_oci_tar(&images_root.join(OCI_BLOBS_DIR), manifest_digest, Some(image_ref), gz, false)?;
+    gz.finish()?.flush()?;
+    Ok(())
 }
 
 /// Build a `docker load`-able tar from `blobs_dir` (either an OCI layout root or a flat
-/// blobstore) holding the config, OCI manifest, and available layer blobs. Callers
-/// targeting `docker load` hydrate any cached layers from the node's Docker store first.
+/// blobstore) holding the config, OCI manifest, and available layer blobs. Layers that are
+/// not there are still named, for a Docker store that already has them.
 pub fn write_partial_image_tar(blobs_dir: &Path, manifest_digest: &str, out_path: &Path) -> anyhow::Result<()> {
     let oci_blobs = blobs_dir.join(OCI_BLOBS_DIR);
     let blobs = if oci_blobs.is_dir() { oci_blobs } else { blobs_dir.to_path_buf() };
-    write_oci_tar(&blobs, manifest_digest, out_path, true)
+    write_oci_tar(&blobs, manifest_digest, None, std::fs::File::create(out_path)?, true)?;
+    Ok(())
 }
 
-fn write_oci_tar(blobs: &Path, manifest_digest: &str, out_path: &Path, allow_missing: bool) -> anyhow::Result<()> {
+fn write_oci_tar<W: Write>(
+    blobs: &Path,
+    manifest_digest: &str,
+    image_ref: Option<&str>,
+    out: W,
+    allow_missing: bool,
+) -> anyhow::Result<W> {
     let manifest_hex = require_sha256(manifest_digest, "manifest")?;
     let manifest_bytes = std::fs::read(blobs.join(manifest_hex))?;
     let mut manifest: ImageManifest = serde_json::from_slice(&manifest_bytes)?;
@@ -371,6 +396,15 @@ fn write_oci_tar(blobs: &Path, manifest_digest: &str, out_path: &Path, allow_mis
     } else {
         (manifest_digest.to_string(), manifest_hex.to_string(), manifest_bytes)
     };
+    let image_ref = image_ref.map(|r| {
+        let (repo, tag) = crate::docker::split_repo_tag(r);
+        format!("{repo}:{tag}")
+    });
+    // containerd reads the tag from the index, the older store from `manifest.json`.
+    let mut annotations = BTreeMap::new();
+    if let Some(image_ref) = &image_ref {
+        annotations.insert("io.containerd.image.name".to_string(), format!("docker.io/{image_ref}"));
+    }
     let index = ImageIndex {
         schema_version: 2,
         media_type: MEDIA_TYPE_INDEX.to_string(),
@@ -378,17 +412,17 @@ fn write_oci_tar(blobs: &Path, manifest_digest: &str, out_path: &Path, allow_mis
             media_type: MEDIA_TYPE_MANIFEST.to_string(),
             digest: effective_digest,
             size: effective_bytes.len() as u64,
-            annotations: BTreeMap::new(),
+            annotations,
         }],
     };
     let compat_layers: Vec<String> = layer_hexes.iter().map(|(h, _)| format!("{OCI_BLOBS_DIR}/{h}")).collect();
     let docker_manifest = serde_json::json!([{
         "Config": format!("{OCI_BLOBS_DIR}/{config_hex}"),
-        "RepoTags": serde_json::Value::Null,
+        "RepoTags": image_ref.map(|r| vec![r]),
         "Layers": compat_layers,
     }]);
 
-    let mut builder = tar::Builder::new(std::fs::File::create(out_path)?);
+    let mut builder = tar::Builder::new(out);
     builder.sparse(false);
     append_bytes(&mut builder, OCI_LAYOUT_FILE, OCI_LAYOUT_JSON.as_bytes())?;
     append_bytes(&mut builder, OCI_INDEX_FILE, &serde_json::to_vec(&index)?)?;
@@ -400,19 +434,24 @@ fn write_oci_tar(blobs: &Path, manifest_digest: &str, out_path: &Path, allow_mis
             append_blob(&mut builder, blobs, hex)?;
         }
     }
-    builder.finish()?;
-    Ok(())
+    Ok(builder.into_inner()?)
 }
 
-/// Return any layer `diffID`s from `config_digest` that are not yet present in `blobstore`.
-pub fn missing_layer_diff_ids(blobstore: &Path, config_digest: &str) -> anyhow::Result<Vec<String>> {
-    let config_hex = require_sha256(config_digest, "config")?;
+/// Return the image's layer `diffID`s that `blobstore` holds neither uncompressed nor as the
+/// blob its manifest names.
+pub fn missing_layer_diff_ids(blobstore: &Path, manifest_digest: &str) -> anyhow::Result<Vec<String>> {
+    let manifest_hex = require_sha256(manifest_digest, "manifest")?;
+    let manifest: ImageManifest = serde_json::from_slice(&std::fs::read(blobstore.join(manifest_hex))?)?;
+    let config_hex = require_sha256(&manifest.config.digest, "config")?;
     let config: ImageConfig = serde_json::from_slice(&std::fs::read(blobstore.join(config_hex))?)?;
+    let stored = |digest: &str| digest.strip_prefix("sha256:").is_some_and(|hex| blobstore.join(hex).exists());
     Ok(config
         .rootfs
         .diff_ids
         .into_iter()
-        .filter(|id| id.strip_prefix("sha256:").is_some_and(|hex| !blobstore.join(hex).exists()))
+        .enumerate()
+        .filter(|(i, id)| !stored(id) && !manifest.layers.get(*i).is_some_and(|layer| stored(&layer.digest)))
+        .map(|(_, id)| id)
         .collect())
 }
 
@@ -458,7 +497,7 @@ pub fn extract_layers_from_save_tar(
     Ok(())
 }
 
-fn append_bytes(builder: &mut tar::Builder<std::fs::File>, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+fn append_bytes<W: Write>(builder: &mut tar::Builder<W>, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
     header.set_mode(0o644);
@@ -467,8 +506,14 @@ fn append_bytes(builder: &mut tar::Builder<std::fs::File>, name: &str, bytes: &[
     Ok(())
 }
 
-fn append_blob(builder: &mut tar::Builder<std::fs::File>, blobs: &Path, hex: &str) -> anyhow::Result<()> {
-    builder.append_path_with_name(blobs.join(hex), format!("{OCI_BLOBS_DIR}/{hex}"))?;
+/// Fixed header fields, so the same image always gives the same tar and an upload can resume.
+fn append_blob<W: Write>(builder: &mut tar::Builder<W>, blobs: &Path, hex: &str) -> anyhow::Result<()> {
+    let file = std::fs::File::open(blobs.join(hex))?;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(file.metadata()?.len());
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, format!("{OCI_BLOBS_DIR}/{hex}"), file)?;
     Ok(())
 }
 

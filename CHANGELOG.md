@@ -51,6 +51,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Unchanged images are skipped on Docker 29** — `l8b ship` and `l8b deploy` no longer send and load an image the server already has, and a changed one loads without exporting its old layers first (update the CLI, server and agents).
+- **`l8b deploy --no-auto-stop` works for Compose apps** — the flag was ignored.
+- **Deploying or deleting an app no longer drops open connections** — a delete could lose its own reply, depending on the app's name. Needs Docker 28 or newer, now the recommended version.
 - **Interrupted and long uploads** — partial uploads no longer mix with the next build, and the 90-minute limit counts from the last chunk. Older CLIs can no longer resume an upload by running again.
 - **App containers can no longer reach Caddy's admin API** — the unauthenticated API moved from port 2019, open to every container on a shared network, to a Unix socket only Caddy and the orchestrator/agent mount. Existing masters switch when the update's `docker-compose.yml` change is accepted, agents on their next update; until then a startup warning says so. Host port 2019 is no longer reserved, so apps with raw ports can publish it.
 - **Direct container calls can no longer bypass login rate limits or spoof waker `Host` headers** — the orchestrator persists a random `X-LiteBin-Proxy` secret in the `settings` table and configures Caddy to overwrite it on every route targeting the orchestrator; `proxy_url()` strips it before forwarding requests upstream so app containers never receive it. `X-Forwarded-For` is trusted for auth/device rate limiting only when the header matches, falling back to the TCP peer IP otherwise, and direct non-platform `Host` requests to the waker are rejected with `403`.

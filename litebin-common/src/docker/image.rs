@@ -25,9 +25,12 @@ fn default_tag(image: &str) -> String {
     if image.contains(':') && !image.starts_with("sha256:") { image.to_string() } else { format!("{image}:latest") }
 }
 
+/// Below the default of 0, so the LiteBin network stays the gateway.
+const PROJECT_NETWORK_GW_PRIORITY: i64 = -1;
+
 /// Split `repo[:tag]` into (repo, tag); bare refs default to `latest`.
 /// A colon whose right side contains `/` is a registry host port, not a tag.
-fn split_repo_tag(image_ref: &str) -> (&str, &str) {
+pub(crate) fn split_repo_tag(image_ref: &str) -> (&str, &str) {
     match image_ref.rsplit_once(':') {
         Some((repo, tag)) if !tag.contains('/') => (repo, tag),
         _ => (image_ref, "latest"),
@@ -71,6 +74,7 @@ impl DockerManager {
     /// This ensures the orchestrator can proxy to multi-service containers after a restart.
     /// Does not join `*-docker-observe` networks (those stay private to observation workloads).
     pub async fn connect_to_project_networks(&self, container_name: &str) {
+        self.leave_gateway_networks(container_name).await;
         match self.docker.list_networks(None).await {
             Ok(networks) => {
                 for net in networks {
@@ -83,6 +87,23 @@ impl DockerManager {
                 }
             }
             Err(e) => tracing::warn!(error = %e, "failed to list networks"),
+        }
+    }
+
+    /// Leave the project networks that could be this container's gateway, joined by an older
+    /// version, so that they are joined again with the right priority.
+    async fn leave_gateway_networks(&self, container_name: &str) {
+        let Ok(info) = self.docker.inspect_container(container_name, None).await else { return };
+        let joined = info.network_settings.and_then(|settings| settings.networks).unwrap_or_default();
+        for (name, endpoint) in joined {
+            // Docker older than 28 reports no priority and can't use one.
+            if is_app_project_network(&name)
+                && name != self.network
+                && endpoint.gw_priority.is_some_and(|priority| priority > PROJECT_NETWORK_GW_PRIORITY)
+                && let Err(e) = self.disconnect_container_from_network(container_name, &name).await
+            {
+                tracing::warn!(network = %name, error = %e, "failed to rejoin project network");
+            }
         }
     }
 
@@ -423,10 +444,17 @@ impl DockerManager {
     }
 
     /// Connect a running container to a Docker network (idempotent).
+    ///
+    /// The network never becomes the container's gateway (Docker 28+). Docker sends published
+    /// ports through the gateway network and otherwise picks it by name, so attaching or removing
+    /// `litebin-blog` would cut every open connection to Caddy, even the request asking for it.
     pub async fn connect_container_to_network(&self, container_name: &str, network_name: &str) -> anyhow::Result<()> {
         let config = NetworkConnectRequest {
             container: container_name.to_string(),
-            endpoint_config: Some(EndpointSettings::default()),
+            endpoint_config: Some(EndpointSettings {
+                gw_priority: Some(PROJECT_NETWORK_GW_PRIORITY),
+                ..Default::default()
+            }),
         };
 
         match self.docker.connect_network(network_name, config).await {
@@ -682,6 +710,37 @@ impl DockerManager {
         })
     }
 
+    /// Load an image tar that leaves out layers the containerd image store should already
+    /// have. `None` when it doesn't have them all; nothing of the attempt is kept then.
+    pub async fn load_without_known_layers(
+        &self,
+        tar_path: &std::path::Path,
+        config_digest: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let id = self.load_partial_image(tar_path, config_digest).await?;
+        // Docker accepts the image even when a layer is missing, so ask whether it is whole.
+        if self.has_all_content(&id).await? {
+            return Ok(Some(id));
+        }
+        self.docker.remove_image(&id, None::<RemoveImageOptions>, None).await?;
+        Ok(None)
+    }
+
+    /// Whether Docker keeps images in the containerd store (the default since Docker 29).
+    pub async fn uses_containerd_store(&self) -> bool {
+        let status = self.docker.info().await.ok().and_then(|info| info.driver_status).unwrap_or_default();
+        status.iter().flatten().any(|value| value == "io.containerd.snapshotter.v1")
+    }
+
+    /// Whether the containerd image store holds every blob of an image. False when Docker
+    /// doesn't say (API older than 1.47).
+    async fn has_all_content(&self, image_id: &str) -> anyhow::Result<bool> {
+        let options = ListImagesOptions { all: true, manifests: true, ..Default::default() };
+        let images = self.docker.list_images(Some(options)).await?;
+        let manifests = images.into_iter().find(|img| img.id == image_id).and_then(|img| img.manifests);
+        Ok(manifests.is_some_and(|m| !m.is_empty() && m.iter().all(|m| m.available)))
+    }
+
     /// Point `target` (`repo[:tag]`) at `image_ref` (ID or existing ref).
     pub async fn tag_image(&self, image_ref: &str, target: &str) -> anyhow::Result<()> {
         let (repo, tag) = split_repo_tag(target);
@@ -732,17 +791,17 @@ impl DockerManager {
         Ok(set.into_iter().collect())
     }
 
-    /// Populate `blobstore` with any layer `diffID`s required by `config_digest` that were
+    /// Populate `blobstore` with any layer `diffID`s the image needs that were
     /// not uploaded (because they already exist in this node's Docker image store).
     pub async fn hydrate_layers_to_blobstore(
         &self,
         blobstore: &std::path::Path,
-        config_digest: &str,
+        manifest_digest: &str,
     ) -> anyhow::Result<()> {
         use std::collections::HashSet;
         use tokio::io::AsyncWriteExt;
 
-        let missing = crate::image_layout::missing_layer_diff_ids(blobstore, config_digest)?;
+        let missing = crate::image_layout::missing_layer_diff_ids(blobstore, manifest_digest)?;
         if missing.is_empty() {
             return Ok(());
         }

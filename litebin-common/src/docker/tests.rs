@@ -252,3 +252,48 @@ fn classify_anyhow_without_bollard_as_other() {
     let anyhow_err: anyhow::Error = anyhow::anyhow!("some unrelated error");
     assert_eq!(DockerErrorKind::from_anyhow(&anyhow_err), DockerErrorKind::Other);
 }
+
+#[tokio::test]
+#[ignore = "requires a local Docker daemon and pulls alpine"]
+async fn live_project_networks_never_become_the_gateway() {
+    use bollard::models::{ContainerCreateBody, HostConfig, NetworkConnectRequest};
+    use bollard::query_parameters::CreateContainerOptions;
+
+    let id = std::process::id();
+    // By name alone Docker would prefer the project network.
+    let (base, project, name) = (format!("zz-base-{id}"), format!("litebin-aa-{id}"), format!("gw-test-{id}"));
+    let docker = DockerManager::new(base.clone(), 128 * 1024 * 1024, 0.25).unwrap();
+    docker.pull_image("alpine:3").await.unwrap();
+    docker.ensure_named_network(&base).await.unwrap();
+    docker.ensure_named_network(&project).await.unwrap();
+    let host_config = HostConfig { network_mode: Some(base.clone()), ..Default::default() };
+    let config = ContainerCreateBody {
+        image: Some("alpine:3".into()),
+        cmd: Some(vec!["sleep".into(), "60".into()]),
+        host_config: Some(host_config),
+        ..Default::default()
+    };
+    let options = CreateContainerOptions { name: Some(name.clone()), platform: String::new() };
+    let raw = &docker.docker;
+    raw.create_container(Some(options), config).await.unwrap();
+    raw.start_container(&name, None::<bollard::query_parameters::StartContainerOptions>).await.unwrap();
+    let priority = async || {
+        let networks = raw.inspect_container(&name, None).await.unwrap().network_settings.unwrap().networks.unwrap();
+        networks.get(&project).and_then(|endpoint| endpoint.gw_priority)
+    };
+
+    docker.connect_container_to_network(&name, &project).await.unwrap();
+    let joined = priority().await;
+    // As an older version joined it.
+    docker.disconnect_container_from_network(&name, &project).await.unwrap();
+    let request = NetworkConnectRequest { container: name.clone(), endpoint_config: None };
+    raw.connect_network(&project, request).await.unwrap();
+    let before = priority().await;
+    docker.connect_to_project_networks(&name).await;
+    let rejoined = priority().await;
+
+    docker.remove_container(&name).await.unwrap();
+    docker.remove_named_network(&project).await.unwrap();
+    docker.remove_named_network(&base).await.unwrap();
+    assert_eq!((joined, before, rejoined), (Some(-1), Some(0), Some(-1)));
+}

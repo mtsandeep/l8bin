@@ -9,7 +9,7 @@ mod tests;
 
 pub use archive::{
     capture_image_stream_sync, capture_image_sync, extract_layers_from_save_tar, missing_layer_diff_ids,
-    write_image_bundle_tar, write_partial_image_tar,
+    write_image_bundle_tar, write_partial_image_tar, write_tagged_image_tar_gz,
 };
 pub use assets::{
     LayerAsset, UploadAssets, gzip_file, hash_chunks, hash_file, prepare_upload_assets, unpack_upload_bundle,

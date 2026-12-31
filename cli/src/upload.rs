@@ -188,7 +188,7 @@ pub async fn upload_image(
                     layer_count(total_layers)
                 ),
             );
-            let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
+            let (gz_path, _guard) = ensure_full_tar_gz(tar_path, Some(assets), image_id)?;
             progress(ci_mode, "🗜️ ", format!("Compressed full image — {}", HumanBytes(tar_size(&gz_path))));
             progress(ci_mode, "↑".dimmed(), format!("Uploading {}", mode_label(&target.mode)));
             let (image_id, sent) = upload_payload(&upload_client, &base, &target, &gz_path).await?;
@@ -242,7 +242,7 @@ pub async fn upload_image(
                     auth::request_upload_target(client, server, project_id, image_id, node_id, mode.hint(), None)
                         .await?;
                 let (upload_client, base) = resolve_target_client(client, server, &fresh)?;
-                let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
+                let (gz_path, _guard) = ensure_full_tar_gz(tar_path, Some(assets), image_id)?;
                 progress(ci_mode, "🗜️ ", format!("Compressed full image — {}", HumanBytes(tar_size(&gz_path))));
                 progress(ci_mode, "↑ ", "Uploading full image");
                 let (image_id, sent) = upload_payload(&upload_client, &base, &fresh, &gz_path).await?;
@@ -252,7 +252,7 @@ pub async fn upload_image(
     }
 
     progress(ci_mode, "🔍", "Checking litebin master — layer data unavailable, sending full image");
-    let (gz_path, _guard) = ensure_full_tar_gz(tar_path)?;
+    let (gz_path, _guard) = ensure_full_tar_gz(tar_path, assets, image_id)?;
     progress(ci_mode, "🗜️ ", format!("Compressed full image — {}", HumanBytes(tar_size(&gz_path))));
     progress(ci_mode, "↑".dimmed(), format!("Uploading {}", mode_label(&target.mode)));
 
@@ -284,16 +284,24 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Return a gzip-compressed path for `tar_path`, compressing lazily if needed.
-fn ensure_full_tar_gz(tar_path: &Path) -> Result<(std::path::PathBuf, TempFileGuard)> {
+/// Return the whole image as a gzip-compressed tar: packed from `assets` when there are any, so
+/// the server can recognise the image next time, or else `tar_path` itself.
+fn ensure_full_tar_gz(
+    tar_path: &Path,
+    assets: Option<&UploadAssets>,
+    image_ref: &str,
+) -> Result<(std::path::PathBuf, TempFileGuard)> {
     if tar_path.extension().and_then(|e| e.to_str()) == Some("gz") {
         return Ok((tar_path.to_path_buf(), TempFileGuard(None)));
     }
     let gz_name = format!("{}.gz", tar_path.file_name().unwrap_or_default().to_string_lossy());
     let gz_path = tar_path.with_file_name(gz_name);
     crate::live::status("Compressing the image");
-    litebin_common::image_layout::gzip_file(tar_path, &gz_path)
-        .with_context(|| format!("failed to compress image tar: {}", tar_path.display()))?;
+    let packed = match assets {
+        Some(assets) => assets.write_full_tar_gz(image_ref, &gz_path),
+        None => litebin_common::image_layout::gzip_file(tar_path, &gz_path),
+    };
+    packed.with_context(|| format!("failed to compress image tar: {}", tar_path.display()))?;
     Ok((gz_path.clone(), TempFileGuard(Some(gz_path))))
 }
 

@@ -144,7 +144,7 @@ install_docker() {
 }
 
 DOCKER_MIN_VERSION="20.10"
-DOCKER_RECOMMENDED_VERSION="24.0"
+DOCKER_RECOMMENDED_VERSION="28.0"
 
 ensure_docker() {
   # Run-once: install flows redirect to update flows which re-invoke these.
@@ -252,7 +252,7 @@ check_docker_version() {
   Upgrade Docker: https://docs.docker.com/engine/install/"
   fi
   if [ "$(version_cmp "$core" "$DOCKER_RECOMMENDED_VERSION")" = "2" ]; then
-    warn "Docker Engine ${raw} is outdated (recommended: ${DOCKER_RECOMMENDED_VERSION}+). Older engines are EOL and may hit BuildKit/OCI quirks."
+    warn "Docker Engine ${raw} is outdated (recommended: ${DOCKER_RECOMMENDED_VERSION}+). On older engines, deploying or deleting an app can drop open connections."
     echo "  Upgrade Docker: https://docs.docker.com/engine/install/"
   fi
 }

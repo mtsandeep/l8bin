@@ -432,6 +432,7 @@ pub(super) async fn submit_compose(
     defer_capabilities: &[String],
     strip_host_ports: bool,
     force_pull: bool,
+    auto_stop_enabled: Option<bool>,
 ) -> Result<serde_json::Value> {
     let mut form = reqwest::multipart::Form::new()
         .text("project_id", project_id.to_string())
@@ -463,6 +464,9 @@ pub(super) async fn submit_compose(
     }
     if force_pull {
         form = form.text("force_pull", "true");
+    }
+    if let Some(auto_stop) = auto_stop_enabled {
+        form = form.text("auto_stop_enabled", auto_stop.to_string());
     }
 
     auth::api_post_multipart(client, server, "/deploy/compose", form).await
@@ -515,6 +519,56 @@ mod tests {
     use std::time::Duration;
 
     const TICK: Duration = Duration::from_millis(100);
+
+    /// Submit a compose deploy to a one-shot server and return the request it got.
+    async fn submitted_form(auto_stop: Option<bool>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let request = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut sock, _) = listener.accept().unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            // The closing boundary of the form is the only one that ends in `--`.
+            while !got.ends_with(b"--\r\n") {
+                let n = sock.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let yaml = "services: {}".to_string();
+        super::submit_compose(
+            &client,
+            &server,
+            "p",
+            "compose.yaml",
+            yaml,
+            false,
+            &[],
+            None,
+            false,
+            false,
+            &[],
+            &[],
+            false,
+            false,
+            auto_stop,
+        )
+        .await
+        .unwrap();
+        request.join().unwrap()
+    }
+
+    #[tokio::test]
+    async fn compose_deploy_sends_auto_stop_only_when_asked() {
+        let form = submitted_form(Some(false)).await;
+        assert!(form.contains("name=\"auto_stop_enabled\"\r\n\r\nfalse\r\n"), "{form}");
+        assert!(!submitted_form(None).await.contains("auto_stop_enabled"), "a redeploy keeps the stored setting");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn next_build_starts_while_previous_uploads() {

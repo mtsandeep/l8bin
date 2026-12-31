@@ -11,7 +11,7 @@ Both paths degrade to the whole-image flow whenever layer data is unavailable, s
 
 | Term | Meaning |
 |---|---|
-| image ID | `sha256:<config digest>` — the reference LiteBin records for a locally pushed image |
+| image ID | the reference LiteBin records for a locally pushed image: `sha256:<config digest>` in Docker's older image store, `sha256:<manifest digest>` in the containerd store (default since Docker 29) |
 | diffID | `sha256:<sha256 of the uncompressed layer tar>` — `RootFS.Layers[i]` from `docker image inspect` |
 | compressed digest | digest of the compressed layer blob (what a registry or OCI layout addresses) |
 | repo digest | `RepoDigests` — registry manifest digest; registry images only |
@@ -80,7 +80,7 @@ POST /images/upload-target {
     bundle: true }                                                     (artifacts can go up as one bundle)
 ```
 
-**Who decides:** `plan_layer_upload` in the master first checks whether `config_digest` or `manifest_digest` (containerd-backed Docker indexes OCI images by manifest digest) is already on the target node — the tag is never used, since a node can hold an older build under the same tag. If present, `image_present` is true (with the resolved `image_id`) and the CLI uploads nothing. Otherwise it reads the node's layer inventory (above) and returns `missing_layers` plus `artifacts` = missing layers + config digest + manifest digest. When `0` layers match on the node (or in relay mode when the image isn't already present), the master mints a plain session and the CLI sends the full tar directly. Docker's store on the node is the source of truth.
+**Who decides:** `plan_layer_upload` in the master first checks whether `config_digest` (the image ID in the older store) or `manifest_digest` (the image ID in the containerd store) is already on the target node — the tag is never used, since a node can hold an older build under the same tag. If present, `image_present` is true (with the resolved `image_id`) and the CLI uploads nothing. Otherwise it reads the node's layer inventory (above) and returns `missing_layers` plus `artifacts` = missing layers + config digest + manifest digest. When `0` layers match on the node (or in relay mode when the image isn't already present), the master mints a plain session and the CLI sends the full tar directly. The CLI packs that tar itself from the carved assets instead of sending the `docker save` output: a Dockerfile build is saved under an index whose digest changes on every build, so the containerd store would never recognise it again. Docker's store on the node is the source of truth.
 
 **Upload:** the CLI packs the artifacts into one bundle, a plain tar whose entries are named by digest hex (layers gzip-compressed, config and manifest raw), and sends it through the whole-tar chunk routes. A change that fits one 16 MiB chunk takes three requests in total: `upload-target`, one chunk, `commit`.
 
@@ -91,7 +91,7 @@ POST {base}/{token}/commit                            (unpack + verify, assemble
 → { image_id, timings: { unpack_ms, export_ms, rebuild_ms, load_ms } }
 ```
 
-- `commit` unpacks the bundle into `<staging>/<key>-layers/blobs/<hex>`. Layers are gunzipped, sha256-hashed and compared with the diffID; config and manifest are checked against their sha256. An unexpected, missing or mismatching entry refuses the whole bundle.
+- `commit` unpacks the bundle into `<staging>/<key>-layers/blobs/<hex>`. Layers are gunzipped, sha256-hashed and compared with the diffID. A layer that arrives as the very blob the manifest names is kept gzipped under that digest, so the manifest loads unchanged and stays the image ID; config and manifest are checked against their sha256. An unexpected, missing or mismatching entry refuses the whole bundle.
 - Chunks carry `x-payload-sha256`, the hash of the whole payload. Staging is named by project, image, that hash and the chunk size, so a rerun resumes the same content and never mixes in chunks of another build. After a failed commit, staged chunks that don't match the hash are discarded.
 - `timings` separates the export of layers the node already had, the rebuild of the image tar and `docker load`; the CLI prints them next to the sending time. `l8b ship` shows that line only in its [full output](ship.md#build-and-upload-output), such as with `--verbose`.
 
@@ -107,7 +107,12 @@ POST {base}/{token}/commit                            (image commit: assemble + 
 - `blob/commit` verifies the artifact before keeping it: layer chunks are gunzipped, sha256-hashed and compared with the diffID, then stored decompressed under `<staging>/<key>-layers/blobs/<hex>`; config and manifest are stored raw against their sha256. Digests outside the session's `artifacts` are refused.
 - Chunks live under `<staging>/<key>-layers/<hex>/<i>`; verified blobs under `<staging>/<key>-layers/blobs/<hex>`. `<key>` includes the upload token here, so attempts never share a directory. The entire `<key>-layers` directory is removed when `purge` runs after a successful image commit.
 
-**Assembly and load:** the final commit calls `DockerManager::hydrate_layers_to_blobstore` to export any already-present layers from the node's local Docker store into the session's `blobs/` directory, then `image_layout::write_partial_image_tar` packs `oci-layout`, a single-manifest `index.json`, a docker-compat `manifest.json`, the manifest/config blobs, and all layer blobs (matching either compressed `blob_hex` or uncompressed `diffID`, rewriting the tar's OCI manifest/index to `diffID`s when needed). The receiver then runs `load_partial_image`, which loads the tar via `docker load` and resolves the image ID Docker reports back (falling back to `config_digest`). Masters (local uploads) and agents (direct uploads) share this code, `upload::commit_to_docker` (relay uploads use full tar unless `image_present` is true).
+**Assembly and load:** `image_layout::write_partial_image_tar` packs `oci-layout`, a single-manifest `index.json`, a docker-compat `manifest.json`, the manifest/config blobs, and the layer blobs the session holds (compressed `blob_hex` or uncompressed `diffID`, rewriting the tar's OCI manifest/index to `diffID`s when needed). The layers the node already has get there in one of two ways:
+
+- **containerd store:** they are left out, and Docker takes them from its own store. Docker accepts such a tar even when a layer is missing, so `load_without_known_layers` then checks that Docker reports the image's content as available, and removes the image if not.
+- **older store, or content not available:** `DockerManager::hydrate_layers_to_blobstore` first exports them from Docker into the session's `blobs/` directory, and the tar carries every layer.
+
+`load_partial_image` loads the tar via `docker load` and resolves the image ID Docker reports back (falling back to `config_digest`). Masters (local uploads) and agents (direct uploads) share this code, `upload::commit_to_docker` (relay uploads use full tar unless `image_present` is true).
 
 **Fallback:**
 

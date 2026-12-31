@@ -1,12 +1,16 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use super::{
-    ImageManifest, MEDIA_TYPE_LAYER_TAR, MEDIA_TYPE_LAYER_TAR_GZIP, OCI_BLOBS_DIR, capture_image_sync, require_sha256,
-    write_verified_blob,
+    ImageConfig, ImageManifest, MEDIA_TYPE_LAYER_TAR, MEDIA_TYPE_LAYER_TAR_GZIP, OCI_BLOBS_DIR, capture_image_sync,
+    require_sha256, stream_hash_to_file, write_tagged_image_tar_gz, write_verified_blob,
 };
+
+/// OCI layout inside the assets dir.
+const LAYOUT_DIR: &str = "layout";
 
 /// A single layer blob extracted from a save tar, compressed lazily on demand.
 #[derive(Debug, Clone)]
@@ -58,6 +62,11 @@ impl UploadAssets {
         Ok(Some(layer.gz_path.clone()))
     }
 
+    /// Write the whole image as a gzipped `docker load`-able tar tagged `image_ref`.
+    pub fn write_full_tar_gz(&self, image_ref: &str, out_path: &Path) -> anyhow::Result<()> {
+        write_tagged_image_tar_gz(&self.dir.join(LAYOUT_DIR), &self.manifest_digest, image_ref, out_path)
+    }
+
     /// Remove the temp dir holding the assets.
     pub fn cleanup(&self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -69,7 +78,7 @@ impl UploadAssets {
 /// extracted blobs (gzip-normalized lazily via [`UploadAssets::ensure_layer_gz`]).
 /// Fails (→ caller falls back to the full-tar upload) for unsupported layer encodings.
 pub fn prepare_upload_assets(save_tar: &Path, out_dir: &Path) -> anyhow::Result<UploadAssets> {
-    let layout = out_dir.join("layout");
+    let layout = out_dir.join(LAYOUT_DIR);
     let layers_dir = out_dir.join("layers");
     std::fs::create_dir_all(&layers_dir)?;
     let captured = capture_image_sync(save_tar, "upload", &layout)?;
@@ -186,14 +195,19 @@ pub fn write_upload_bundle(artifacts: &[(String, PathBuf)], dest: &Path) -> anyh
 
 /// Unpack a staged bundle into the blob store, verifying every entry against its digest.
 /// Fails unless the bundle holds all of `artifacts` and nothing else.
+///
+/// A layer sent as the very blob the manifest names is kept compressed: loading that manifest
+/// unchanged is what lets the containerd image store recognise the image next time.
 pub fn unpack_upload_bundle(
     chunks_dir: &Path,
     total: u64,
     artifacts: &[String],
-    is_compressed: impl Fn(&str) -> bool,
+    config_digest: &str,
+    manifest_digest: &str,
     blobstore: &Path,
 ) -> anyhow::Result<()> {
-    let mut pending: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let gzipped_blobs = read_gzipped_blobs(chunks_dir, total, config_digest, manifest_digest)?;
+    let mut pending: HashMap<&str, &str> = HashMap::new();
     for digest in artifacts {
         pending.insert(require_sha256(digest, "artifact")?, digest);
     }
@@ -206,12 +220,66 @@ pub fn unpack_upload_bundle(
             .remove(name.as_str())
             .filter(|_| entry.header().entry_type().is_file())
             .ok_or_else(|| anyhow::anyhow!("unexpected entry '{name}' in the bundle"))?;
-        write_verified_blob(blobstore, &name, entry, is_compressed(digest))?;
+        if digest == config_digest || digest == manifest_digest {
+            write_verified_blob(blobstore, &name, entry, false)?;
+        } else if let Some(blob_hex) = gzipped_blobs.get(digest) {
+            write_verified_blob(blobstore, blob_hex, entry, false)?;
+            let blob = std::fs::File::open(blobstore.join(blob_hex))?;
+            if stream_hash_to_file(BufReader::new(blob), &mut std::io::sink(), true)? != name {
+                anyhow::bail!("layer '{name}' does not match its digest");
+            }
+        } else {
+            write_verified_blob(blobstore, &name, entry, true)?;
+        }
     }
     if !pending.is_empty() {
         anyhow::bail!("bundle is missing {:?}", pending.values().collect::<Vec<_>>());
     }
     Ok(())
+}
+
+/// The gzipped blob (hex digest) a bundle's manifest names for each layer, by diffID.
+fn read_gzipped_blobs(
+    chunks_dir: &Path,
+    total: u64,
+    config_digest: &str,
+    manifest_digest: &str,
+) -> anyhow::Result<HashMap<String, String>> {
+    let config_hex = require_sha256(config_digest, "config")?;
+    let manifest_hex = require_sha256(manifest_digest, "manifest")?;
+    let reader = ChunkReader { dir: chunks_dir.to_path_buf(), index: 0, total, current: None };
+    let mut archive = tar::Archive::new(BufReader::new(reader));
+    let (mut config, mut manifest) = (None, None);
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let name = entry.path()?.to_string_lossy().into_owned();
+        if name == config_hex {
+            config = Some(serde_json::from_reader::<_, ImageConfig>(entry)?);
+        } else if name == manifest_hex {
+            manifest = Some(serde_json::from_reader::<_, ImageManifest>(entry)?);
+        }
+    }
+    let (Some(config), Some(manifest)) = (config, manifest) else {
+        anyhow::bail!("bundle is missing the image config or manifest");
+    };
+
+    let mut blobs = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for (diff_id, layer) in config.rootfs.diff_ids.into_iter().zip(manifest.layers) {
+        let hex = require_sha256(&layer.digest, "layer")?;
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!("layer digest '{}' is not sha256", layer.digest);
+        }
+        if layer.media_type != MEDIA_TYPE_LAYER_TAR_GZIP {
+            continue;
+        }
+        // The same content compressed twice: only one of the blobs was sent.
+        if blobs.insert(diff_id.clone(), hex.to_string()).is_some_and(|other| other != hex) {
+            ambiguous.insert(diff_id);
+        }
+    }
+    blobs.retain(|diff_id, _| !ambiguous.contains(diff_id));
+    Ok(blobs)
 }
 
 /// Hex SHA-256 of a file.

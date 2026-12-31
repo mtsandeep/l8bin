@@ -950,7 +950,8 @@ pub async fn commit_to_docker(
                     &bundle.chunks_dir,
                     bundle.total,
                     &bundle.artifacts.allowed,
-                    |digest| bundle.artifacts.is_compressed(digest),
+                    &bundle.artifacts.config_digest,
+                    &bundle.artifacts.manifest_digest,
                     &bundle.blobstore,
                 )
             })
@@ -975,20 +976,59 @@ pub async fn commit_to_docker(
     Ok(UploadCommitResponse { image_id, timings })
 }
 
-/// Export the layers the node already has from its Docker store, put the image tar back
-/// together, and load it.
+/// Put the image tar together and load it. The containerd store can reuse the layers it already
+/// has; the older store needs them in the tar, so they are exported from Docker first.
 async fn load_layers(
     docker: &DockerManager,
     prep: &PreparedLayersCommit,
     timings: &mut CommitTimings,
 ) -> Result<String, ApiError> {
-    let started = std::time::Instant::now();
-    docker
-        .hydrate_layers_to_blobstore(&prep.blobstore, &prep.config_digest)
-        .await
-        .map_err(|e| ApiError::internal(format!("layer hydration failed: {e}")))?;
-    timings.export_ms = elapsed_ms(started);
+    let missing = crate::image_layout::missing_layer_diff_ids(&prep.blobstore, &prep.manifest_digest)
+        .map_err(|e| ApiError::bad_request(format!("image manifest unreadable: {e}")))?;
+    let mut loaded = None;
+    if !missing.is_empty() && docker.uses_containerd_store().await {
+        let tar_path = rebuild_tar(prep, timings).await?;
+        let started = std::time::Instant::now();
+        let res = docker.load_without_known_layers(&tar_path, &prep.config_digest).await;
+        let _ = tokio::fs::remove_file(&tar_path).await;
+        timings.load_ms += elapsed_ms(started);
+        loaded = res.unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "load without the known layers failed; exporting them");
+            None
+        });
+    }
 
+    let resolved = match loaded {
+        Some(id) => id,
+        None => {
+            let started = std::time::Instant::now();
+            docker
+                .hydrate_layers_to_blobstore(&prep.blobstore, &prep.manifest_digest)
+                .await
+                .map_err(|e| ApiError::internal(format!("layer hydration failed: {e}")))?;
+            timings.export_ms = elapsed_ms(started);
+
+            let tar_path = rebuild_tar(prep, timings).await?;
+            let started = std::time::Instant::now();
+            let res = docker.load_partial_image(&tar_path, &prep.config_digest).await;
+            let _ = tokio::fs::remove_file(&tar_path).await;
+            timings.load_ms += elapsed_ms(started);
+            res.map_err(|e| ApiError::internal(format!("image load failed: {e}")))?
+        }
+    };
+    // Partial tars load untagged; move the service tag onto the new build so
+    // project-delete image cleanup and `docker images` reflect the live image.
+    if !prep.image_id.is_empty()
+        && !prep.image_id.starts_with("sha256:")
+        && let Err(e) = docker.tag_image(&resolved, &prep.image_id).await
+    {
+        tracing::warn!(image = %prep.image_id, error = %e, "layered commit: service tag not updated");
+    }
+    Ok(resolved)
+}
+
+/// Pack what the session's blob store holds of the image into a tar for `docker load`.
+async fn rebuild_tar(prep: &PreparedLayersCommit, timings: &mut CommitTimings) -> Result<PathBuf, ApiError> {
     let started = std::time::Instant::now();
     let tar_path = prep.blobstore.join(format!("load-{:016x}.tar", rand::random::<u64>()));
     let blobstore = prep.blobstore.clone();
@@ -1000,22 +1040,8 @@ async fn load_layers(
     .await
     .map_err(|e| ApiError::internal(format!("assemble task failed: {e}")))?
     .map_err(|e| ApiError::internal(format!("image assemble failed: {e}")))?;
-    timings.rebuild_ms = elapsed_ms(started);
-
-    let started = std::time::Instant::now();
-    let res = docker.load_partial_image(&tar_path, &prep.config_digest).await;
-    let _ = tokio::fs::remove_file(&tar_path).await;
-    let resolved = res.map_err(|e| ApiError::internal(format!("image load failed: {e}")))?;
-    // Partial tars load untagged; move the service tag onto the new build so
-    // project-delete image cleanup and `docker images` reflect the live image.
-    if !prep.image_id.is_empty()
-        && !prep.image_id.starts_with("sha256:")
-        && let Err(e) = docker.tag_image(&resolved, &prep.image_id).await
-    {
-        tracing::warn!(image = %prep.image_id, error = %e, "layered commit: service tag not updated");
-    }
-    timings.load_ms = elapsed_ms(started);
-    Ok(resolved)
+    timings.rebuild_ms += elapsed_ms(started);
+    Ok(tar_path)
 }
 
 /// Finish a commit: drop the session's staging on success, clean up after a failure.
@@ -1161,7 +1187,6 @@ mod tests {
         use sha2::Digest;
         let store = temp_store();
         let digest = |b: &[u8]| format!("sha256:{}", hex::encode(sha2::Sha256::digest(b)));
-        let (layer, config, manifest) = (vec![7u8; 5000], b"{\"config\":1}".to_vec(), b"{\"manifest\":1}".to_vec());
         let src = store.staging_root.with_extension("src");
         std::fs::create_dir_all(&src).unwrap();
         let file = |name: &str, bytes: &[u8]| {
@@ -1169,10 +1194,27 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             path
         };
-        let layer_gz = src.join("layer.gz");
-        crate::image_layout::gzip_file(&file("layer", &layer), &layer_gz).unwrap();
+        // `raw` is uncompressed on the client's Docker, `kept` is stored there gzipped.
+        let (raw, kept) = (vec![7u8; 5000], vec![8u8; 5000]);
+        let (raw_gz, kept_gz) = (src.join("raw.gz"), src.join("kept.gz"));
+        crate::image_layout::gzip_file(&file("raw", &raw), &raw_gz).unwrap();
+        crate::image_layout::gzip_file(&file("kept", &kept), &kept_gz).unwrap();
+        let kept_blob = std::fs::read(&kept_gz).unwrap();
+        let config = serde_json::json!({ "rootfs": { "diff_ids": [digest(&raw), digest(&kept)] } }).to_string();
+        let manifest = serde_json::json!({
+                "schemaVersion": 2, "mediaType": crate::image_layout::MEDIA_TYPE_MANIFEST,
+                "config": { "mediaType": crate::image_layout::MEDIA_TYPE_CONFIG, "digest": digest(config.as_bytes()), "size": 1 },
+                "layers": [
+                    { "mediaType": crate::image_layout::MEDIA_TYPE_LAYER_TAR, "digest": digest(&raw), "size": 5000 },
+                    { "mediaType": crate::image_layout::MEDIA_TYPE_LAYER_TAR_GZIP, "digest": digest(&kept_blob), "size": 1 },
+                ],
+            })
+            .to_string()
+            .into_bytes();
+        let config = config.into_bytes();
         let files = vec![
-            (digest(&layer), layer_gz),
+            (digest(&raw), raw_gz),
+            (digest(&kept), kept_gz),
             (digest(&config), file("config", &config)),
             (digest(&manifest), file("manifest", &manifest)),
         ];
@@ -1190,26 +1232,33 @@ mod tests {
                 store.write_chunk(&s.token, i as u64, None, Bytes::copy_from_slice(chunk)).await?;
             }
             let prep = store.prepare_bundle(&s.token)?.expect("bundle session");
-            let (gz, blobs) = (prep.artifacts.clone(), prep.blobstore.clone());
+            let blobs = prep.blobstore.clone();
             crate::image_layout::unpack_upload_bundle(
                 &prep.chunks_dir,
                 prep.total,
                 &allowed,
-                |d| gz.is_compressed(d),
+                &digest(&config),
+                &digest(&manifest),
                 &blobs,
             )?;
             Ok(blobs)
         };
 
         let blobs = unpack(&files).await.unwrap();
-        assert_eq!(std::fs::read(blobs.join(digest_slug(&digest(&layer)))).unwrap(), layer, "stored decompressed");
-        assert_eq!(std::fs::read(blobs.join(digest_slug(&digest(&config)))).unwrap(), config);
+        let stored = |digest: &str| std::fs::read(blobs.join(digest_slug(digest))).ok();
+        assert_eq!(stored(&digest(&raw)).unwrap(), raw, "stored decompressed");
+        assert_eq!(stored(&digest(&kept_blob)).unwrap(), kept_blob, "stored as the manifest names it");
+        assert!(stored(&digest(&kept)).is_none());
+        assert_eq!(stored(&digest(&config)).unwrap(), config);
+        let missing = crate::image_layout::missing_layer_diff_ids(&blobs, &digest(&manifest)).unwrap();
+        assert!(missing.is_empty(), "both forms count as present");
 
-        let err = unpack(&files[..2]).await.unwrap_err();
+        let err = unpack(&files[1..]).await.unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
 
         let mut wrong = files.clone();
-        wrong[1].1 = file("other", b"tampered");
+        crate::image_layout::gzip_file(&file("other", b"tampered"), &src.join("other.gz")).unwrap();
+        wrong[0].1 = src.join("other.gz");
         let err = unpack(&wrong).await.unwrap_err();
         assert!(err.to_string().contains("digest mismatch"), "{err}");
 

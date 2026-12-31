@@ -48,4 +48,6 @@ pub struct ComposeDeployOpts {
     pub force_build: bool,
     /// Force pulling registry images even when the tag exists locally.
     pub force_pull: bool,
+    /// `None` keeps the stored setting.
+    pub auto_stop_enabled: Option<bool>,
 }

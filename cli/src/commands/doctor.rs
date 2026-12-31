@@ -179,11 +179,14 @@ fn evaluate_docker_version(ver: &str) -> CheckResult {
                 "upgrade Docker Engine (need API 1.41 / host-gateway): https://docs.docker.com/engine/install/".into(),
             ),
         },
-        Some(v) if v < (24, 0) => CheckResult {
+        Some(v) if v < (28, 0) => CheckResult {
             name: "docker".into(),
             ok: true,
-            detail: format!("docker {ver} (warning: recommended 24.0+)"),
-            hint: Some("older Docker engines are EOL and may hit BuildKit/OCI quirks — consider upgrading".into()),
+            detail: format!("docker {ver} (warning: recommended 28.0+)"),
+            hint: Some(
+                "on older Docker engines, deploying or deleting an app can drop open connections — consider upgrading"
+                    .into(),
+            ),
         },
         _ => CheckResult { name: "docker".into(), ok: true, detail: format!("docker {ver}"), hint: None },
     }
@@ -202,15 +205,15 @@ mod tests {
         assert!(warn.ok);
         assert!(warn.hint.is_some());
 
-        let warn_23 = evaluate_docker_version("23.0.6");
-        assert!(warn_23.ok);
-        assert!(warn_23.hint.is_some());
+        let warn_27 = evaluate_docker_version("27.5.1");
+        assert!(warn_27.ok);
+        assert!(warn_27.hint.is_some());
 
-        let ok = evaluate_docker_version("24.0.0");
+        let ok = evaluate_docker_version("28.0.0");
         assert!(ok.ok);
         assert!(ok.hint.is_none());
 
-        let ok_rc = evaluate_docker_version("27.1.0-rc.1");
+        let ok_rc = evaluate_docker_version("28.1.0-rc.1");
         assert!(ok_rc.ok);
         assert!(ok_rc.hint.is_none());
 
